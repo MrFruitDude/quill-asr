@@ -1,0 +1,550 @@
+//! Every backend this CPU can run, against `scalar`, with random shapes and nasty values.
+use super::*;
+
+/// xorshift64*, so the tests need no crate and always see the same numbers.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        ((self.next() >> 32) * n as u64 >> 32) as usize
+    }
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+    /// Roughly normal.
+    fn normal(&mut self) -> f32 {
+        (0..12).map(|_| self.unit()).sum::<f32>() - 6.0
+    }
+    fn normals(&mut self, n: usize, scale: f32) -> Vec<f32> {
+        (0..n).map(|_| self.normal() * scale).collect()
+    }
+}
+
+fn others() -> Vec<&'static Backend> {
+    let mut all = available();
+    all.pop();
+    // Without this, a machine that hides its vector unit would pass every comparison by comparing nothing.
+    assert!(
+        !all.is_empty() || !cfg!(target_arch = "x86_64"),
+        "no fast backend to test. Under Rosetta, set ROSETTA_ADVERTISE_AVX=1"
+    );
+    all
+}
+
+/// Inputs that have broken integer kernels before.
+fn nasty_rows(rng: &mut Rng, n: usize, cols: usize) -> Vec<f32> {
+    let mut x = rng.normals(n * cols, 1.0);
+    for (i, row) in x.chunks_mut(cols.max(1)).enumerate() {
+        match i % 8 {
+            1 => row.fill(0.0),
+            2 => row[rng.below(cols)] = 4800.0,
+            3 => row.fill(3.5),
+            4 => row.fill(-3.5),
+            5 => row.iter_mut().for_each(|v| *v = v.signum()),
+            6 => row.iter_mut().for_each(|v| *v *= 1e-38),
+            7 => row.iter_mut().for_each(|v| *v *= 1e30),
+            _ => {}
+        }
+    }
+    x
+}
+
+fn same_bits(a: &[f32], b: &[f32], what: &str) {
+    assert_eq!(a.len(), b.len());
+    for (i, (a, b)) in a.iter().zip(b).enumerate() {
+        assert!(
+            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+            "{what}: value {i} is {a}, scalar says {b}"
+        );
+    }
+}
+
+fn check_matmul(
+    b: &'static Backend,
+    q: &Packed,
+    r: &Packed,
+    x: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+    s: &mut Scratch,
+) {
+    let mut y = vec![7.0; n * q.rows()];
+    let mut want = vec![-7.0; n * q.rows()];
+    matmul(q, x, n, bias, &mut y, s);
+    matmul(r, x, n, bias, &mut want, s);
+    let what = format!("{} {:?} {}x{} n={n}", b.name, q.format(), q.rows(), q.cols());
+    if b.exact || q.format() == Format::F32 {
+        return same_bits(&y, &want, &what);
+    }
+    let mut w = vec![0.0; q.cols()];
+    for o in 0..q.rows() {
+        r.row(o, &mut w);
+        let bias = bias.map_or(0.0, |b| b[o].abs());
+        for (i, x) in x.chunks(q.cols()).enumerate() {
+            let size: f32 = x.iter().zip(&w).map(|(x, w)| (x * w).abs()).sum::<f32>() + bias;
+            let (a, b) = (y[i * q.rows() + o], want[i * q.rows() + o]);
+            assert!(
+                (a - b).abs() <= size * 2e-5 + 1e-37,
+                "{what}: row {i} output {o} is {a}, scalar says {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn matmul_matches_scalar_bit_for_bit() {
+    let mut rng = Rng(1);
+    let mut s = Scratch::new();
+    for b in others() {
+        for format in [Format::F32, Format::Q8, Format::Q4] {
+            for case in 0..120 {
+                let (rows, cols) = match case {
+                    0 => (1, 1),
+                    1 => (24, 32),
+                    2 => (25, 33),
+                    3 => (48, 768),
+                    4 => (56, 1024),
+                    5 => (16, 2304),
+                    6 => (40, 3072),
+                    7 => (17, 4096),
+                    _ => (1 + rng.below(80), 1 + rng.below(700)),
+                };
+                let n = if case < 8 { 9 } else { rng.below(18) };
+                let w = rng.normals(rows * cols, 0.02);
+                let q = Packed::from_f32_with(b, &w, rows, cols, format);
+                let r = Packed::from_f32_with(&scalar::BACKEND, &w, rows, cols, format);
+                let x = nasty_rows(&mut rng, n, cols);
+                let bias = rng.normals(rows, 0.5);
+                check_matmul(b, &q, &r, &x, n, (case % 3 != 0).then_some(&bias[..]), &mut s);
+            }
+        }
+    }
+}
+
+/// Weights and inputs at the very edge of the limits in the module text.
+#[test]
+fn matmul_survives_the_largest_integers() {
+    let mut rng = Rng(2);
+    let mut s = Scratch::new();
+    for b in others() {
+        for format in [Format::Q8, Format::Q4] {
+            for case in 0..60 {
+                let (rows, cols, n) = (1 + rng.below(50), 1 + rng.below(400), 1 + rng.below(6));
+                let groups = cols.div_ceil(W_GROUP);
+                let mut q = Quantized {
+                    rows,
+                    cols,
+                    format,
+                    w: vec![0; rows * cols],
+                    sw: vec![0; rows * groups],
+                    base: rng.normals(rows, 1.0),
+                };
+                let sign = if case % 2 == 0 { 1 } else { -1 };
+                match format {
+                    Format::Q4 => {
+                        q.w.fill(if case % 2 == 0 { 7 } else { -8 });
+                        q.sw.fill(if case % 4 < 2 { 16384 } else { -16384 });
+                    }
+                    _ => {
+                        // Fills every window up to 128: either four times 32, or 127 and 1.
+                        for (i, w) in q.w.iter_mut().enumerate() {
+                            let j = i % cols % W_GROUP;
+                            let one = if j < 4 && j % 2 == 0 {
+                                127
+                            } else {
+                                ((4..8).contains(&j) && j % 2 == 0) as i32
+                            };
+                            *w = (sign * if case % 4 < 2 { 32 } else { one }) as i8;
+                        }
+                        q.sw.fill(if case % 3 == 0 { -2048 } else { 2048 });
+                    }
+                }
+                let p = Packed::from_integers_with(b, &q);
+                let r = Packed::from_integers_with(&scalar::BACKEND, &q);
+                for v in [1.0, -1.0] {
+                    check_matmul(b, &p, &r, &vec![v; n * cols], n, None, &mut s);
+                }
+                let x: Vec<f32> = (0..n * cols)
+                    .map(|_| if rng.below(2) == 0 { 1.0 } else { -1.0 })
+                    .collect();
+                check_matmul(b, &p, &r, &x, n, None, &mut s);
+            }
+        }
+    }
+}
+
+/// Random integers that use the whole allowed range, unlike what the quantizer produces from bell-shaped weights.
+#[test]
+fn matmul_with_wild_integers() {
+    let mut rng = Rng(3);
+    let mut s = Scratch::new();
+    for b in others() {
+        for case in 0..60 {
+            let (rows, cols, n) = (1 + rng.below(60), 1 + rng.below(500), 1 + rng.below(9));
+            let groups = cols.div_ceil(W_GROUP);
+            let format = if case % 2 == 0 { Format::Q4 } else { Format::Q8 };
+            let (span, low, top) = if case % 2 == 0 {
+                (16, 8, Q4_SW_MAX)
+            } else {
+                (65, 32, Q8_SW_MAX)
+            };
+            let q = Quantized {
+                rows,
+                cols,
+                format,
+                w: (0..rows * cols).map(|_| (rng.below(span) as i32 - low) as i8).collect(),
+                sw: (0..rows * groups)
+                    .map(|_| (rng.below(2 * top as usize + 1) as i32 - top) as i16)
+                    .collect(),
+                base: rng.normals(rows, 1e-6),
+            };
+            let p = Packed::from_integers_with(b, &q);
+            let r = Packed::from_integers_with(&scalar::BACKEND, &q);
+            let x = nasty_rows(&mut rng, n, cols);
+            check_matmul(b, &p, &r, &x, n, None, &mut s);
+        }
+    }
+}
+
+#[test]
+fn a_row_does_not_depend_on_its_neighbours() {
+    let mut rng = Rng(4);
+    let mut s = Scratch::new();
+    let (rows, cols, n) = (61, 300, 11);
+    let w = rng.normals(rows * cols, 0.1);
+    let x = nasty_rows(&mut rng, n, cols);
+    for b in available() {
+        for format in [Format::F32, Format::Q8, Format::Q4] {
+            let p = Packed::from_f32_with(b, &w, rows, cols, format);
+            let mut all = vec![0.0; n * rows];
+            matmul(&p, &x, n, None, &mut all, &mut s);
+            for i in 0..n {
+                let mut one = vec![0.0; rows];
+                matmul(&p, &x[i * cols..][..cols], 1, None, &mut one, &mut s);
+                same_bits(
+                    &one,
+                    &all[i * rows..][..rows],
+                    &format!("{} {format:?} row {i}", b.name),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bad_input_shows_in_its_own_row_only() {
+    let mut s = Scratch::new();
+    let w = vec![0.5; 30 * 200];
+    for b in available() {
+        for format in [Format::Q8, Format::Q4] {
+            let p = Packed::from_f32_with(b, &w, 30, 200, format);
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut x = vec![1.0; 3 * 200];
+                x[200 + 140] = bad;
+                let mut y = vec![0.0; 3 * 30];
+                matmul(&p, &x, 3, None, &mut y, &mut s);
+                assert!(
+                    y[30..60].iter().all(|v| v.is_nan()),
+                    "{} {format:?} hides {bad}",
+                    b.name
+                );
+                assert!(
+                    y[..30].iter().chain(&y[60..]).all(|v| (v - 100.0).abs() < 0.5),
+                    "{}",
+                    b.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn quantizer_keeps_the_limits_and_is_close() {
+    let mut rng = Rng(5);
+    for format in [Format::Q8, Format::Q4] {
+        for case in 0..40 {
+            let (rows, cols) = (1 + rng.below(20), 1 + rng.below(300));
+            let mut w = rng.normals(rows * cols, 0.02);
+            match case % 5 {
+                1 => w.iter_mut().for_each(|v| *v = 0.02),
+                2 => w[0] = 5.0,
+                3 => w.iter_mut().for_each(|v| *v = -v.abs()),
+                4 => w[..cols].fill(0.0),
+                _ => {}
+            }
+            let q = quantize(&w, rows, cols, format);
+            q.check().unwrap();
+            if case % 5 == 0 {
+                let d = q.dequantize();
+                let err: f64 = w.iter().zip(&d).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+                let all: f64 = w.iter().map(|a| (*a as f64).powi(2)).sum();
+                let limit = if format == Format::Q8 { 4e-4 } else { 1.2e-2 };
+                assert!(
+                    err / all < limit,
+                    "{format:?} {rows}x{cols}: relative error {}",
+                    err / all
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_packed_row_comes_back() {
+    let mut rng = Rng(11);
+    let (rows, cols) = (53, 301);
+    let w = rng.normals(rows * cols, 0.02);
+    for b in available() {
+        for format in [Format::F32, Format::Q8, Format::Q4] {
+            let p = Packed::from_f32_with(b, &w, rows, cols, format);
+            let want = if format == Format::F32 {
+                w.clone()
+            } else {
+                quantize(&w, rows, cols, format).dequantize()
+            };
+            let mut out = vec![9.0; cols];
+            for r in 0..rows {
+                p.row(r, &mut out);
+                same_bits(
+                    &out,
+                    &want[r * cols..][..cols],
+                    &format!("{} {format:?} row {r}", b.name),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_bytes_can_be_used_again() {
+    let mut rng = Rng(6);
+    let mut s = Scratch::new();
+    let (rows, cols, n) = (50, 256, 5);
+    let w = rng.normals(rows * cols, 1.0);
+    let x = rng.normals(n * cols, 1.0);
+    for format in [Format::F32, Format::Q8, Format::Q4] {
+        let p = Packed::from_f32(&w, rows, cols, format);
+        let again = Packed::from_bytes(Bytes::from_slice(p.as_bytes()), rows, cols, format).unwrap();
+        let (mut a, mut b) = (vec![0.0; n * rows], vec![0.0; n * rows]);
+        matmul(&p, &x, n, None, &mut a, &mut s);
+        matmul(&again, &x, n, None, &mut b, &mut s);
+        same_bits(&a, &b, "from_bytes");
+        assert!(Packed::from_bytes(Bytes::from_slice(&p.as_bytes()[1..]), rows, cols, format).is_err());
+    }
+}
+
+#[test]
+fn gemm_matches_scalar_bit_for_bit() {
+    let mut rng = Rng(7);
+    let mut s = Scratch::new();
+    for b in others() {
+        for case in 0..150 {
+            let (m, n, k) = match case {
+                0 => (12, 96, 437),
+                1 => (20, 437, 96),
+                2 => (3, 5, 0),
+                _ => (rng.below(20), rng.below(50), 1 + rng.below(600)),
+            };
+            let (sa, sb, sc) = (k + rng.below(5), n + rng.below(5), n + rng.below(5));
+            let a = rng.normals((m * sa).max(1), 1.0);
+            let bm = rng.normals((k * sb).max(1), 1.0);
+            let mut c = vec![9.0; (m * sc).max(1)];
+            let mut want = c.clone();
+            b.gemm_f32(m, n, k, &a, sa, &bm, sb, &mut c, sc, &mut s);
+            scalar::BACKEND.gemm_f32(m, n, k, &a, sa, &bm, sb, &mut want, sc, &mut s);
+            same_bits(&c, &want, &format!("{} gemm {m}x{n}x{k}", b.name));
+        }
+    }
+}
+
+#[test]
+fn depthwise_matches_scalar_bit_for_bit() {
+    let mut rng = Rng(8);
+    for b in others() {
+        for case in 0..80 {
+            let (t, ch) = match case {
+                0 => (0, 8),
+                1 => (1, 768),
+                2 => (3, 768),
+                3 => (437, 768),
+                _ => (rng.below(30), 1 + rng.below(100)),
+            };
+            let (x, k, bias) = (rng.normals(t * ch, 1.0), rng.normals(9 * ch, 1.0), rng.normals(ch, 1.0));
+            let (mut y, mut want) = (vec![1.0; t * ch], vec![2.0; t * ch]);
+            b.depthwise_9(&x, t, ch, &k, &bias, &mut y);
+            scalar::BACKEND.depthwise_9(&x, t, ch, &k, &bias, &mut want);
+            same_bits(&y, &want, &format!("{} depthwise t={t} channels={ch}", b.name));
+            if t >= 9 {
+                let rows: [&[f32]; 9] = std::array::from_fn(|i| &x[i * ch..][..ch]);
+                b.weighted_sum_9(rows, &k, &bias, &mut y[..ch]);
+                scalar::BACKEND.weighted_sum_9(rows, &k, &bias, &mut want[..ch]);
+                same_bits(&y[..ch], &want[..ch], "weighted_sum_9");
+            }
+        }
+    }
+}
+
+fn close(a: &[f32], b: &[f32], ulps: f32, floor: f32, what: &str) {
+    for (i, (a, b)) in a.iter().zip(b).enumerate() {
+        let ok = a.to_bits() == b.to_bits()
+            || (a.is_nan() && b.is_nan())
+            || (a - b).abs() <= b.abs() * ulps * f32::EPSILON + floor;
+        assert!(ok, "{what}: value {i} is {a:e}, scalar says {b:e}");
+    }
+}
+
+#[test]
+fn vector_helpers_are_within_a_few_ulp() {
+    let mut rng = Rng(9);
+    let s = &scalar::BACKEND;
+    for b in others() {
+        for case in 0..200 {
+            let n = if case < 20 { case } else { rng.below(3000) };
+            let spread = [0.1, 1.0, 10.0, 100.0][case % 4];
+            let mut x = rng.normals(n, spread);
+            for (v, special) in x
+                .iter_mut()
+                .zip([0.0, -0.0, 88.0, -87.0, -104.0, 200.0, -2000.0, 1e-30, 3e4])
+            {
+                if case % 5 == 0 {
+                    *v = special;
+                }
+            }
+            let up = rng.normals(n, 1.0);
+            let run = |f: fn(&Backend, &mut Vec<f32>, &[f32]), ulps: f32, floor: f32, what: &str| {
+                let (mut a, mut w) = (x.clone(), x.clone());
+                f(b, &mut a, &up);
+                f(s, &mut w, &up);
+                close(&a, &w, ulps, floor, &format!("{} {what} n={n}", b.name));
+            };
+            run(|b, x, _| (b.silu)(x), 6.0, 1e-34, "silu");
+            run(
+                |b, x, u| {
+                    let g = x.clone();
+                    b.swiglu(&g, u, x)
+                },
+                6.0,
+                1e-34,
+                "swiglu",
+            );
+            run(
+                |b, x, u| {
+                    let g = x.clone();
+                    b.glu(u, &g, x)
+                },
+                6.0,
+                1e-34,
+                "glu",
+            );
+            run(|b, x, u| b.add_scaled(x, u, 0.37), 0.0, 0.0, "add_scaled");
+            run(
+                |b, x, _| {
+                    x.iter_mut().for_each(|v| *v = v.min(88.3));
+                    (b.exp)(x)
+                },
+                3.0,
+                1.2e-38,
+                "exp",
+            );
+            run(
+                |b, x, _| {
+                    x.iter_mut().for_each(|v| *v = v.abs().max(1.2e-38));
+                    (b.log)(x)
+                },
+                3.0,
+                6e-8,
+                "log",
+            );
+            if n > 0 {
+                run(
+                    |b, x, _| {
+                        let c = x.len();
+                        b.softmax_rows(x, c)
+                    },
+                    60.0,
+                    1e-37,
+                    "softmax",
+                );
+                run(
+                    |b, x, u| {
+                        let g = x.clone();
+                        b.rms_norm(&g, u, 2.44e-10, x)
+                    },
+                    12.0,
+                    0.0,
+                    "rms_norm",
+                );
+            }
+            let half = n / 2;
+            let (cos, sin): (Vec<f32>, Vec<f32>) = (0..half).map(|i| ((i as f32).cos(), (i as f32).sin())).unzip();
+            let (mut a, mut w) = (x[..half * 2].to_vec(), x[..half * 2].to_vec());
+            b.rotate(&mut a, &cos, &sin);
+            s.rotate(&mut w, &cos, &sin);
+            same_bits(&a, &w, "rotate");
+        }
+    }
+}
+
+#[test]
+fn rms_norm_of_zeros_is_zero_and_softmax_sums_to_one() {
+    let mut rng = Rng(10);
+    for b in available() {
+        let mut y = vec![1.0; 768];
+        b.rms_norm(&vec![0.0; 768], &vec![2.0; 768], 2.44e-10, &mut y);
+        assert!(y.iter().all(|v| *v == 0.0));
+        let mut x = rng.normals(5 * 437, 20.0);
+        b.softmax_rows(&mut x, 437);
+        for row in x.chunks(437) {
+            assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        }
+        let mut x = vec![f32::NEG_INFINITY; 20];
+        x[3] = 1.0;
+        b.softmax_rows(&mut x, 20);
+        assert!(
+            x[3] == 1.0 && x.iter().sum::<f32>() == 1.0,
+            "{}: masked softmax",
+            b.name
+        );
+    }
+}
+
+#[test]
+fn portable_codes_and_scales_become_the_same_weights() {
+    let mut rng = Rng(12);
+    for format in [Format::Q8, Format::Q4] {
+        for group in [32, 64, 128, 384] {
+            let (rows, cols) = (20, 384);
+            let top = if format == Format::Q8 { 127 } else { 7 };
+            let codes: Vec<i8> = rng
+                .normals(rows * cols, top as f32 / 3.0)
+                .iter()
+                .map(|v| v.clamp(-(top as f32), top as f32) as i8)
+                .collect();
+            let scales = rng.normals(rows * cols / group, 0.01);
+            let q = Quantized::from_scaled(&codes, &scales, group, rows, cols, format);
+            q.check().unwrap();
+            let packed = Packed::from_quantized(&codes, &scales, rows, cols, format);
+            let mut row = vec![0.0; cols];
+            packed.row(7, &mut row);
+            same_bits(&row, &q.dequantize()[7 * cols..][..cols], "from_quantized");
+            let want: Vec<f32> = (0..rows * cols).map(|i| codes[i] as f32 * scales[i / group]).collect();
+            if format == Format::Q4 {
+                assert_eq!(q.w, codes);
+            }
+            let err: f32 = q.dequantize().iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum();
+            let all: f32 = want.iter().map(|a| a * a).sum();
+            let limit = if format == Format::Q8 { 4e-4 } else { 1e-7 };
+            assert!(
+                err / all < limit,
+                "{format:?} groups of {group}: relative error {}",
+                err / all
+            );
+        }
+    }
+}
