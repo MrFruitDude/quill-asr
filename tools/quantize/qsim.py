@@ -237,10 +237,12 @@ class Model:
             s = spec_of(n)
             if s != self.spec[n]:
                 if s is not None and len(s) > 3:
-                    self.mat[n] = self.fitted(n, s)
+                    w = self.fitted(n, s)
                 else:
-                    w = self.raw(n).to(self.dev)
-                    self.mat[n] = w if s is None else quant_w(w, s[0], s[1], s[2], None if imp is None else imp.get(n))
+                    w = self.raw(n)
+                    if s is not None:
+                        w = quant_w(w, s[0], s[1], s[2], None if imp is None else imp.get(n))
+                self.mat[n].copy_(w)  # rounded on the CPU and written in place, or the GPU's memory gets full of holes
                 self.spec[n] = s
             size += size_of(*self.mat[n].shape, s)
         return size

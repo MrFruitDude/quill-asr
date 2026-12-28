@@ -20,7 +20,7 @@ KINDS = {
 sens = [mix("w8"), mix("w8 row")]
 sens[1]["rules"] = [[ALL, [8, 0, True]]]
 sens += [mix("enc4", [E, G4]), mix("enc5", [E, G5]), mix("all4", [ALL, G4]), mix("all5", [ALL, G5]),
-         mix("enc4 plain", [E, [4, 128, True]]), mix("enc5 plain", [E, [5, 128, True]]), mix("enc6 plain", [E, [6, 128, True]])]
+         mix("enc6 plain", [E, [6, 128, True]])]
 sens += [mix(f"4: {k}", [r, G4]) for k, r in KINDS.items()]
 sens += [mix(f"4: enc layer {i}", [rf"^encoder\.layers\.{i}\.", G4]) for i in range(24)]
 sens += [mix(f"4: dec layer {i}", [rf"_decoder\.layers\.{i}\.", G4]) for i in range(4)]

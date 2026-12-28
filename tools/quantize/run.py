@@ -48,7 +48,7 @@ class Fitted(qsim.Model):
     fit_dir = None
 
     def fitted(self, n, s):
-        return fit.unpack(torch.load(f"{self.fit_dir}/{s[3]}/{n}.pt", map_location="cpu")).to(self.dev)
+        return fit.unpack(torch.load(f"{self.fit_dir}/{s[3]}/{n}.pt", map_location="cpu"))
 
 
 @torch.inference_mode()
