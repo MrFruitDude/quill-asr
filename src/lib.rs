@@ -151,8 +151,9 @@ struct Piece {
     /// features and the samples. Then only the encoded frames are still needed, and what the decoder keeps of them takes
     /// the rest.
     arena: Vec<f32>,
-    /// Where that is.
+    /// Where that is, and for how many frames.
     memory: Range<usize>,
+    frames: usize,
     cache: Cache,
     tokens: Vec<u32>,
     /// Tokens the decoder has seen.
@@ -169,6 +170,7 @@ impl Piece {
             pieces.push(Piece {
                 arena: Vec::new(),
                 memory: 0..0,
+                frames: 0,
                 cache: Cache::new(&model.config.decoder),
                 tokens: Vec::new(),
                 seen: 0,
@@ -258,7 +260,7 @@ impl<'a> Session<'a> {
         let (encoded, memory) = arena.split_at_mut(t * width);
         let size = model.decoder.space(t);
         model.decoder.begin(encoded, &mut memory[..size], workers);
-        (piece.memory, piece.done) = (t * width..t * width + size, false);
+        (piece.memory, piece.frames, piece.done) = (t * width..t * width + size, t, false);
         Ok(taken)
     }
 
@@ -324,7 +326,8 @@ impl<'a> Session<'a> {
         let model = self.model;
         let piece = Piece::fresh(&mut self.pieces, 0, model);
         let known: usize = encoded.iter().map(|x| x.len()).sum();
-        let size = model.decoder.space(known / model.config.encoder.width);
+        piece.frames = known / model.config.encoder.width;
+        let size = model.decoder.space(piece.frames);
         let (x, memory) = room(&mut piece.arena, known + size).split_at_mut(known);
         let mut at = 0;
         for part in encoded {
@@ -354,6 +357,7 @@ impl<'a> Session<'a> {
                 .map(|p| Sequence {
                     tokens: &p.tokens[p.seen..],
                     memory: &p.arena[p.memory.clone()],
+                    frames: p.frames,
                     cache: &mut p.cache,
                 })
                 .collect();

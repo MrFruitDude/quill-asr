@@ -352,8 +352,8 @@ impl Encoder {
                 return false;
             }
             let (k_all, v_all, before) = (&*k, &*v, past.as_ref().map(|(p, _)| &**p));
-            share(workers, t, width, [&mut *q], |worker, range, [q]| {
-                self.attend(i, range, q, k_all, v_all, before, worker);
+            share(workers, t, width, [&mut *q], |worker, _, [q]| {
+                self.attend(i, q, k_all, v_all, before, worker);
             });
             if let Some((past, keep)) = &mut past {
                 past.keep(i, &k[..*keep * width], &v[..*keep * width]);
@@ -433,58 +433,34 @@ impl Encoder {
         }
     }
 
-    /// Attention of the queries `q` for rows `range` over the frames of the past and the new ones, `k` and `v`.
-    #[allow(clippy::too_many_arguments)]
-    fn attend(
-        &self,
-        i: usize,
-        range: Range<usize>,
-        q: &mut [f32],
-        k: &[f32],
-        v: &[f32],
-        past: Option<&Past>,
-        w: &mut Worker,
-    ) {
+    /// Attention of the queries `q` over the frames of the past and the new ones, `k` and `v`. The result takes their place.
+    fn attend(&self, i: usize, q: &mut [f32], k: &[f32], v: &[f32], past: Option<&Past>, w: &mut Worker) {
         let (width, head) = (self.size.width, self.size.head);
+        let past = past.filter(|p| p.held > 0);
         let old = past.map_or(0, |p| p.held);
-        let t = old + k.len() / width;
-        let space = room(&mut w.space, (head + BLOCK + head) * t + head);
-        let (keys, space) = space.split_at_mut(head * t);
-        let (scores, space) = space.split_at_mut(BLOCK * t);
-        let (joined, row) = space.split_at_mut(head * t);
+        let (n, t) = (q.len() / width, old + k.len() / width);
+        let size = kernels::attention_len(t, head);
+        let widened = if past.is_some() { 2 * t * head } else { 0 };
+        let (packed, joined) = room(&mut w.space, size + widened).split_at_mut(size);
         for (j, at) in (0..width).step_by(head).enumerate() {
-            // The keys of this head, one row per dimension.
-            let mut turn = |n: usize, row: &[f32]| {
-                for (d, &x) in row.iter().enumerate() {
-                    keys[d * t + n] = x;
-                }
-            };
-            for (n, k) in k.chunks_exact(width).enumerate() {
-                turn(old + n, &k[at..at + head]);
-            }
-            let (values, stride) = match past {
-                Some(past) if old > 0 => {
-                    let layer = &past.layers[i - past.first_layer];
-                    let (before, new) = joined.split_at_mut(old * head);
-                    for (n, value) in before.chunks_exact_mut(head).enumerate() {
-                        layer.keys.widen(n, j, head, width, row);
-                        turn(n, row);
-                        layer.values.widen(n, j, head, width, value);
+            if let Some(past) = past {
+                // Keys and values of the past are kept in 8 bits. One head at a time becomes f32 again, followed by the new rows.
+                let layer = &past.layers[i - past.first_layer];
+                let (keys, values) = joined.split_at_mut(t * head);
+                for (rows, new, joined) in [(&layer.keys, k, &mut *keys), (&layer.values, v, &mut *values)] {
+                    let (before, after) = joined.split_at_mut(old * head);
+                    for (n, row) in before.chunks_exact_mut(head).enumerate() {
+                        rows.widen(n, j, head, width, row);
                     }
-                    for (to, v) in new.chunks_exact_mut(head).zip(v.chunks_exact(width)) {
-                        to.copy_from_slice(&v[at..at + head]);
+                    for (to, row) in after.chunks_exact_mut(head).zip(new.chunks_exact(width)) {
+                        to.copy_from_slice(&row[at..at + head]);
                     }
-                    (&*joined, head)
                 }
-                _ => (&v[at..], width),
-            };
-            for (b, [q]) in rows(range.clone(), width, [&mut *q]) {
-                let (n, scores) = (b.len(), &mut scores[..b.len() * t]);
-                kernels::gemm_f32(n, t, head, &q[at..], width, keys, t, scores, t, &mut w.scratch);
-                kernels::softmax_rows(scores, t);
-                let out = &mut q[at..];
-                kernels::gemm_f32(n, head, t, scores, t, values, stride, out, width, &mut w.scratch);
+                kernels::attention_pack(keys, head, values, head, t, head, packed);
+            } else {
+                kernels::attention_pack(&k[at..], width, &v[at..], width, t, head, packed);
             }
+            kernels::attention(packed, t, head, &mut q[at..], width, n, None, &mut w.scratch);
         }
         w.lap(Part::Attention);
     }
@@ -913,7 +889,7 @@ mod tests {
                 encoder.before(i, first, &mut x, [&mut q, &mut k, &mut v], &rotary, &mut worker);
                 let join = |old: &[f32], new: &[f32]| [old, new].concat();
                 let (all_k, all_v) = (join(&held[0], &k), join(&held[1], &v));
-                encoder.attend(i, 0..n, &mut q, &all_k, &all_v, None, &mut worker);
+                encoder.attend(i, &mut q, &all_k, &all_v, None, &mut worker);
                 encoder.after(i, 0..n, &mut x, &q, &mut g, &mut worker);
                 let all_g = join(&held[2], &g);
                 // The convolution over all rows, of which only the new ones are used.

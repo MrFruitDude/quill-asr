@@ -44,7 +44,7 @@ impl Default for Steps {
             block: 24,
             ahead: 12,
             words: true,
-            peek: 12,
+            peek: 24,
             stretch: 100,
             whole: false,
             pause: 40,

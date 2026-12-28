@@ -105,6 +105,8 @@ pub struct Sequence<'a> {
     pub tokens: &'a [u32],
     /// What [`Decoder::begin`] wrote for its clip.
     pub memory: &'a [f32],
+    /// Its encoder frames.
+    pub frames: usize,
     pub cache: &'a mut Cache,
 }
 
@@ -125,36 +127,42 @@ impl Decoder {
 
     /// Values that `begin` writes for `t` encoder frames.
     pub fn space(&self, t: usize) -> usize {
-        self.layers.len() * 2 * self.size.heads * self.size.head * t
+        self.layers.len() * self.size.heads * kernels::attention_len(t, self.size.head)
     }
 
-    /// Starts a clip: computes the keys and values of its encoder frames once for all tokens. `memory` gets, per layer,
-    /// the keys (`heads * head` rows of `t`) and the values (`t` rows of `heads * head`).
+    /// Starts a clip: prepares the keys and values of its encoder frames once for all tokens. `memory` gets them for every
+    /// layer and head.
     pub fn begin(&self, encoded: &[f32], memory: &mut [f32], workers: &mut [Worker]) {
-        let width = self.size.heads * self.size.head;
+        let head = self.size.head;
+        let width = self.size.heads * head;
         let from = self.layers[0].memory.cols();
         let t = encoded.len() / from;
+        let size = kernels::attention_len(t, head);
+        let layers = self.layers.len();
         share(
             workers,
-            self.layers.len(),
-            2 * width * t,
+            layers,
+            self.size.heads * size,
             [memory],
             |worker, range, [memory]| {
-                for (i, memory) in range.zip(memory.chunks_exact_mut((2 * width * t).max(1))) {
-                    let layer = &self.layers[i];
-                    let (keys, values) = memory.split_at_mut(width * t);
-                    let (both, k) = room(&mut worker.space, BLOCK * 2 * width + width).split_at_mut(BLOCK * 2 * width);
+                for (layer, memory) in self.layers[range]
+                    .iter()
+                    .zip(memory.chunks_exact_mut(self.size.heads * size))
+                {
+                    // Rows of keys and then values, for all heads.
+                    let (both, k) = room(&mut worker.space, (2 * t + 1) * width).split_at_mut(2 * t * width);
                     for b in blocks(0..t, BLOCK) {
-                        let both = &mut both[..b.len() * 2 * width];
                         let encoded = &encoded[b.start * from..b.end * from];
+                        let both = &mut both[b.start * 2 * width..b.end * 2 * width];
                         kernels::matmul(&layer.memory, encoded, b.len(), None, both, &mut worker.scratch);
-                        for (n, both) in b.zip(both.chunks_exact(2 * width)) {
+                        for both in both.chunks_exact_mut(2 * width) {
                             kernels::rms_norm(&both[..width], layer.cross_k_norm.as_f32(), self.eps, k);
-                            for (d, &k) in k.iter().enumerate() {
-                                keys[d * t + n] = k;
-                            }
-                            values[n * width..][..width].copy_from_slice(&both[width..]);
+                            both[..width].copy_from_slice(k);
                         }
+                    }
+                    for (at, packed) in (0..width).step_by(head).zip(memory.chunks_exact_mut(size)) {
+                        let (k, v) = (&both[at..], &both[width + at..]);
+                        kernels::attention_pack(k, 2 * width, v, 2 * width, t, head, packed);
                     }
                 }
                 worker.lap(Part::DecoderMemory);
@@ -303,34 +311,27 @@ impl Decoder {
         let (width, head) = (self.size.width, self.size.head);
         let heads = self.size.heads * head;
         let n = x.len() / width;
-        let frames = |s: &Sequence| s.memory.len() / self.space(1);
-        let most = sequences.iter().map(|s| s.tokens.len() * frames(s)).max().unwrap_or(0);
-        let space = room(&mut w.space, n * (width + 2 * heads) + most);
+        let space = room(&mut w.space, n * (width + 2 * heads));
         let (h, space) = space.split_at_mut(n * width);
-        let (sums, space) = space.split_at_mut(n * heads);
-        let (q, scores) = space.split_at_mut(n * heads);
+        let (raw, q) = space.split_at_mut(n * heads);
         kernels::rms_norm(x, layer.cross_norm.as_f32(), self.eps, h);
-        kernels::matmul(&layer.cross_q, h, n, None, sums, &mut w.scratch);
-        kernels::rms_norm(sums, layer.cross_q_norm.as_f32(), self.eps, q);
+        kernels::matmul(&layer.cross_q, h, n, None, raw, &mut w.scratch);
+        kernels::rms_norm(raw, layer.cross_q_norm.as_f32(), self.eps, q);
+        let looking = i + LOOKING >= self.layers.len();
         let mut row = 0;
         for s in sequences {
-            let (n, t) = (s.tokens.len(), frames(s));
-            let (keys, values) = s.memory[i * 2 * heads * t..][..2 * heads * t].split_at(heads * t);
-            let scores = &mut scores[..n * t];
+            let (n, t) = (s.tokens.len(), s.frames);
+            let size = kernels::attention_len(t, head);
+            let memory = &s.memory[i * self.size.heads * size..];
             s.cache.look.resize(t, 0.);
-            for at in (0..heads).step_by(head) {
-                let (q, keys) = (&q[row * heads + at..], &keys[at * t..]);
-                kernels::gemm_f32(n, t, head, q, heads, keys, t, scores, t, &mut w.scratch);
-                kernels::softmax_rows(scores, t);
-                if i + LOOKING >= self.layers.len() {
-                    kernels::add_scaled(&mut s.cache.look, &scores[(n - 1) * t..], 1.);
-                }
-                let (values, out) = (&values[at..], &mut sums[row * heads + at..]);
-                kernels::gemm_f32(n, head, t, scores, t, values, heads, out, heads, &mut w.scratch);
+            for (at, packed) in (0..heads).step_by(head).zip(memory.chunks_exact(size)) {
+                let seen = looking.then_some(&mut s.cache.look[..]);
+                let q = &mut q[row * heads + at..];
+                kernels::attention(packed, t, head, q, heads, n, seen, &mut w.scratch);
             }
             row += n;
         }
-        kernels::matmul(&layer.cross_out, sums, n, None, h, &mut w.scratch);
+        kernels::matmul(&layer.cross_out, q, n, None, h, &mut w.scratch);
         kernels::add_scaled(x, h, 1.);
     }
 }

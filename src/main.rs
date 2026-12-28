@@ -22,10 +22,10 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
                     Without clips: serve calls over standard input and output (src/serve.rs)
   --wait            live: begin the final text only when the clip is over, not in every pause
   --steady          serving calls: do all work after every packet, however fast they come (for tests)
-  --early 0.96      live: early words every 0.96 or 1.92 s of speech, or off
+  --early 1.92      live: early words every 0.96 or 1.92 s of speech, or off
   --pause 0.4       live: seconds a pause has to last before the final text is prepared
   --whole           live: take the final text from a full pass over the turn
-  --steps 24,12,12,100  live, in frames of 80 ms: how many become final at once, how many are heard after them, how often
+  --steps 24,12,24,100  live, in frames of 80 ms: how many become final at once, how many are heard after them, how often
                     early words come in between, and how far they go back before they start afresh in a pause
   --profile         print the CPU time of every part
   --trace FILE      write values inside the network for the first clip (one thread)";
@@ -185,7 +185,8 @@ fn run() -> Result<()> {
                 .map(|p| p.seconds[part as usize]);
             spent.sum::<f64>()
         });
-        let all: f64 = sums.iter().sum();
+        // Digital silence costs nothing at all, and nothing cannot be divided by.
+        let all = sums.iter().sum::<f64>().max(1e-9);
         eprintln!("loading took {loaded:.2} s. CPU time for {seconds:.1} s of audio:");
         for (part, spent) in PARTS.iter().zip(sums) {
             let share = 100. * spent / all;
