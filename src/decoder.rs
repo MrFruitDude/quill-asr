@@ -87,6 +87,15 @@ impl Cache {
     }
 }
 
+/// One text that is being written.
+pub struct Sequence<'a> {
+    /// Tokens the decoder has not seen yet.
+    pub tokens: &'a [u32],
+    /// What [`Decoder::begin`] wrote for its clip.
+    pub memory: &'a [f32],
+    pub cache: &'a mut Cache,
+}
+
 impl Decoder {
     pub fn load(source: &impl Source) -> Result<Decoder> {
         let config = source.config();
@@ -141,81 +150,63 @@ impl Decoder {
         );
     }
 
-    /// Adds `tokens` to the sequence and writes what may follow the last `logits.len() / vocab` of them.
-    pub fn step(&self, tokens: &[u32], memory: &[f32], cache: &mut Cache, logits: &mut [f32], w: &mut Worker) {
-        let (size, n) = (&self.size, tokens.len());
-        let (width, head) = (size.width, size.head);
-        let all_heads = size.heads * head;
-        let (past, total) = (cache.length, cache.length + n);
-        cache.reserve(total, size);
+    /// Adds the new tokens of every sequence and writes what may follow, `vocab` scores per sequence.
+    ///
+    /// A step is limited by reading the weights from memory. Several sequences in one step read them once, and as no row of a
+    /// product depends on the other rows, each gets the same scores as alone.
+    pub fn step(&self, sequences: &mut [Sequence], logits: &mut [f32], w: &mut Worker) {
+        let (size, n) = (&self.size, sequences.iter().map(|s| s.tokens.len()).sum::<usize>());
+        let width = size.width;
         let mut x = vec![0.; n * width];
-        for (&token, x) in tokens.iter().zip(x.chunks_exact_mut(width)) {
+        let tokens = sequences.iter().flat_map(|s| s.tokens);
+        for (&token, x) in tokens.zip(x.chunks_exact_mut(width)) {
             self.output.row(token as usize, x);
+        }
+        for s in sequences.iter_mut() {
+            s.cache.reserve(s.cache.length + s.tokens.len(), size);
         }
 
         for (i, layer) in self.layers.iter().enumerate() {
-            self.look_back(layer, i, &mut x, past, cache, w);
+            self.look_back(layer, i, &mut x, sequences, w);
             w.lap(Part::DecoderSelf);
-
-            // Cross-attention.
-            let t = memory.len() / self.space(1);
-            let space = room(&mut w.space, n * (width + 2 * all_heads + t));
-            let (h, space) = space.split_at_mut(n * width);
-            let (raw, space) = space.split_at_mut(n * all_heads);
-            let (q, scores) = space.split_at_mut(n * all_heads);
-            kernels::rms_norm(&x, layer.cross_norm.as_f32(), self.eps, h);
-            kernels::matmul(&layer.cross_q, h, n, None, raw, &mut w.scratch);
-            kernels::rms_norm(raw, layer.cross_q_norm.as_f32(), self.eps, q);
-            let (keys, values) = memory[i * 2 * all_heads * t..][..2 * all_heads * t].split_at(all_heads * t);
-            for at in (0..all_heads).step_by(head) {
-                kernels::gemm_f32(
-                    n,
-                    t,
-                    head,
-                    &q[at..],
-                    all_heads,
-                    &keys[at * t..],
-                    t,
-                    scores,
-                    t,
-                    &mut w.scratch,
-                );
-                kernels::softmax_rows(scores, t);
-                let (values, out) = (&values[at..], &mut raw[at..]);
-                kernels::gemm_f32(n, head, t, scores, t, values, all_heads, out, all_heads, &mut w.scratch);
-            }
-            kernels::matmul(&layer.cross_out, raw, n, None, h, &mut w.scratch);
-            kernels::add_scaled(&mut x, h, 1.);
+            self.listen(layer, i, &mut x, sequences, w);
             w.lap(Part::DecoderCross);
-
             layer.ffn.add(&mut x, self.eps, &mut w.space, &mut w.scratch);
             w.lap(Part::DecoderFeedForward);
             if let Some(trace) = &mut w.trace {
-                trace.put(&format!("dec.layer{i}.out"), width, past, &x);
+                trace.put(&format!("dec.layer{i}.out"), width, sequences[0].cache.length, &x);
             }
         }
-        cache.length = total;
 
-        let wanted = logits.len() / self.vocab;
-        let last = &x[(n - wanted) * width..];
-        let h = room(&mut w.space, last.len());
+        // Only the last token of each sequence says something new.
+        let count = sequences.len();
+        let (last, h) = room(&mut w.space, 2 * count * width).split_at_mut(count * width);
+        let mut end = 0;
+        for (s, last) in sequences.iter_mut().zip(last.chunks_exact_mut(width)) {
+            end += s.tokens.len();
+            last.copy_from_slice(&x[(end - 1) * width..end * width]);
+            s.cache.length += s.tokens.len();
+        }
         kernels::rms_norm(last, self.norm.as_f32(), self.eps, h);
-        kernels::matmul(&self.output, h, wanted, None, logits, &mut w.scratch);
+        kernels::matmul(&self.output, h, count, None, logits, &mut w.scratch);
         w.lap(Part::DecoderOutput);
         if let Some(trace) = &mut w.trace {
-            trace.put("dec.logits", self.vocab, total - wanted, logits);
+            trace.put("dec.logits", self.vocab, sequences[0].cache.length - 1, logits);
         }
     }
 
     /// Self-attention over all tokens so far, with fewer key heads than query heads.
-    fn look_back(&self, layer: &Layer, i: usize, x: &mut [f32], past: usize, cache: &mut Cache, w: &mut Worker) {
+    fn look_back(&self, layer: &Layer, i: usize, x: &mut [f32], sequences: &mut [Sequence], w: &mut Worker) {
         let size = &self.size;
-        let (width, head, room_for) = (size.width, size.head, cache.capacity);
+        let (width, head) = (size.width, size.head);
         let (q_width, kv_width) = (size.heads * head, size.kv_heads * head);
         let all_width = q_width + 2 * kv_width;
         let n = x.len() / width;
-        let total = past + n;
-        let space = room(&mut w.space, n * (width + all_width + q_width + total) + kv_width);
+        let most = sequences
+            .iter()
+            .map(|s| s.tokens.len() * (s.cache.length + s.tokens.len()));
+        let most = most.max().unwrap_or(0);
+        let space = room(&mut w.space, n * (width + all_width + q_width) + kv_width + most);
         let (h, space) = space.split_at_mut(n * width);
         let (all, space) = space.split_at_mut(n * all_width);
         let (q, space) = space.split_at_mut(n * q_width);
@@ -223,60 +214,104 @@ impl Decoder {
         kernels::rms_norm(x, layer.self_norm.as_f32(), self.eps, h);
         kernels::matmul(&layer.self_in, h, n, None, all, &mut w.scratch);
 
-        let place = i * kv_width * room_for..(i + 1) * kv_width * room_for;
-        let (keys, values) = (&mut cache.keys[place.clone()], &mut cache.values[place]);
-        for (t, (all, q)) in all.chunks_exact(all_width).zip(q.chunks_exact_mut(q_width)).enumerate() {
-            let (raw_q, kv) = all.split_at(q_width);
-            let (raw_k, v) = kv.split_at(kv_width);
-            kernels::rms_norm(raw_q, layer.self_q_norm.as_f32(), self.eps, q);
-            kernels::rms_norm(raw_k, layer.self_k_norm.as_f32(), self.eps, k);
-            cache.rotary.turn(past + t, q);
-            cache.rotary.turn(past + t, k);
-            for (d, &k) in k.iter().enumerate() {
-                keys[d * room_for + past + t] = k;
-            }
-            for (j, v) in v.chunks_exact(head).enumerate() {
-                values[(j * room_for + past + t) * head..][..head].copy_from_slice(v);
+        let mut rows = all.chunks_exact(all_width).zip(q.chunks_exact_mut(q_width));
+        for s in sequences.iter_mut() {
+            let (past, stride) = (s.cache.length, s.cache.capacity);
+            let place = i * kv_width * stride..(i + 1) * kv_width * stride;
+            let (keys, values) = (&mut s.cache.keys[place.clone()], &mut s.cache.values[place]);
+            for (t, (all, q)) in (past..past + s.tokens.len()).zip(rows.by_ref()) {
+                let (raw_q, kv) = all.split_at(q_width);
+                let (raw_k, v) = kv.split_at(kv_width);
+                kernels::rms_norm(raw_q, layer.self_q_norm.as_f32(), self.eps, q);
+                kernels::rms_norm(raw_k, layer.self_k_norm.as_f32(), self.eps, k);
+                s.cache.rotary.turn(t, q);
+                s.cache.rotary.turn(t, k);
+                for (d, &k) in k.iter().enumerate() {
+                    keys[d * stride + t] = k;
+                }
+                for (j, v) in v.chunks_exact(head).enumerate() {
+                    values[(j * stride + t) * head..][..head].copy_from_slice(v);
+                }
             }
         }
 
-        let shared = size.heads / size.kv_heads;
-        for j in 0..size.heads {
-            let block = j / shared * head * room_for;
-            let (keys, values) = (&keys[block..], &values[block..]);
-            kernels::gemm_f32(
-                n,
-                total,
-                head,
-                &q[j * head..],
-                q_width,
-                keys,
-                room_for,
-                scores,
-                total,
-                &mut w.scratch,
-            );
-            for (t, row) in scores.chunks_exact_mut(total).enumerate() {
-                // A token sees itself and what came before it.
-                let (seen, later) = row.split_at_mut(past + t + 1);
-                kernels::softmax_rows(seen, past + t + 1);
-                later.fill(0.);
+        let (shared, mut row) = (size.heads / size.kv_heads, 0);
+        for s in sequences.iter() {
+            let (n, past, stride) = (s.tokens.len(), s.cache.length, s.cache.capacity);
+            let (total, layer) = (past + n, i * kv_width * stride);
+            let scores = &mut scores[..n * total];
+            for j in 0..size.heads {
+                let block = layer + j / shared * head * stride;
+                let (keys, values) = (&s.cache.keys[block..], &s.cache.values[block..]);
+                let at = row * q_width + j * head;
+                kernels::gemm_f32(
+                    n,
+                    total,
+                    head,
+                    &q[at..],
+                    q_width,
+                    keys,
+                    stride,
+                    scores,
+                    total,
+                    &mut w.scratch,
+                );
+                for (t, scores) in scores.chunks_exact_mut(total).enumerate() {
+                    // A token sees itself and what came before it.
+                    let (seen, later) = scores.split_at_mut(past + t + 1);
+                    kernels::softmax_rows(seen, past + t + 1);
+                    later.fill(0.);
+                }
+                // Queries, keys and values are all stored elsewhere by now, so the sums can go where they came from.
+                let out = &mut all[at..];
+                kernels::gemm_f32(
+                    n,
+                    head,
+                    total,
+                    scores,
+                    total,
+                    values,
+                    head,
+                    out,
+                    q_width,
+                    &mut w.scratch,
+                );
             }
-            let out = &mut all[j * head..];
-            kernels::gemm_f32(
-                n,
-                head,
-                total,
-                scores,
-                total,
-                values,
-                head,
-                out,
-                q_width,
-                &mut w.scratch,
-            );
+            row += n;
         }
         kernels::matmul(&layer.self_out, &all[..n * q_width], n, None, h, &mut w.scratch);
+        kernels::add_scaled(x, h, 1.);
+    }
+
+    /// Cross-attention: every token looks at the encoder frames of its own clip.
+    fn listen(&self, layer: &Layer, i: usize, x: &mut [f32], sequences: &[Sequence], w: &mut Worker) {
+        let (width, head) = (self.size.width, self.size.head);
+        let heads = self.size.heads * head;
+        let n = x.len() / width;
+        let frames = |s: &Sequence| s.memory.len() / self.space(1);
+        let most = sequences.iter().map(|s| s.tokens.len() * frames(s)).max().unwrap_or(0);
+        let space = room(&mut w.space, n * (width + 2 * heads) + most);
+        let (h, space) = space.split_at_mut(n * width);
+        let (sums, space) = space.split_at_mut(n * heads);
+        let (q, scores) = space.split_at_mut(n * heads);
+        kernels::rms_norm(x, layer.cross_norm.as_f32(), self.eps, h);
+        kernels::matmul(&layer.cross_q, h, n, None, sums, &mut w.scratch);
+        kernels::rms_norm(sums, layer.cross_q_norm.as_f32(), self.eps, q);
+        let mut row = 0;
+        for s in sequences {
+            let (n, t) = (s.tokens.len(), frames(s));
+            let (keys, values) = s.memory[i * 2 * heads * t..][..2 * heads * t].split_at(heads * t);
+            let scores = &mut scores[..n * t];
+            for at in (0..heads).step_by(head) {
+                let (q, keys) = (&q[row * heads + at..], &keys[at * t..]);
+                kernels::gemm_f32(n, t, head, q, heads, keys, t, scores, t, &mut w.scratch);
+                kernels::softmax_rows(scores, t);
+                let (values, out) = (&values[at..], &mut sums[row * heads + at..]);
+                kernels::gemm_f32(n, head, t, scores, t, values, heads, out, heads, &mut w.scratch);
+            }
+            row += n;
+        }
+        kernels::matmul(&layer.cross_out, sums, n, None, h, &mut w.scratch);
         kernels::add_scaled(x, h, 1.);
     }
 }

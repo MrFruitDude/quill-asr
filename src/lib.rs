@@ -19,8 +19,10 @@ pub use worker::{PARTS, Part, Profile, Trace, Worker};
 
 use audio::Wav;
 use config::Config;
+use decoder::{Cache, Sequence};
 use kernels::Format;
 use pack::{ModelFile, Recorder};
+use std::ops::Range;
 use std::path::Path;
 use weights::{Checkpoint, Source};
 
@@ -91,17 +93,32 @@ pub struct Transcript {
     pub seconds: f64,
 }
 
+/// How many pieces of a long recording are written at the same time.
+const TOGETHER: usize = 4;
+
 /// The working memory for one clip at a time. Keep it for the next clip.
 pub struct Session<'a> {
     model: &'a Model,
     pub workers: Vec<Worker>,
-    /// One block for everything whose size follows from the length of the clip. First it holds the encoder's buffers, the
+    rotary: encoder::Rotary,
+    /// One for a short clip, up to [`TOGETHER`] for a long one.
+    pieces: Vec<Piece>,
+    logits: Vec<f32>,
+}
+
+/// At most 35 s of sound on its way to text.
+struct Piece {
+    /// One block for everything whose size follows from the length of the piece. First it holds the encoder's buffers, the
     /// features and the samples. Then only the encoded frames are still needed, and what the decoder keeps of them takes
     /// the rest.
     arena: Vec<f32>,
-    rotary: encoder::Rotary,
-    cache: decoder::Cache,
-    logits: Vec<f32>,
+    /// Where that is.
+    memory: Range<usize>,
+    cache: Cache,
+    tokens: Vec<u32>,
+    /// Tokens the decoder has seen.
+    seen: usize,
+    done: bool,
 }
 
 impl<'a> Session<'a> {
@@ -109,10 +126,9 @@ impl<'a> Session<'a> {
         Session {
             model,
             workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
-            arena: Vec::new(),
             rotary: encoder::Rotary::new(&model.config.encoder),
-            cache: decoder::Cache::new(&model.config.decoder),
-            logits: vec![0.; model.config.vocab],
+            pieces: Vec::new(),
+            logits: Vec::new(),
         }
     }
 
@@ -120,10 +136,16 @@ impl<'a> Session<'a> {
         let prompt = self.prompt(request)?;
         let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
         while at < wav.len {
-            let (taken, heard) = self.chunk(wav, at, &prompt)?;
-            at += taken;
-            texts.push(self.model.tokenizer.decode(&heard));
-            tokens.push(heard);
+            let mut count = 0;
+            while at < wav.len && count < TOGETHER {
+                at += self.listen(count, wav, at, &prompt)?;
+                count += 1;
+            }
+            self.write(count);
+            for piece in &mut self.pieces[..count] {
+                texts.push(self.model.tokenizer.decode(&piece.tokens));
+                tokens.push(std::mem::take(&mut piece.tokens));
+            }
         }
         let spaced = request.language.as_deref().map(|l| l != "ja" && l != "zh");
         Ok(Transcript {
@@ -152,17 +174,31 @@ impl<'a> Session<'a> {
         .collect()
     }
 
-    /// Transcribes at most 35 s from sample `at` on. Returns how many samples that were, and the tokens.
-    fn chunk(&mut self, wav: &mut Wav, at: usize, prompt: &[u32]) -> Result<(usize, Vec<u32>)> {
+    /// Encodes at most 35 s from sample `at` on, as piece `i`. Returns how many samples that were.
+    fn listen(&mut self, i: usize, wav: &mut Wav, at: usize, prompt: &[u32]) -> Result<usize> {
         let (model, workers) = (self.model, &mut self.workers);
         let (mels, width) = (model.config.mels, model.config.encoder.width);
-        let mut tokens = prompt.to_vec();
+        if i == self.pieces.len() {
+            self.pieces.push(Piece {
+                arena: Vec::new(),
+                memory: 0..0,
+                cache: Cache::new(&model.config.decoder),
+                tokens: Vec::new(),
+                seen: 0,
+                done: true,
+            });
+        }
+        let piece = &mut self.pieces[i];
+        piece.tokens = prompt.to_vec();
+        (piece.seen, piece.done) = (0, true);
+        piece.cache.cut(0);
+
         let mut taken = (wav.len - at).min(chunk::LONGEST);
         let longest = mel::frames(taken);
         let t = encoder::frames(longest);
         let work = model.encoder.space(t);
         let size = (work + longest * mels + taken).max(t * width + model.decoder.space(t));
-        let arena = room(&mut self.arena, size);
+        let arena = room(&mut piece.arena, size);
 
         workers[0].start();
         let (work, rest) = arena.split_at_mut(work);
@@ -175,7 +211,7 @@ impl<'a> Session<'a> {
         let frames = mel::frames(taken);
         // The deviation of a single frame does not exist.
         if frames < 2 {
-            return Ok((taken, tokens));
+            return Ok(taken);
         }
         let features = &mut features[..frames * mels];
         model.mel.run(&mut samples[..taken], features);
@@ -187,26 +223,39 @@ impl<'a> Session<'a> {
 
         let t = encoder::frames(frames);
         let (encoded, memory) = arena.split_at_mut(t * width);
-        let memory = &mut memory[..model.decoder.space(t)];
-        model.decoder.begin(encoded, memory, workers);
-        self.cache.cut(0);
-        let mut new = 0;
-        while tokens.len() < model.config.max_tokens {
-            model.decoder.step(
-                &tokens[new..],
-                memory,
-                &mut self.cache,
-                &mut self.logits,
-                &mut workers[0],
-            );
-            new = tokens.len();
-            let next = largest(&self.logits);
-            tokens.push(next);
-            if next == model.config.end_token {
-                break;
+        let size = model.decoder.space(t);
+        model.decoder.begin(encoded, &mut memory[..size], workers);
+        (piece.memory, piece.done) = (t * width..t * width + size, false);
+        Ok(taken)
+    }
+
+    /// Writes the texts of the first `count` pieces.
+    fn write(&mut self, count: usize) {
+        let (config, vocab) = (&self.model.config, self.model.config.vocab);
+        let pieces = &mut self.pieces[..count];
+        self.workers[0].start();
+        loop {
+            let mut sequences: Vec<Sequence> = pieces
+                .iter_mut()
+                .filter(|p| !p.done)
+                .map(|p| Sequence {
+                    tokens: &p.tokens[p.seen..],
+                    memory: &p.arena[p.memory.clone()],
+                    cache: &mut p.cache,
+                })
+                .collect();
+            if sequences.is_empty() {
+                return;
+            }
+            let logits = room(&mut self.logits, sequences.len() * vocab);
+            self.model.decoder.step(&mut sequences, logits, &mut self.workers[0]);
+            for (p, logits) in pieces.iter_mut().filter(|p| !p.done).zip(logits.chunks_exact(vocab)) {
+                p.seen = p.tokens.len();
+                let next = largest(logits);
+                p.tokens.push(next);
+                p.done = next == config.end_token || p.tokens.len() == config.max_tokens;
             }
         }
-        Ok((taken, tokens))
     }
 }
 
