@@ -172,6 +172,16 @@ impl Choice {
     }
 }
 
+/// Copies the first values of a panel's results. Nearly always that is all of them, and a fixed length is much faster.
+#[inline(always)]
+fn put<const N: usize>(to: &mut [f32], from: &[f32; N]) {
+    if let Ok(to) = <&mut [f32; N]>::try_from(&mut *to) {
+        *to = *from;
+    } else {
+        to.copy_from_slice(&from[..to.len()]);
+    }
+}
+
 fn share(left: usize, tile: usize, small: usize) -> usize {
     if left > tile && left < tile + small {
         left.div_ceil(2)
@@ -365,6 +375,7 @@ fn matmul_as(
     let panel_bytes = shape.panel_bytes();
     let wide_bytes = shape.wide_bytes();
 
+    let mut sums = [[0f32; PANEL]; TILE];
     let mut done = 0;
     while done < n {
         let batch = if n - done <= BATCH + TILE { n - done } else { BATCH };
@@ -411,7 +422,6 @@ fn matmul_as(
             let (mut row, mut slot) = (0, 0);
             while row < batch {
                 let m = choice.next_tile(batch - row);
-                let mut sums = [[0f32; PANEL]; TILE];
                 let args = Args {
                     panel: panel.as_ptr(),
                     x: q[slot * width..].as_ptr(),
@@ -430,7 +440,7 @@ fn matmul_as(
                     }
                 }
                 for r in 0..m {
-                    y[(done + row + r) * rows + first..][..used].copy_from_slice(&sums[r][..used]);
+                    put(&mut y[(done + row + r) * rows + first..][..used], &sums[r]);
                 }
                 (row, slot) = (row + m, slot + choice.slots(m));
             }
@@ -934,6 +944,7 @@ fn panels_f32(
     }
     assert!(k == 0 || a.len() >= (m - 1) * a_stride + k);
     assert!(m == 1 || (a_stride >= k && c_stride >= n));
+    let mut sums = [[0f32; PANEL]; TILE];
     for p in 0..n.div_ceil(PANEL) {
         let first = p * PANEL;
         let used = PANEL.min(n - first);
@@ -941,7 +952,6 @@ fn panels_f32(
         let mut row = 0;
         while row < m {
             let tile = share(m - row, TILE, 4);
-            let mut sums = [[0f32; PANEL]; TILE];
             let a = a[if k == 0 { 0 } else { row * a_stride }..].as_ptr();
             // SAFETY: `panel` holds k * 8 values, and the check above covers k values in each of the `tile` rows from `a`.
             unsafe {
@@ -958,7 +968,7 @@ fn panels_f32(
             }
             for r in 0..tile {
                 let c = &mut c[(row + r) * c_stride + first..][..used];
-                c.copy_from_slice(&sums[r][..used]);
+                put(c, &sums[r]);
                 if let Some(bias) = bias {
                     c.iter_mut().zip(&bias[first..]).for_each(|(c, b)| *c += b);
                 }
@@ -1096,6 +1106,7 @@ pub fn gemm_half(
         }
     }
     let rows = grown(&mut buffers.a_half, TILE * deep, 0);
+    let mut sums = [[0f32; WIDE]; TILE];
     let mut row = 0;
     while row < m {
         let tile = share(m - row, TILE, 4);
@@ -1108,7 +1119,6 @@ pub fn gemm_half(
         for (p, panel) in halves.chunks_exact(deep * WIDE).enumerate() {
             let first = p * WIDE;
             let used = WIDE.min(n - first);
-            let mut sums = [[0f32; WIDE]; TILE];
             // SAFETY: fp16 was checked. `panel` holds deep * 16 values and `rows` a tile of `tile` rows with `deep` values.
             unsafe {
                 match tile {
@@ -1123,7 +1133,7 @@ pub fn gemm_half(
                 }
             }
             for r in 0..tile {
-                c[(row + r) * c_stride + first..][..used].copy_from_slice(&sums[r][..used]);
+                put(&mut c[(row + r) * c_stride + first..][..used], &sums[r]);
             }
         }
         row += tile;
