@@ -31,4 +31,10 @@ for b in (32, 128):
 a, b = qsim.quant_w(w, 4, 32), fit.fitted(*fit.plain(w, 32, torch.ones(n)))
 print("squared error, qsim and fit:", float(((w - a) ** 2).mean()), float(((w - b) ** 2).mean()))
 print("max/7:", float(((w - qsim.quant_w(w, 4, 32, False)) ** 2).mean()))
+q, s = qsim.quant_codes(w, 8, 32, "window")
+q = q.reshape(-1, 8)
+for idx in ([0, 1, 4, 5], [2, 3, 6, 7]):
+    assert q[:, idx].clamp_min(0).sum(-1).max() <= 128 and q[:, idx].clamp_max(0).sum(-1).min() >= -128
+rel = lambda x: float(((w - x) ** 2).sum() / (w ** 2).sum())
+print("8 bits: per row", rel(qsim.quant_w(w, 8, 0)), "window", rel(qsim.quant_w(w, 8, 32, "window")))
 print("ok")

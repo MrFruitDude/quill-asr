@@ -85,6 +85,9 @@ def quant_codes(w, bits, block, search=True, imp=None):
     else:
         lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
     g = w.reshape(rows, cols // b, b)
+    if search == "window":
+        assert bits == 8 and b == 32
+        return window_codes(g)
     if not search:
         s = (g.abs().amax(-1, keepdim=True) / hi).clamp_min(1e-12)
         return torch.round(g / s).clamp(lo, hi).reshape(rows, cols), s[..., 0]
@@ -111,6 +114,25 @@ def quant_codes(w, bits, block, search=True, imp=None):
         bs = bs.half().float()  # stored as f16
     bs = torch.where(bs == 0, torch.full_like(bs, 1e-7), bs)
     return torch.round(g / bs).clamp(lo, hi).reshape(rows, cols), bs[..., 0]
+
+
+def window_codes(g):
+    """8 bits, one scale per 32 inputs, with the rule that lets AVX2 add two steps in 16 bits: in every 8 inputs, the
+    weights at 0, 1, 4, 5 of one sign sum to at most 128, and so do those at 2, 3, 6, 7. Groups that break it get a
+    larger scale. Same rule and same search as in the x86 packer."""
+    rows, groups, _ = g.shape
+    s = (g.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-12)
+    for _ in range(200):
+        q = torch.round(g / s).clamp(-127, 127)
+        p = q.reshape(rows, groups, 4, 2, 2, 2).transpose(3, 4).reshape(rows, groups, 8, 4)
+        m = torch.maximum(p.clamp_min(0).sum(-1), (-p).clamp_min(0).sum(-1)).amax(-1, keepdim=True)
+        bad = m > 128
+        if not bool(bad.any()):
+            break
+        s = torch.where(bad, s * (m / 128).clamp_min(1.002), s)
+    else:
+        raise RuntimeError("the window rule was not reached")
+    return q.reshape(rows, -1), s[..., 0]
 
 
 def quant_x(x, bits, block):

@@ -6,7 +6,8 @@ One file holds a whole model: sizes, tokens and all weights. It comes with one o
 - **packed**: the same numbers in the order one CPU family wants. `quill pack` writes it from a portable file, once per machine.
 
 Only a packed file is run. It is mapped into memory and used in place, so its pages are shared between processes and can be dropped by
-the system. Packing at every start would put all weights into private memory instead. Packing never rounds: it only moves numbers.
+the system. Packing at every start would put all weights into private memory instead. Packing only moves
+numbers. The one exception: `Q8` codes that break the rule below are rounded again on AVX2.
 
 ## Container
 
@@ -52,6 +53,9 @@ A matrix is `rows` (outputs) x `cols` (inputs), row by row. `weight[r][c] = code
 - `scales` holds `rows * (cols / group)` values, row by row, as `f32` or `f16`. **Scales can be negative**: the largest weight of a group
   may then sit on -8. A kernel must not assume a sign.
 - There are no zero points.
+- `Q8` for AVX2: cut each row into pieces of 8 inputs. Among the codes at 0, 1, 4 and 5 of a piece, the positive ones sum to at most 128 and
+  the negative ones to at least -128. The same holds for those at 2, 3, 6 and 7. The converter's `window` mode (`group` 32) keeps this rule,
+  so that one file gives the same numbers on every CPU. A file without it is valid, but AVX2 has to round those groups a second time.
 
 ## Which tensors
 

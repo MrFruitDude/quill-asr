@@ -36,7 +36,9 @@ def load_clips(meta, splits):
         m = json.loads(line)
         if splits and m["split"] not in splits:
             continue
-        x, sr = sf.read(m.get("path") or f"{root}/wav/{m['name']}.wav", dtype="float32")
+        if "id" in m:  # a manifest of bench
+            m.update(name=m["id"], lang=m["language"])
+        x, sr = sf.read(f"{root}/{m['file']}" if "file" in m else f"{root}/wav/{m['name']}.wav", dtype="float32")
         assert sr == 16000 and x.ndim == 1
         out.append((m, torch.from_numpy(x)))
     return out
