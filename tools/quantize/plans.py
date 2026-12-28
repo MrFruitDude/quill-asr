@@ -25,15 +25,17 @@ sens += [mix(f"4: {k}", [r, G4]) for k, r in KINDS.items()]
 sens += [mix(f"4: enc layer {i}", [rf"^encoder\.layers\.{i}\.", G4]) for i in range(24)]
 sens += [mix(f"4: dec layer {i}", [rf"_decoder\.layers\.{i}\.", G4]) for i in range(4)]
 
-texts = [mix("w8"), mix("enc5 dec8", [E, G5]), mix("enc4 dec8", [E, G4]), mix("enc5 dec4", [E, G5], [ALL, G4]),
-         mix("all5", [ALL, G5]), mix("all4", [ALL, G4]), mix("enc6 plain dec8", [E, [6, 128, True]])]
+LAST = r"^encoder\.layers\.(1[89]|2[0-3])\."
+texts = [mix("w8"), mix("all4", [ALL, G4]), mix("enc4 dec8", [E, G4]), mix("all5", [ALL, G5]),
+         mix("all4, 8: enc 18-23", [LAST, W8], [ALL, G4]), mix("all4 plain", [ALL, [4, 128, True]]),
+         mix("enc5 dec4", [E, G5], [ALL, G4]), mix("enc5 dec8", [E, G5]), mix("enc6 plain dec8", [E, [6, 128, True]])]
 # everything at 4 bits except one part: which 8 bits are worth their bytes? Needs no new kernel.
 SMALL = r"linear_out|pointwise_conv|pre_encode"
 keep = {"att q,k,v": KINDS["att q,k,v"], "att out, conv, sub": SMALL, "ff out": KINDS["ff out"], "ff in": KINDS["ff in"],
         "enc 0-5": r"^encoder\.layers\.[0-5]\.|pre_encode", "enc 6-11": r"^encoder\.layers\.([6-9]|1[01])\.",
-        "enc 12-17": r"^encoder\.layers\.1[2-7]\.", "enc 18-23": r"^encoder\.layers\.(1[89]|2[0-3])\.",
+        "enc 12-17": r"^encoder\.layers\.1[2-7]\.", "enc 18-23": LAST,
         "dec cross": "cross_attention", "dec self": r"_decoder.*self_attention", "dec ffn": r"_decoder.*ffn", "embedding": "embedding"}
-lang = texts[:6] + [mix(f"all4, 8: {k}", [r, W8], [ALL, G4]) for k, r in keep.items()] + texts[6:]
+lang = [t for t in texts if "enc 18-23" not in t["name"]] + [mix(f"all4, 8: {k}", [r, W8], [ALL, G4]) for k, r in keep.items()]
 for n, p in (("sens", sens), ("texts", texts), ("lang", lang)):
     json.dump(p, open(f"{sys.argv[1]}/{n}.json", "w"), indent=1)
     print(n, len(p))
