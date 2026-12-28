@@ -3,7 +3,7 @@
 //! file with the same container, which is made once for all CPUs and turned into a packed one with `quill --pack`.
 use crate::Result;
 use crate::config::Config;
-use crate::kernels::{Bytes, Format, Packed};
+use crate::kernels::{self, Bytes, Format, Packed};
 use crate::tokenizer::Tokenizer;
 use crate::weights::Source;
 use serde_json::{Map, Value, json};
@@ -100,13 +100,20 @@ impl ModelFile {
             Some("f32") => floats(scales.as_slice()),
             Some("f16") => {
                 let halves = scales.as_slice().as_chunks::<2>().0;
-                halves.iter().map(|&b| half(u16::from_le_bytes(b))).collect()
+                let halves: Vec<u16> = halves.iter().map(|&b| u16::from_le_bytes(b)).collect();
+                let mut scales = vec![0.; halves.len()];
+                kernels::f16_to_f32(&halves, &mut scales);
+                scales
             }
             _ => return Err(format!("{name}: an unknown type of scales").into()),
         };
         let group = entry["group"].as_u64().unwrap_or(0) as usize;
         if group == 0 || codes.len() != rows * cols || scales.len() * group != rows * cols {
             return Err(wrong_size().into());
+        }
+        let smallest = if format == Format::Q4 { 128 } else { 32 };
+        if group != cols && !group.is_multiple_of(smallest) {
+            return Err(format!("{name}: {format:?} needs groups of {smallest}, not {group}").into());
         }
         Ok(Packed::from_quantized(&codes, &scales, rows, cols, format))
     }
@@ -254,18 +261,6 @@ impl<S: Source> Source for Recorder<'_, S> {
     }
 }
 
-/// A 16-bit float with 5 exponent bits.
-fn half(x: u16) -> f32 {
-    let sign = if x >> 15 == 1 { -1. } else { 1. };
-    let (exponent, fraction) = (i32::from((x >> 10) & 31), f32::from(x & 1023));
-    let size = match exponent {
-        0 => fraction * 2f32.powi(-24),
-        31 => f32::INFINITY,
-        e => (1024. + fraction) * 2f32.powi(e - 25),
-    };
-    sign * size
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,7 +281,7 @@ mod tests {
     /// A portable file with a 4-bit and an 8-bit matrix, packed, must give the same weights when it is read back.
     #[test]
     fn portable_to_packed_and_back() {
-        let codes: Vec<i8> = (0..2 * 64).map(|i| (i % 16) as i8 - 8).collect();
+        let codes: Vec<i8> = (0..2 * 128).map(|i| (i % 16) as i8 - 8).collect();
         let nibbles: Vec<u8> = codes
             .as_chunks::<2>()
             .0
@@ -294,11 +289,14 @@ mod tests {
             .map(|c| (c[0] as u8 & 15) | (c[1] as u8) << 4)
             .collect();
         let small: Vec<u8> = codes.iter().map(|&c| c as u8).collect();
-        let halves: Vec<u8> = [0x3C00u16, 0xC000, 0x3800, 0x3C00]
-            .iter()
-            .flat_map(|h| h.to_le_bytes())
-            .collect();
-        let scales = [1f32, -2., 0.5, 1.];
+        // Per matrix: inputs that share a scale, and the scales of both rows.
+        let four = (128, vec![1f32, -0.5]);
+        let eight = (64, vec![1f32, -2., 0.5, 1.]);
+        let halves = |scales: &[f32]| -> Vec<u8> {
+            let mut halves = vec![0; scales.len()];
+            kernels::f32_to_f16(scales, &mut halves);
+            halves.iter().flat_map(|h| h.to_le_bytes()).collect()
+        };
         let mut data = Vec::new();
         let mut put = |bytes: &[u8]| {
             data.resize(data.len().next_multiple_of(64), 0);
@@ -306,21 +304,16 @@ mod tests {
             data.extend_from_slice(bytes);
             json!({"offset": at, "length": bytes.len()})
         };
-        let mut matrix = |kind: &str, codes: &[u8]| {
-            let (mut entry, mut scales) = (put(codes), put(&halves));
+        let mut matrix = |kind: &str, codes: &[u8], (group, scales): &(usize, Vec<f32>)| {
+            let (mut entry, mut scales) = (put(codes), put(&halves(scales)));
             scales["type"] = "f16".into();
-            for (key, value) in [
-                ("type", json!(kind)),
-                ("rows", 2.into()),
-                ("cols", 64.into()),
-                ("group", 32.into()),
-            ] {
+            for (key, value) in [("type", json!(kind)), ("rows", 2.into()), ("cols", 128.into())] {
                 entry[key] = value;
             }
-            entry["scales"] = scales;
+            (entry["group"], entry["scales"]) = ((*group).into(), scales);
             entry
         };
-        let (a, b) = (matrix("Q4", &nibbles), matrix("Q8", &small));
+        let (a, b) = (matrix("Q4", &nibbles, &four), matrix("Q8", &small, &eight));
         let (mut text, mut ends) = (put(b"abc"), put(&[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]));
         (text["type"], ends["type"]) = ("bytes".into(), "u32".into());
         let config: Value = serde_json::from_str(CONFIG).unwrap();
@@ -334,37 +327,24 @@ mod tests {
         let source = ModelFile::open(&from).unwrap();
         let recorder = Recorder::new(&source, &to).unwrap();
         for name in ["a", "b"] {
-            recorder.matrix(name, 2, 64).unwrap();
+            recorder.matrix(name, 2, 128).unwrap();
         }
         recorder.tokenizer().unwrap();
         recorder.finish().unwrap();
         let packed = ModelFile::open(&to).unwrap();
         assert_eq!(packed.tokenizer().unwrap().piece(2), "c");
-        for name in ["a", "b"] {
-            let w = packed.matrix(name, 2, 64).unwrap();
+        for (name, (group, scales)) in [("a", four), ("b", eight)] {
+            let w = packed.matrix(name, 2, 128).unwrap();
             for r in 0..2 {
-                let mut row = [0.; 64];
+                let mut row = [0.; 128];
                 w.row(r, &mut row);
                 for (c, got) in row.into_iter().enumerate() {
-                    let want = f32::from(codes[r * 64 + c]) * scales[r * 2 + c / 32];
+                    let want = f32::from(codes[r * 128 + c]) * scales[(r * 128 + c) / group];
                     assert!((got - want).abs() < 0.02, "{name} {r} {c}: {got}, not {want}");
                 }
             }
         }
         std::fs::remove_file(from).unwrap();
         std::fs::remove_file(to).unwrap();
-    }
-
-    #[test]
-    fn halves() {
-        for (bits, want) in [
-            (0x3C00, 1.),
-            (0xC000, -2.),
-            (0x3555, 0.333_251_95),
-            (0x0001, 5.960_464_5e-8),
-            (0, 0.),
-        ] {
-            assert_eq!(half(bits), want);
-        }
     }
 }

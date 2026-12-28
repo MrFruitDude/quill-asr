@@ -3,8 +3,10 @@ use crate::kernels;
 use std::f64::consts::TAU;
 use std::ops::Range;
 
-const HOP: usize = 160;
+pub const HOP: usize = 160;
 const WINDOW: usize = 400;
+/// A frame looks at this many samples before and after its place.
+pub const REACH: usize = WINDOW / 2;
 /// Complex points. The 512 real samples of a frame are transformed as 256 complex ones.
 const HALF: usize = 256;
 const BINS: usize = HALF + 1;

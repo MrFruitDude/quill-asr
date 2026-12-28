@@ -2,24 +2,25 @@
 use crate::audio::RATE;
 
 pub const LONGEST: usize = 35 * RATE;
-const SEARCH: usize = 5 * RATE;
+/// Never cut before this.
+pub const EARLIEST: usize = 30 * RATE;
 const WINDOW: usize = RATE / 10;
 
-/// Where to cut `samples`, which are the next [`LONGEST`] samples of a longer recording: at the start of the quietest
-/// 100 ms. Like the reference, this never looks at the very last window.
+/// Where to cut the next [`LONGEST`] samples of a longer recording.
 pub fn cut(samples: &[f32]) -> usize {
-    let start = samples.len() - SEARCH;
-    let (mut quietest, mut best) = (f64::INFINITY, start);
-    let mut at = start;
-    while at + WINDOW < samples.len() {
-        let energy: f64 = samples[at..at + WINDOW]
-            .iter()
-            .map(|&x| f64::from(x) * f64::from(x))
-            .sum();
+    EARLIEST + quietest(&samples[EARLIEST..LONGEST])
+}
+
+/// The start of the quietest 100 ms, the first one if there are several. Like the reference, this never looks at the very last
+/// window.
+pub fn quietest(samples: &[f32]) -> usize {
+    let (mut quietest, mut best) = (f64::INFINITY, 0);
+    for at in (0..samples.len().saturating_sub(WINDOW)).step_by(WINDOW) {
+        let squares = samples[at..at + WINDOW].iter().map(|&x| f64::from(x) * f64::from(x));
+        let energy: f64 = squares.sum();
         if energy < quietest {
             (quietest, best) = (energy, at);
         }
-        at += WINDOW;
     }
     best
 }
@@ -31,10 +32,10 @@ mod tests {
     #[test]
     fn cuts_at_the_first_quietest_window() {
         let mut x = vec![0.5; LONGEST];
-        x[LONGEST - SEARCH + 3 * WINDOW..][..WINDOW].fill(0.1);
-        x[LONGEST - SEARCH + 7 * WINDOW..][..WINDOW].fill(0.1);
-        assert_eq!(cut(&x), LONGEST - SEARCH + 3 * WINDOW);
+        x[EARLIEST + 3 * WINDOW..][..WINDOW].fill(0.1);
+        x[EARLIEST + 7 * WINDOW..][..WINDOW].fill(0.1);
+        assert_eq!(cut(&x), EARLIEST + 3 * WINDOW);
         x[LONGEST - WINDOW..].fill(0.);
-        assert_eq!(cut(&x), LONGEST - SEARCH + 3 * WINDOW);
+        assert_eq!(cut(&x), EARLIEST + 3 * WINDOW);
     }
 }

@@ -15,7 +15,8 @@ for row in rows:
 with open(out, "w") as f:
     status = subprocess.run(command, stdout=f).returncode
 with open(out) as f:
-    lines = [json.loads(line) for line in f]
+    # With --live there are also early words, which have no "text".
+    lines = [line for line in map(json.loads, f) if "text" in line]
 same_text = same_tokens = 0
 for row, line in zip(rows, lines):
     assert row["id"] in line["file"], (row["id"], line["file"])

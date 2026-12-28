@@ -8,12 +8,16 @@
 //! 2. `attend`: attention, one head at a time. The result takes the place of the queries
 //! 3. `after`: its output matrix, then the first half of the convolution
 //! 4. `finish`: depthwise convolution and the rest, second feed-forward, and right away step 1 of the next layer
+//!
+//! While somebody is still speaking, the frames come in steps. Then [`Past`] holds what the layers need from the frames that
+//! are final. A finished clip is the same computation with nothing in the past.
 use crate::Result;
 use crate::config::{Config, SUBSAMPLING, Stack, TAPS};
 use crate::kernels::{self, Bytes, Packed, Scratch};
 use crate::weights::{Linear, Source};
 use crate::worker::{Part, Worker, blocks, room, share};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Frames that go through the matrices together.
 const BLOCK: usize = 32;
@@ -47,6 +51,9 @@ pub struct FeedForward {
     input: Linear,
     output: Linear,
 }
+
+/// Feature frames in one encoder frame.
+pub const MELS: usize = SUBSAMPLING;
 
 /// Encoder frames for a number of feature frames.
 pub fn frames(features: usize) -> usize {
@@ -128,6 +135,140 @@ impl Rotary {
     }
 }
 
+/// What a live call keeps of the encoder's frames that are final: for some of the layers the keys and values of the last
+/// [`Past::MOST`] frames, in 8 bits, and the last rows that went into the depthwise convolution. Positions count from the start
+/// of the turn, so nothing that is stored ever changes.
+pub struct Past {
+    /// Final frames of the turn. New frames have positions from here on.
+    frames: usize,
+    /// How many of the last ones are stored.
+    held: usize,
+    head: usize,
+    first_layer: usize,
+    layers: Vec<PastLayer>,
+}
+
+struct PastLayer {
+    keys: Rows,
+    values: Rows,
+    /// The newest [`REACH`] rows.
+    conv: Vec<f32>,
+}
+
+/// One row per frame, with one scale for every head.
+struct Rows {
+    data: Vec<i8>,
+    scales: Vec<f32>,
+}
+
+impl Rows {
+    /// Adds rows behind the first `held`. If there are too many, the oldest go.
+    fn push(&mut self, held: usize, head: usize, width: usize, x: &[f32]) {
+        let heads = width / head;
+        let new = (x.len() / width).min(Past::MOST);
+        let x = &x[x.len() - new * width..];
+        let stay = held.min(Past::MOST - new);
+        self.data.copy_within((held - stay) * width..held * width, 0);
+        self.scales.copy_within((held - stay) * heads..held * heads, 0);
+        self.data.resize((stay + new) * width, 0);
+        self.scales.resize((stay + new) * heads, 0.);
+        let parts = x
+            .chunks_exact(head)
+            .zip(self.data[stay * width..].chunks_exact_mut(head));
+        for ((x, q), scale) in parts.zip(&mut self.scales[stay * heads..]) {
+            *scale = x.iter().fold(1e-20f32, |m, x| m.max(x.abs())) / 127.;
+            for (q, x) in q.iter_mut().zip(x) {
+                *q = (x / *scale).round_ties_even() as i8;
+            }
+        }
+    }
+
+    /// Head number `j` of row `t`.
+    fn widen(&self, t: usize, j: usize, head: usize, width: usize, y: &mut [f32]) {
+        let scale = self.scales[t * (width / head) + j];
+        for (y, &q) in y.iter_mut().zip(&self.data[t * width + j * head..][..head]) {
+            *y = f32::from(q) * scale;
+        }
+    }
+}
+
+/// Frames before and after its own that the depthwise convolution looks at.
+const REACH: usize = TAPS / 2;
+/// Encoder frames before the first new one whose features the subsampling has to see again.
+const CONTEXT: usize = 2;
+
+impl Past {
+    /// Older frames are forgotten: 10 s are enough, 5 s are not.
+    pub const MOST: usize = 125;
+
+    pub fn new(size: &Stack, layers: Range<usize>) -> Past {
+        let rows = || Rows {
+            data: Vec::new(),
+            scales: Vec::new(),
+        };
+        let layer = |_| PastLayer {
+            keys: rows(),
+            values: rows(),
+            conv: vec![0.; REACH * size.width],
+        };
+        Past {
+            frames: 0,
+            held: 0,
+            head: size.head,
+            first_layer: layers.start,
+            layers: layers.map(layer).collect(),
+        }
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// The first encoder frame whose features the next step has to be given.
+    pub fn first(&self) -> usize {
+        self.frames.saturating_sub(CONTEXT)
+    }
+
+    pub fn memory(&self) -> usize {
+        let rows = |r: &Rows| r.data.capacity() + 4 * r.scales.capacity();
+        let layer = |l: &PastLayer| rows(&l.keys) + rows(&l.values) + 4 * l.conv.len();
+        self.layers.iter().map(layer).sum()
+    }
+
+    /// Forgets everything. The next new frame is number `frame` of the turn.
+    pub fn restart(&mut self, frame: usize) {
+        (self.frames, self.held) = (frame, 0);
+        for layer in &mut self.layers {
+            layer.conv.fill(0.);
+        }
+    }
+
+    /// Adds rows of keys and values of layer `i`. They count only once `frames` and `held` are moved on.
+    fn keep(&mut self, i: usize, k: &[f32], v: &[f32]) {
+        let layer = &mut self.layers[i - self.first_layer];
+        let width = layer.conv.len() / REACH;
+        layer.keys.push(self.held, self.head, width, k);
+        layer.values.push(self.held, self.head, width, v);
+    }
+
+    /// Moves the window of rows for the depthwise convolution on by the rows of `g`.
+    fn keep_conv(&mut self, i: usize, g: &[f32]) {
+        let conv = &mut self.layers[i - self.first_layer].conv;
+        let g = &g[g.len().saturating_sub(conv.len())..];
+        conv.copy_within(g.len().., 0);
+        let from = conv.len() - g.len();
+        conv[from..].copy_from_slice(g);
+    }
+}
+
+/// What the encoder starts from.
+pub enum Input<'a> {
+    /// Rows of one value per band.
+    Mel(&'a [f32]),
+    /// That many frames which the layers before have already written to the start of the working space.
+    Ready(usize),
+}
+
 impl Encoder {
     pub fn load(source: &impl Source) -> Result<Encoder> {
         let config = source.config();
@@ -150,13 +291,43 @@ impl Encoder {
         5 * t * self.size.width
     }
 
-    /// Encodes `mel` (rows of one value per band). The result is one row of `width` values for every encoder frame, at the
-    /// start of `space`. The rest of `space` is free again afterwards.
-    pub fn run(&self, mel: &[f32], rotary: &mut Rotary, space: &mut [f32], workers: &mut [Worker]) {
+    /// The number of layers that a live call runs while somebody speaks. The others need the whole turn.
+    pub fn lower(&self) -> usize {
+        self.size.layers / 2
+    }
+
+    /// Runs some of the layers. The result is one row of `width` values for every encoder frame, at the start of `space`. The
+    /// rest of `space` is free again afterwards.
+    ///
+    /// With a `past`, the features start at encoder frame [`Past::first`], and the result is only for the frames after the
+    /// final ones. The first `keep` of these become final too. With `keep` 0 nothing changes.
+    ///
+    /// Returns false if `stop` was set before the end. A step with a past always runs to its end, because half a step would
+    /// leave the past half changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &self,
+        input: Input,
+        layers: Range<usize>,
+        mut past: Option<(&mut Past, usize)>,
+        rotary: &mut Rotary,
+        space: &mut [f32],
+        workers: &mut [Worker],
+        stop: &AtomicBool,
+    ) -> bool {
         let width = self.size.width;
-        let t = frames(mel.len() / self.subsampling.bands);
-        rotary.reserve(t);
+        // Position of the first new frame, and how many frames at the start of `mel` are only there for the subsampling.
+        let start = past.as_ref().map_or(0, |(p, _)| p.frames);
+        let skip = past.as_ref().map_or(0, |(p, _)| p.frames - p.first());
+        let t = match input {
+            Input::Mel(mel) => frames(mel.len() / self.subsampling.bands) - skip,
+            Input::Ready(t) => t,
+        };
+        rotary.reserve(start + t);
         let rotary = &*rotary;
+        if let Some((past, keep)) = &mut past {
+            assert!(*keep <= t && past.first_layer == layers.start && past.layers.len() == layers.len());
+        }
         let mut parts = space[..self.space(t)].chunks_exact_mut((t * width).max(1));
         // `q` holds the queries and then the result of the attention. `g` holds the input of the depthwise convolution.
         let [x, q, k, v, g] = std::array::from_fn(|_| parts.next().unwrap_or_default());
@@ -168,16 +339,24 @@ impl Encoder {
             [&mut *x, &mut *q, &mut *k, &mut *v],
             |worker, range, [x, q, k, v]| {
                 for (b, [x, q, k, v]) in rows(range, width, [x, q, k, v]) {
-                    self.subsampling.run(mel, b.clone(), x, worker);
-                    self.before(0, b, x, [q, k, v], rotary, worker);
+                    if let Input::Mel(mel) = input {
+                        self.subsampling.run(mel, b.start + skip..b.end + skip, x, worker);
+                    }
+                    self.before(layers.start, b.start + start, x, [q, k, v], rotary, worker);
                 }
             },
         );
-        for i in 0..self.layers.len() {
-            let (k_all, v_all) = (&*k, &*v);
+        for i in layers.clone() {
+            if past.is_none() && stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            let (k_all, v_all, before) = (&*k, &*v, past.as_ref().map(|(p, _)| &**p));
             share(workers, t, width, [&mut *q], |worker, range, [q]| {
-                self.attend(range, q, k_all, v_all, worker);
+                self.attend(i, range, q, k_all, v_all, before, worker);
             });
+            if let Some((past, keep)) = &mut past {
+                past.keep(i, &k[..*keep * width], &v[..*keep * width]);
+            }
             share(
                 workers,
                 t,
@@ -189,7 +368,10 @@ impl Encoder {
                     }
                 },
             );
-            let g_all = &*g;
+            let (g_all, before) = (
+                &*g,
+                past.as_ref().map(|(p, _)| p.layers[i - layers.start].conv.as_slice()),
+            );
             share(
                 workers,
                 t,
@@ -197,10 +379,10 @@ impl Encoder {
                 [&mut *x, &mut *q, &mut *k, &mut *v],
                 |worker, range, [x, q, k, v]| {
                     for (b, [x, q, k, v]) in rows(range, width, [x, q, k, v]) {
-                        self.finish(i, b.clone(), x, g_all, worker);
-                        if i + 1 < self.layers.len() {
-                            self.before(i + 1, b, x, [q, k, v], rotary, worker);
-                        } else {
+                        self.finish(i, b.clone(), x, g_all, before, worker);
+                        if i + 1 < layers.end {
+                            self.before(i + 1, b.start + start, x, [q, k, v], rotary, worker);
+                        } else if i + 1 == self.layers.len() {
                             // The last norm, through the queries, which are free now.
                             kernels::rms_norm(x, self.norm.as_f32(), self.eps, q);
                             x.copy_from_slice(q);
@@ -208,65 +390,99 @@ impl Encoder {
                     }
                 },
             );
+            if let Some((past, keep)) = &mut past {
+                past.keep_conv(i, &g[..*keep * width]);
+            }
+        }
+        if let Some((past, keep)) = &mut past {
+            past.frames += *keep;
+            past.held = (past.held + *keep).min(Past::MOST);
         }
         if let Some(trace) = &mut workers[0].trace {
-            trace.put("enc.final", width, 0, x);
+            trace.put("enc.final", width, start, x);
         }
+        true
     }
 
-    fn before(&self, i: usize, b: Range<usize>, x: &mut [f32], qkv: [&mut [f32]; 3], rotary: &Rotary, w: &mut Worker) {
+    /// `start` is the position of the first row of `x`.
+    fn before(&self, i: usize, start: usize, x: &mut [f32], qkv: [&mut [f32]; 3], rotary: &Rotary, w: &mut Worker) {
         let (width, layer, eps) = (self.size.width, &self.layers[i], self.eps);
         layer.ff1.add(x, eps, &mut w.space, &mut w.scratch);
         w.lap(Part::FeedForward);
         if let Some(trace) = &mut w.trace {
-            trace.put(&format!("enc.{i}.after_ff1"), width, b.start, x);
+            trace.put(&format!("enc.{i}.after_ff1"), width, start, x);
         }
         let (h, all) = room(&mut w.space, 4 * x.len()).split_at_mut(x.len());
         kernels::rms_norm(x, layer.att_norm.as_f32(), eps, h);
-        kernels::matmul(&layer.att_in, h, b.len(), None, all, &mut w.scratch);
+        kernels::matmul(&layer.att_in, h, x.len() / width, None, all, &mut w.scratch);
         let [q, k, v] = qkv;
         for (n, all) in all.chunks_exact(3 * width).enumerate() {
             let at = n * width..(n + 1) * width;
             let (q, k) = (&mut q[at.clone()], &mut k[at.clone()]);
             kernels::rms_norm(&all[..width], layer.q_norm.as_f32(), eps, q);
             kernels::rms_norm(&all[width..2 * width], layer.k_norm.as_f32(), eps, k);
-            rotary.turn(b.start + n, q);
-            rotary.turn(b.start + n, k);
+            rotary.turn(start + n, q);
+            rotary.turn(start + n, k);
             v[at].copy_from_slice(&all[2 * width..]);
         }
         w.lap(Part::AttentionIn);
         if let Some(trace) = &mut w.trace {
-            trace.put(&format!("enc.{i}.k_rope"), width, b.start, k);
-            trace.put(&format!("enc.{i}.v"), width, b.start, v);
+            trace.put(&format!("enc.{i}.k_rope"), width, start, k);
+            trace.put(&format!("enc.{i}.v"), width, start, v);
         }
     }
 
-    fn attend(&self, range: Range<usize>, q: &mut [f32], k: &[f32], v: &[f32], w: &mut Worker) {
+    /// Attention of the queries `q` for rows `range` over the frames of the past and the new ones, `k` and `v`.
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        &self,
+        i: usize,
+        range: Range<usize>,
+        q: &mut [f32],
+        k: &[f32],
+        v: &[f32],
+        past: Option<&Past>,
+        w: &mut Worker,
+    ) {
         let (width, head) = (self.size.width, self.size.head);
-        let t = k.len() / width;
-        let (turned, scores) = room(&mut w.space, (head + BLOCK) * t).split_at_mut(head * t);
-        for at in (0..width).step_by(head) {
-            for (n, row) in k.chunks_exact(width).enumerate() {
-                for (d, &x) in row[at..at + head].iter().enumerate() {
-                    turned[d * t + n] = x;
+        let old = past.map_or(0, |p| p.held);
+        let t = old + k.len() / width;
+        let space = room(&mut w.space, (head + BLOCK + head) * t + head);
+        let (keys, space) = space.split_at_mut(head * t);
+        let (scores, space) = space.split_at_mut(BLOCK * t);
+        let (joined, row) = space.split_at_mut(head * t);
+        for (j, at) in (0..width).step_by(head).enumerate() {
+            // The keys of this head, one row per dimension.
+            let mut turn = |n: usize, row: &[f32]| {
+                for (d, &x) in row.iter().enumerate() {
+                    keys[d * t + n] = x;
                 }
+            };
+            for (n, k) in k.chunks_exact(width).enumerate() {
+                turn(old + n, &k[at..at + head]);
             }
+            let (values, stride) = match past {
+                Some(past) if old > 0 => {
+                    let layer = &past.layers[i - past.first_layer];
+                    let (before, new) = joined.split_at_mut(old * head);
+                    for (n, value) in before.chunks_exact_mut(head).enumerate() {
+                        layer.keys.widen(n, j, head, width, row);
+                        turn(n, row);
+                        layer.values.widen(n, j, head, width, value);
+                    }
+                    for (to, v) in new.chunks_exact_mut(head).zip(v.chunks_exact(width)) {
+                        to.copy_from_slice(&v[at..at + head]);
+                    }
+                    (&*joined, head)
+                }
+                _ => (&v[at..], width),
+            };
             for (b, [q]) in rows(range.clone(), width, [&mut *q]) {
-                let scores = &mut scores[..b.len() * t];
-                kernels::gemm_f32(b.len(), t, head, &q[at..], width, turned, t, scores, t, &mut w.scratch);
+                let (n, scores) = (b.len(), &mut scores[..b.len() * t]);
+                kernels::gemm_f32(n, t, head, &q[at..], width, keys, t, scores, t, &mut w.scratch);
                 kernels::softmax_rows(scores, t);
-                kernels::gemm_f32(
-                    b.len(),
-                    head,
-                    t,
-                    scores,
-                    t,
-                    &v[at..],
-                    width,
-                    &mut q[at..],
-                    width,
-                    &mut w.scratch,
-                );
+                let out = &mut q[at..];
+                kernels::gemm_f32(n, head, t, scores, t, values, stride, out, width, &mut w.scratch);
             }
         }
         w.lap(Part::Attention);
@@ -293,7 +509,8 @@ impl Encoder {
         }
     }
 
-    fn finish(&self, i: usize, b: Range<usize>, x: &mut [f32], g: &[f32], w: &mut Worker) {
+    /// `before` are the rows that came before `g`, if there were any.
+    fn finish(&self, i: usize, b: Range<usize>, x: &mut [f32], g: &[f32], before: Option<&[f32]>, w: &mut Worker) {
         let (width, layer) = (self.size.width, &self.layers[i]);
         let space = room(&mut w.space, 2 * x.len() + width);
         let (outside, space) = space.split_at_mut(width);
@@ -303,8 +520,11 @@ impl Encoder {
         for (t, h) in b.clone().zip(h.chunks_exact_mut(width)) {
             // Frames before the start and after the end count as silence.
             let seen = std::array::from_fn(|tap| {
-                let from = ((t + tap).wrapping_sub(TAPS / 2)).saturating_mul(width);
-                g.get(from..from.saturating_add(width)).unwrap_or(outside)
+                let (rows, row) = match (t + tap).checked_sub(REACH) {
+                    Some(row) => (g, row),
+                    None => (before.unwrap_or_default(), t + tap),
+                };
+                rows.get(row * width..(row + 1) * width).unwrap_or(outside)
             });
             kernels::weighted_sum_9(seen, layer.depth.as_f32(), layer.depth_bias.as_f32(), h);
         }
@@ -509,4 +729,232 @@ impl Subsampling {
 /// Rows of the map before that row `r` needs.
 fn around(r: usize, length: usize) -> Range<usize> {
     (2 * r).saturating_sub(1)..(2 * r + 2).min(length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::Format;
+    use crate::tokenizer::Tokenizer;
+
+    /// A small network with random weights.
+    struct Random(Config);
+
+    impl Random {
+        fn new() -> Random {
+            let size = Stack {
+                layers: 3,
+                width: 16,
+                inner: 24,
+                heads: 2,
+                kv_heads: 2,
+                head: 8,
+                theta: 1e4,
+            };
+            Random(Config {
+                mels: 16,
+                sub_channels: 4,
+                encoder: size.clone(),
+                decoder: size,
+                vocab: 8,
+                end_token: 3,
+                max_tokens: 16,
+                eps: 1e-9,
+            })
+        }
+
+        fn numbers(name: &str, count: usize) -> Vec<f32> {
+            let mut seed = name
+                .bytes()
+                .fold(7u32, |s, b| s.wrapping_mul(31).wrapping_add(b.into()));
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((seed >> 16) as f32 / 32768. - 1.) * 0.7
+            };
+            (0..count).map(|_| next()).collect()
+        }
+    }
+
+    impl Source for Random {
+        fn config(&self) -> &Config {
+            &self.0
+        }
+
+        fn config_json(&self) -> String {
+            String::new()
+        }
+
+        fn tokenizer(&self) -> Result<Tokenizer> {
+            Err("none".into())
+        }
+
+        fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed> {
+            let w = Random::numbers(name, rows * cols);
+            Ok(Packed::from_f32(&w, rows, cols, Format::F32))
+        }
+
+        fn vector(&self, name: &str, len: usize) -> Result<Bytes> {
+            Ok(Bytes::from_f32(Random::numbers(name, len)))
+        }
+    }
+
+    /// Runs `cuts`, pairs of (frames that are final afterwards, frames heard). Returns the final frames.
+    fn steps(encoder: &Encoder, mel: &[f32], cuts: &[(usize, usize)], threads: usize) -> Vec<f32> {
+        let (bands, never) = (16, AtomicBool::new(false));
+        let mut workers: Vec<Worker> = (0..threads).map(|_| Worker::default()).collect();
+        let (mut past, mut rotary) = (Past::new(&encoder.size, 0..3), Rotary::new(&encoder.size));
+        let mut out = Vec::new();
+        for &(last, heard) in cuts {
+            let keep = last - past.frames();
+            let end = (heard * 8 * bands).min(mel.len());
+            let part = &mel[past.first() * 8 * bands..end];
+            let mut space = vec![f32::NAN; encoder.space(heard - past.frames())];
+            encoder.run(
+                Input::Mel(part),
+                0..3,
+                Some((&mut past, keep)),
+                &mut rotary,
+                &mut space,
+                &mut workers,
+                &never,
+            );
+            out.extend_from_slice(&space[..keep * encoder.size.width]);
+        }
+        out
+    }
+
+    fn close(a: &[f32], b: &[f32], most: f32) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= most)
+    }
+
+    #[test]
+    fn steps_and_whole_passes_agree() {
+        let encoder = Encoder::load(&Random::new()).unwrap();
+        // 90 frames, the last of them not complete.
+        let mel = Random::numbers("mel", (90 * 8 - 3) * 16);
+        let never = AtomicBool::new(false);
+        let (mut rotary, mut space) = (Rotary::new(&encoder.size), vec![f32::NAN; encoder.space(90)]);
+        let mut workers = [Worker::default()];
+        assert!(encoder.run(
+            Input::Mel(&mel),
+            0..3,
+            None,
+            &mut rotary,
+            &mut space,
+            &mut workers,
+            &never
+        ));
+        let whole = space[..90 * 16].to_vec();
+        // Two parts of the layers, one after the other, are the same as all at once.
+        space.fill(f32::NAN);
+        assert!(encoder.run(
+            Input::Mel(&mel),
+            0..1,
+            None,
+            &mut rotary,
+            &mut space,
+            &mut workers,
+            &never
+        ));
+        assert!(encoder.run(
+            Input::Ready(90),
+            1..3,
+            None,
+            &mut rotary,
+            &mut space,
+            &mut workers,
+            &never
+        ));
+        assert!(close(&space[..90 * 16], &whole, 0.));
+
+        // One step over everything is a whole pass, with any number of threads.
+        assert!(close(&steps(&encoder, &mel, &[(90, 90)], 1), &whole, 1e-5));
+        assert!(close(&steps(&encoder, &mel, &[(90, 90)], 3), &whole, 1e-5));
+
+        // The first step does not know what follows.
+        let two = steps(&encoder, &mel, &[(25, 37), (50, 62), (90, 90)], 1);
+        let start = steps(&encoder, &mel[..37 * 8 * 16], &[(37, 37)], 1);
+        assert!(close(&two[..25 * 16], &start[..25 * 16], 1e-5));
+        assert!(!close(&two[..25 * 16], &whole[..25 * 16], 1e-3));
+        // Looks that keep nothing change nothing, and threads do not either.
+        let looks = [(0, 5), (25, 37), (25, 40), (25, 51), (50, 62), (50, 90), (90, 90)];
+        assert!(close(&steps(&encoder, &mel, &looks, 1), &two, 1e-6));
+        assert!(close(
+            &steps(&encoder, &mel, &[(25, 37), (50, 62), (90, 90)], 2),
+            &two,
+            1e-5
+        ));
+    }
+
+    /// The rule for a step, computed the slow way: every layer runs over all frames so far, but the results of final frames are
+    /// replaced by what they were when they became final.
+    #[test]
+    fn a_later_step_reads_the_past_as_it_was() {
+        let encoder = Encoder::load(&Random::new()).unwrap();
+        let mel = Random::numbers("mel", 60 * 8 * 16);
+        let got = steps(&encoder, &mel, &[(25, 37), (60, 60)], 1);
+
+        let (d, bands) = (16, 16);
+        let mut worker = Worker::default();
+        let mut rotary = Rotary::new(&encoder.size);
+        rotary.reserve(60);
+        // Per layer: keys, values and rows for the convolution of the frames that are final.
+        let mut held: Vec<[Vec<f32>; 3]> = vec![Default::default(); 3];
+        let (mut out, mut first) = (Vec::new(), 0);
+        for (last, heard) in [(25, 37), (60, 60)] {
+            let n = heard - first;
+            let mut x = vec![0.; n * d];
+            encoder
+                .subsampling
+                .run(&mel[..heard * 8 * bands], first..heard, &mut x, &mut worker);
+            for (i, held) in held.iter_mut().enumerate() {
+                let [mut q, mut k, mut v, mut g] = [0; 4].map(|_| vec![0.; n * d]);
+                encoder.before(i, first, &mut x, [&mut q, &mut k, &mut v], &rotary, &mut worker);
+                let join = |old: &[f32], new: &[f32]| [old, new].concat();
+                let (all_k, all_v) = (join(&held[0], &k), join(&held[1], &v));
+                encoder.attend(i, 0..n, &mut q, &all_k, &all_v, None, &mut worker);
+                encoder.after(i, 0..n, &mut x, &q, &mut g, &mut worker);
+                let all_g = join(&held[2], &g);
+                // The convolution over all rows, of which only the new ones are used.
+                encoder.finish(i, first..heard, &mut x, &all_g, None, &mut worker);
+                for (held, new) in held.iter_mut().zip([&k, &v, &g]) {
+                    held.extend_from_slice(&new[..(last - first) * d]);
+                }
+            }
+            let mut y = vec![0.; n * d];
+            kernels::rms_norm(&x, encoder.norm.as_f32(), encoder.eps, &mut y);
+            out.extend_from_slice(&y[..(last - first) * d]);
+            first = last;
+        }
+        // The past is kept in 8 bits, so this is not exact.
+        assert!(close(&got, &out, 0.05));
+        assert!(!close(&got, &out, 1e-6));
+        assert!(close(&got[..25 * d], &out[..25 * d], 1e-5));
+    }
+
+    #[test]
+    fn only_the_newest_rows_stay() {
+        let mut rows = Rows {
+            data: Vec::new(),
+            scales: Vec::new(),
+        };
+        let (width, head) = (8, 4);
+        let row = |t: usize| -> Vec<f32> { (0..width).map(|d| (t * width + d) as f32 / 100. - 3.).collect() };
+        let mut held = 0;
+        for (from, to) in [(0, 60), (60, 61), (61, 130), (130, 170), (170, 400)] {
+            let new: Vec<f32> = (from..to).flat_map(row).collect();
+            rows.push(held, head, width, &new);
+            held = (held + to - from).min(Past::MOST);
+            assert_eq!(rows.data.len(), held * width);
+            let mut y = [0.; 4];
+            for n in 0..held {
+                for j in 0..2 {
+                    rows.widen(n, j, head, width, &mut y);
+                    let want = &row(to - held + n)[j * head..][..head];
+                    let most = want.iter().fold(0f32, |m, x| m.max(x.abs()));
+                    assert!(close(&y, want, most / 250.), "{to} {n} {j}: {y:?}, not {want:?}");
+                }
+            }
+        }
+    }
 }

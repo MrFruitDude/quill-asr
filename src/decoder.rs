@@ -10,6 +10,8 @@ use crate::worker::{Part, Worker, blocks, room, share};
 const BLOCK: usize = 32;
 /// The cache of past tokens grows by this many.
 const GROWTH: usize = 64;
+/// The last layers show best which sound a token stands for.
+const LOOKING: usize = 2;
 
 pub struct Decoder {
     pub size: Stack,
@@ -47,6 +49,10 @@ pub struct Cache {
     /// Per layer and key head: `capacity` rows of `head`.
     values: Vec<f32>,
     rotary: Rotary,
+    /// How much the newest token looked at every encoder frame.
+    look: Vec<f32>,
+    /// The latest encoder frame that a token looked at most.
+    farthest: usize,
 }
 
 impl Cache {
@@ -57,12 +63,18 @@ impl Cache {
             keys: Vec::new(),
             values: Vec::new(),
             rotary: Rotary::new(size),
+            look: Vec::new(),
+            farthest: 0,
         }
     }
 
-    /// Forgets everything after the first `length` tokens.
-    pub fn cut(&mut self, length: usize) {
-        self.length = self.length.min(length);
+    pub fn farthest(&self) -> usize {
+        self.farthest
+    }
+
+    /// Forgets the text.
+    pub fn clear(&mut self) {
+        (self.length, self.farthest) = (0, 0);
     }
 
     fn reserve(&mut self, tokens: usize, size: &Stack) {
@@ -186,6 +198,9 @@ impl Decoder {
             end += s.tokens.len();
             last.copy_from_slice(&x[(end - 1) * width..end * width]);
             s.cache.length += s.tokens.len();
+            let look = &mut s.cache.look;
+            s.cache.farthest = s.cache.farthest.max(largest(look));
+            look.clear();
         }
         kernels::rms_norm(last, self.norm.as_f32(), self.eps, h);
         kernels::matmul(&self.output, h, count, None, logits, &mut w.scratch);
@@ -284,7 +299,7 @@ impl Decoder {
     }
 
     /// Cross-attention: every token looks at the encoder frames of its own clip.
-    fn listen(&self, layer: &Layer, i: usize, x: &mut [f32], sequences: &[Sequence], w: &mut Worker) {
+    fn listen(&self, layer: &Layer, i: usize, x: &mut [f32], sequences: &mut [Sequence], w: &mut Worker) {
         let (width, head) = (self.size.width, self.size.head);
         let heads = self.size.heads * head;
         let n = x.len() / width;
@@ -302,10 +317,14 @@ impl Decoder {
             let (n, t) = (s.tokens.len(), frames(s));
             let (keys, values) = s.memory[i * 2 * heads * t..][..2 * heads * t].split_at(heads * t);
             let scores = &mut scores[..n * t];
+            s.cache.look.resize(t, 0.);
             for at in (0..heads).step_by(head) {
                 let (q, keys) = (&q[row * heads + at..], &keys[at * t..]);
                 kernels::gemm_f32(n, t, head, q, heads, keys, t, scores, t, &mut w.scratch);
                 kernels::softmax_rows(scores, t);
+                if i + LOOKING >= self.layers.len() {
+                    kernels::add_scaled(&mut s.cache.look, &scores[(n - 1) * t..], 1.);
+                }
                 let (values, out) = (&values[at..], &mut sums[row * heads + at..]);
                 kernels::gemm_f32(n, head, t, scores, t, values, heads, out, heads, &mut w.scratch);
             }
@@ -335,4 +354,15 @@ impl Layer {
             ffn: FeedForward::load(source, &name("ffn"), size, false)?,
         })
     }
+}
+
+/// The place of the largest value, the first one if there are several.
+pub fn largest(x: &[f32]) -> usize {
+    let mut best = 0;
+    for (i, &v) in x.iter().enumerate() {
+        if v > x[best] {
+            best = i;
+        }
+    }
+    best
 }

@@ -1,7 +1,11 @@
-use quill::audio::Wav;
+mod serve;
+
+use quill::audio::{RATE, Wav};
 use quill::kernels::Format;
-use quill::{Model, PARTS, Profile, Request, Result, Session, Trace};
-use std::path::PathBuf;
+use quill::live::{Call, Steps};
+use quill::{Model, PARTS, Profile, Request, Result, Session, Trace, Transcript};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 const USAGE: &str = "\
@@ -14,6 +18,12 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --threads 1       threads for the encoder
   --bits 32         32, 8 or 4 bits per weight, for a folder
   --json            one line of JSON per clip
+  --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
+                    Without clips: serve calls over standard input and output (src/serve.rs)
+  --wait            live: begin the final text only when the clip is over, not in every pause
+  --whole           live: take the final text from a full pass over the turn
+  --steps 24,12,12,100  live, in frames of 80 ms: how many become final at once, how many are heard after them, how often
+                    early words come in between, and how far they go back before they start afresh in a pause
   --profile         print the CPU time of every part
   --trace FILE      write values inside the network for the first clip (one thread)";
 
@@ -22,10 +32,15 @@ struct Options {
     threads: usize,
     format: Format,
     json: bool,
+    live: bool,
+    wait: bool,
+    steps: Steps,
     profile: bool,
     trace: Option<PathBuf>,
     pack: Option<PathBuf>,
     clips: Vec<(PathBuf, Request)>,
+    /// The last one given, for calls that are served.
+    request: Request,
 }
 
 fn options() -> Result<Options> {
@@ -34,10 +49,14 @@ fn options() -> Result<Options> {
         threads: 1,
         format: Format::F32,
         json: false,
+        live: false,
+        wait: false,
+        steps: Steps::default(),
         profile: false,
         trace: None,
         pack: None,
         clips: Vec::new(),
+        request: Request::default(),
     };
     let mut request = Request::default();
     let mut args = std::env::args().skip(1);
@@ -58,6 +77,26 @@ fn options() -> Result<Options> {
                 }
             }
             "--json" => o.json = true,
+            "--live" => o.live = true,
+            "--wait" => o.wait = true,
+            "--whole" => o.steps.whole = true,
+            "--steps" => {
+                let numbers = value()?;
+                let numbers: Vec<usize> = numbers
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<std::result::Result<_, _>>()?;
+                let [block, ahead, peek, stretch] = numbers[..] else {
+                    return Err("--steps needs four numbers, such as 24,12,12,100".into());
+                };
+                o.steps = Steps {
+                    block,
+                    ahead,
+                    peek,
+                    stretch,
+                    ..o.steps
+                };
+            }
             "--profile" => o.profile = true,
             "--pack" => o.pack = Some(value()?.into()),
             "--trace" => o.trace = Some(value()?.into()),
@@ -66,9 +105,10 @@ fn options() -> Result<Options> {
             _ => o.clips.push((arg.into(), request.clone())),
         }
     }
-    if o.model.as_os_str().is_empty() || (o.clips.is_empty() && o.pack.is_none()) {
+    if o.model.as_os_str().is_empty() || (o.clips.is_empty() && o.pack.is_none() && !o.live) {
         return Err(USAGE.into());
     }
+    o.request = request;
     Ok(o)
 }
 
@@ -90,9 +130,15 @@ fn run() -> Result<()> {
     if o.trace.is_some() {
         session.workers[0].trace = Some(Trace::default());
     }
+    if o.live && o.clips.is_empty() {
+        serve::serve(&model, &mut session, &o.request, o.steps)?;
+    }
     let (mut seconds, mut failed) = (0., false);
     for (path, request) in &o.clips {
-        let clip = Wav::open(path).and_then(|mut wav| session.transcribe(&mut wav, request));
+        let clip = Wav::open(path).and_then(|mut wav| match o.live {
+            true => live(&o, &model, &mut session, path, &mut wav, request),
+            false => session.transcribe(&mut wav, request),
+        });
         let clip = match clip {
             Ok(clip) => clip,
             Err(e) => {
@@ -135,6 +181,66 @@ fn run() -> Result<()> {
         Err("some clips failed".into())
     } else {
         Ok(())
+    }
+}
+
+/// Plays a clip as if somebody were speaking right now, but as fast as the computer can.
+fn live(
+    o: &Options,
+    model: &Model,
+    session: &mut Session,
+    path: &Path,
+    wav: &mut Wav,
+    request: &Request,
+) -> Result<Transcript> {
+    const PACKET: usize = RATE / 10;
+    let mut call = Call::new(model, request, o.steps)?;
+    let (mut packet, mut most) = (vec![0.; PACKET], 0);
+    for at in (0..wav.len).step_by(PACKET) {
+        let packet = &mut packet[..PACKET.min(wav.len - at)];
+        wav.read(at, packet)?;
+        let paused = call.push(packet);
+        most = most.max(call.memory());
+        if call.too_long() {
+            call.cut(session);
+        } else if paused && !o.wait {
+            prepare(&mut call, session);
+        }
+        while !o.json && call.advance(session) {}
+        if o.json
+            && let Some(early) = call.early(session)
+        {
+            let seconds = (at + packet.len()) as f64 / RATE as f64;
+            let line = serde_json::json!({
+                "file": path, "at": seconds, "settled": early.settled, "open": early.open,
+            });
+            println!("{line}");
+        }
+    }
+    let text = call.finish(session);
+    if o.profile {
+        let most = most as f64 / 1e6;
+        eprintln!(
+            "{}: the call held at most {most:.1} MB, {} alarms",
+            path.display(),
+            call.alarms
+        );
+    }
+    Ok(Transcript {
+        text,
+        tokens: Vec::new(),
+        seconds: wav.len as f64 / RATE as f64,
+    })
+}
+
+/// Prepares the final text in a pause.
+fn prepare(call: &mut Call, session: &mut Session) {
+    let never = AtomicBool::new(false);
+    let done = call.job(session).run(session, &never);
+    if done.is_some_and(|done| !call.keep(done))
+        && let Some(done) = call.whole_job(session).run(session, &never)
+    {
+        call.keep(done);
     }
 }
 
