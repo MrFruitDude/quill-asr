@@ -27,6 +27,5 @@ $UV scripts/run.py $M bench/sets/practice/manifest.jsonl out/practice.jsonl scri
 score
 [ $code = 0 ] || exit $code
 $UV scripts/run.py $M data/meta.jsonl out/sens.jsonl scripts/sens.json --split probe --fit fit
-$UV scripts/run.py $M data/meta.jsonl out/lang.jsonl scripts/texts.json --split lang --fit fit
 du -sh .
 echo ALL DONE
