@@ -193,6 +193,13 @@ impl Job {
                 listen(session, energy, 0..count, 0..all, None, stop)?
             }
         };
+        if let Some(trace) = &mut session.workers[0].trace {
+            let width = model.encoder.size.width;
+            if let Work::Upper(middle) = &self.work {
+                trace.put("live.middle", width, 0, middle);
+            }
+            trace.put("live.encoded", width, 0, &encoded);
+        }
         let partly = matches!(self.work, Work::Upper(_));
         // One token more than allowed is enough to know.
         let most = if partly { self.most + 1 } else { usize::MAX };
