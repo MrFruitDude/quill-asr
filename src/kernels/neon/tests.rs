@@ -145,39 +145,28 @@ fn neon_matmul_in_every_variant() {
     }
     for (case, &(rows, cols, n)) in shapes.iter().enumerate() {
         for format in [Format::Q8, Format::Q4] {
-            let shape = Shape {
-                rows,
-                cols,
-                format,
-                group: [16, 32, 64, 128][case % 4],
-            };
+            let group = [16, 32, 64, 128][case % 4];
             let kind = case % NASTY;
-            let w = weights(shape, kind == 3, &mut random);
-            let data = packed(shape, &w);
-            let data = &bytes(&data)[..shape.byte_len()];
             let x = nasty(kind, n * cols, &mut random);
             let bias = (case % 3 > 0).then(|| random.values(rows));
-            let want = slow_matmul(shape, &w, &x, n, bias.as_deref());
-            for dot in [true, false] {
-                if dot && !is_aarch64_feature_detected!("dotprod") {
-                    continue;
-                }
-                for (tile, ahead) in (1..=TILE).map(|tile| (tile, tile % 2 * 256)) {
+            for step in [4, 8] {
+                let shape = Shape {
+                    rows,
+                    cols,
+                    format,
+                    group,
+                    step,
+                };
+                let w = weights(shape, kind == 3, &mut random);
+                let data = packed(shape, &w);
+                let data = &bytes(&data)[..shape.byte_len()];
+                let want = slow_matmul(shape, &w, &x, n, bias.as_deref());
+                for choice in choices(step) {
                     let mut y = vec![f32::NAN; n * rows];
-                    matmul_as(
-                        shape,
-                        data,
-                        &x,
-                        n,
-                        bias.as_deref(),
-                        &mut y,
-                        &mut buffers,
-                        Choice { dot, tile, ahead },
-                    );
-                    let wrong = (0..y.len()).find(|&i| y[i].to_bits() != want[i].to_bits());
-                    if let Some(i) = wrong {
+                    matmul_as(shape, data, &x, n, bias.as_deref(), &mut y, &mut buffers, choice);
+                    if let Some(i) = (0..y.len()).find(|&i| y[i].to_bits() != want[i].to_bits()) {
                         panic!(
-                            "{shape:?} x{n} kind {kind} dot {dot} tile {tile}: value {i} is {}, not {}",
+                            "{shape:?} x{n} kind {kind} {choice:?}: value {i} is {}, not {}",
                             y[i], want[i]
                         );
                     }
@@ -185,6 +174,21 @@ fn neon_matmul_in_every_variant() {
             }
         }
     }
+}
+
+/// Every variant this CPU can run on weights in steps of `step` inputs.
+fn choices(step: usize) -> Vec<Choice> {
+    let mut all = Vec::new();
+    for kind in [Kind::Plain, Kind::Dot, Kind::Matrix] {
+        if kind.supported() && kind.step() == step {
+            for tile in 1..=TILE {
+                for halves in [0, 1000] {
+                    all.push(Choice { kind, tile, halves });
+                }
+            }
+        }
+    }
+    all
 }
 
 #[test]
@@ -356,6 +360,34 @@ fn report(name: &str, work: f64, limit: f64, mut f: impl FnMut()) {
     }
 }
 
+/// Times one instruction (`\\r` is the running sum) that does `$work` multiply-adds.
+macro_rules! peak {
+    ($name:literal, $line:literal, $work:expr, $limit:expr) => {
+        report($name, 200_000. * 24. * $work, $limit, || {
+            // SAFETY: only computes in registers, and the CPU has the instruction: every Mac has the first ones, and the
+            // caller asked for the others.
+            unsafe {
+                std::arch::asm!(
+                    ".arch_extension dotprod",
+                    "movi v30.16b, #0",
+                    "movi v31.16b, #0",
+                    "2:",
+                    ".irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23",
+                    $line,
+                    ".endr",
+                    "subs {n:w}, {n:w}, #1",
+                    "b.ne 2b",
+                    n = inout(reg) 200_000u64 => _,
+                    out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _,
+                    out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _,
+                    out("v14") _, out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _,
+                    out("v21") _, out("v22") _, out("v23") _, out("v30") _, out("v31") _,
+                );
+            }
+        });
+    };
+}
+
 #[test]
 #[ignore = "a benchmark"]
 fn neon_speed() {
@@ -368,89 +400,156 @@ fn neon_speed() {
     let mut random = Random(42);
     let mut buffers = Buffers::default();
     println!("clock {:.2} GHz, multiply-adds:", cycles_per_second() / 1e9);
+    println!("-- what the CPU can do: 24 independent sums, no memory");
+    peak!("sdot by element", "sdot v\\r\\().4s, v30.16b, v31.4b[1]", 16., int8);
+    peak!("sdot by vector", "sdot v\\r\\().4s, v30.16b, v31.16b", 16., int8);
+    if matrix_supported() {
+        peak!(
+            "smmla",
+            ".arch_extension i8mm\nsmmla v\\r\\().4s, v30.16b, v31.16b",
+            32.,
+            2. * int8
+        );
+    }
+    peak!("fmla f32 by element", "fmla v\\r\\().4s, v30.4s, v31.s[1]", 4., single);
+    peak!(
+        "fmla f16 by vector",
+        ".arch_extension fp16\nfmla v\\r\\().8h, v30.8h, v31.8h",
+        8.,
+        half
+    );
+    peak!("mla i32", "mla v\\r\\().4s, v30.4s, v31.4s", 4., single);
+    if std::env::var("NEON_ONLY_PEAK").is_ok() {
+        return;
+    }
 
-    let mut integer = |name: &str, rows, cols, n: usize, format, group, dot, tile, ahead, copies: usize| {
+    let mut integer = |rows: usize, cols: usize, n: usize, format, group, choice: Choice, copies: usize| {
         let shape = Shape {
             rows,
             cols,
             format,
             group,
+            step: choice.kind.step(),
         };
         let w = weights(shape, false, &mut random);
         let data = vec![packed(shape, &w); copies];
         let x = random.values(n * cols);
         let mut y = vec![0.; n * rows];
         let bias = vec![0.5; rows];
+        let Choice { kind, tile, halves } = choice;
         let label = format!(
-            "{name} {cols}->{rows} x{n} {format:?}/{group} tile {tile} ahead {ahead}{}",
-            if dot { "" } else { " plain" }
+            "{cols}->{rows} x{n} {format:?}/{group} {kind:?} tile {tile}{}{}",
+            if format == Format::Q4 {
+                if n <= halves { " halves" } else { " unpacked" }
+            } else {
+                ""
+            },
+            if copies > 1 { " from memory" } else { "" },
         );
-        report(&label, (rows * cols * n * copies) as f64, int8, || {
+        let limit = if kind == Kind::Matrix { 2. * int8 } else { int8 };
+        report(&label, (rows * cols * n * copies) as f64, limit, || {
             for data in &data {
-                matmul_as(
-                    shape,
-                    &bytes(data)[..shape.byte_len()],
-                    black_box(&x),
-                    n,
-                    Some(&bias),
-                    &mut y,
-                    &mut buffers,
-                    Choice { dot, tile, ahead },
-                );
+                let data = &bytes(data)[..shape.byte_len()];
+                matmul_as(shape, data, black_box(&x), n, Some(&bias), &mut y, &mut buffers, choice);
                 black_box(&mut y);
             }
         });
     };
-    println!("-- the big products");
-    for format in [Format::Q8, Format::Q4] {
-        for (cols, rows) in [(768, 2304), (2304, 768), (768, 768), (768, 1536)] {
-            for n in [12, 125, 437] {
-                integer("many", rows, cols, n, format, W_GROUP, true, 8, 0, 1);
+    let both = [Format::Q8, Format::Q4];
+    // NEON_STEP=8 times only the matrix product.
+    let only: Option<usize> = std::env::var("NEON_STEP").ok().and_then(|s| s.parse().ok());
+    for step in [4, 8] {
+        let best = Choice::best(step);
+        if !best.kind.supported() || only.is_some_and(|only| only != step) {
+            continue;
+        }
+        println!("-- {:?}: the variants, 768->2304 x125", best.kind);
+        for format in both {
+            for tile in 1..=8 {
+                integer(2304, 768, 125, format, W_GROUP, Choice { tile, ..best }, 1);
+            }
+            for group in [16, 64, 128] {
+                integer(2304, 768, 125, format, group, best, 1);
+            }
+            integer(2304, 768, 125, format, 128, Choice { tile: 8, ..best }, 1);
+        }
+        if step == 4 {
+            integer(
+                2304,
+                768,
+                125,
+                Format::Q8,
+                W_GROUP,
+                Choice {
+                    kind: Kind::Plain,
+                    ..best
+                },
+                1,
+            );
+            integer(
+                2304,
+                768,
+                125,
+                Format::Q4,
+                W_GROUP,
+                Choice {
+                    kind: Kind::Plain,
+                    ..best
+                },
+                1,
+            );
+        }
+        println!("-- {:?}: the big products", best.kind);
+        for format in both {
+            for (cols, rows) in [(768, 2304), (2304, 768), (768, 768), (768, 1536)] {
+                for n in [12, 125, 437] {
+                    integer(rows, cols, n, format, W_GROUP, best, 1);
+                }
             }
         }
-    }
-    println!("-- choices, 768->2304 x125");
-    for format in [Format::Q8, Format::Q4] {
-        for tile in 1..=8 {
-            integer("tile", 2304, 768, 125, format, W_GROUP, true, tile, 0, 1);
+        println!(
+            "-- {:?}: live blocks, first from the cache, then with 64 MB of weights or more",
+            best.kind
+        );
+        for n in [6, 8, 12, 16, 25] {
+            integer(2304, 768, n, Format::Q8, W_GROUP, best, 1);
+            integer(2304, 768, n, Format::Q8, W_GROUP, best, 36);
+            for halves in [0, 1000] {
+                integer(2304, 768, n, Format::Q4, W_GROUP, Choice { halves, ..best }, 1);
+                integer(2304, 768, n, Format::Q4, W_GROUP, Choice { halves, ..best }, 72);
+            }
         }
-        for group in [16, 32, 64, 128] {
-            integer("group", 2304, 768, 125, format, group, true, 8, 0, 1);
+        println!("-- {:?}: one row from the cache", best.kind);
+        for format in both {
+            for group in [32, 128] {
+                integer(64, 1024, 1, format, group, best, 1);
+            }
         }
-        integer("no dot product", 2304, 768, 125, format, W_GROUP, false, 8, 0, 1);
-    }
-    println!("-- one row, a small matrix that stays in the cache");
-    for format in [Format::Q8, Format::Q4] {
-        for group in [32, 128] {
-            integer("cached", 64, 1024, 1, format, group, true, 8, 0, 1);
-        }
-    }
-    println!("-- one row, more weights than any cache holds: bytes a second set the limit");
-    let big = vec![1u64; 12 << 20];
-    report("reading 96 MB, bytes", 96. * 1048576., 0., || {
-        // SAFETY: NEON is part of every 64-bit ARM target, and each part holds the 64 bytes that are read.
-        let all =
-            black_box(&big[..])
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .fold([unsafe { vdupq_n_u64(0) }; 4], |mut all, x| unsafe {
+        println!("-- {:?}: one row with more weights than any cache holds", best.kind);
+        let big = vec![1u64; 12 << 20];
+        report("reading 96 MB, bytes", 96. * 1048576., 0., || {
+            // SAFETY: NEON is part of every 64-bit ARM target, and each part holds the 64 bytes that are read.
+            let all = black_box(&big[..]).as_chunks::<8>().0.iter().fold(
+                [unsafe { vdupq_n_u64(0) }; 4],
+                |mut all, x| unsafe {
                     for i in 0..4 {
                         all[i] = veorq_u64(all[i], vld1q_u64(x.as_ptr().add(i * 2)));
                     }
                     all
-                });
-        black_box(all);
-    });
-    drop(big);
-    for (format, more) in [(Format::Q8, 1), (Format::Q4, 2)] {
-        for (cols, rows, copies) in [(1024, 3072, 24), (3072, 1024, 24), (1024, 1024, 72), (1024, 16384, 4)] {
-            integer("memory", rows, cols, 1, format, W_GROUP, true, 8, 0, copies * more);
+                },
+            );
+            black_box(all);
+        });
+        drop(big);
+        for (format, more) in [(Format::Q8, 1), (Format::Q4, 2)] {
+            for (cols, rows, copies) in [(1024, 3072, 24), (3072, 1024, 24), (1024, 1024, 72), (1024, 16384, 4)] {
+                integer(rows, cols, 1, format, W_GROUP, best, copies * more);
+            }
+            integer(3072, 1024, 1, format, 128, best, 24 * more);
         }
-        integer("memory", 3072, 1024, 1, format, 128, true, 8, 0, 24 * more);
-        for ahead in [256, 1024, 4096] {
-            integer("memory", 3072, 1024, 1, format, W_GROUP, true, 8, ahead, 24 * more);
-        }
+    }
+    if std::env::var("NEON_ONLY_INTEGER").is_ok() {
+        return;
     }
 
     println!("-- f32 products");
