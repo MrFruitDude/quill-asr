@@ -1,7 +1,8 @@
 """serve.py QUILL MODEL LANGUAGE A.wav B.wav [quill options]: plays two calls at once over standard input, as fast as possible.
 
 Call 0 says A, then B, as two turns. Call 1 says B, then A. Checks that every turn gets exactly one final text, that both
-calls get the same texts, and that they are those of finished clips.
+calls get the same texts, and shows where they differ from those of finished clips, which is allowed: the lower half of the
+encoder does not wait for the end of a turn.
 """
 import json
 import struct
@@ -31,7 +32,7 @@ def frames(call, clips):
 sound = [pcm(a), pcm(b)]
 calls = [list(frames(0, sound)), list(frames(1, sound[::-1]))]
 data = b"".join(f for i in range(max(map(len, calls))) for c in calls for f in c[i : i + 1])
-out = subprocess.run([*common, "--live", *options], input=data, stdout=subprocess.PIPE, check=True).stdout
+out = subprocess.run([*common, "--live", "--steady", *options], input=data, stdout=subprocess.PIPE, check=True).stdout
 events = [json.loads(line) for line in out.splitlines()]
 assert events[0] == {"ready": True}, events[0]
 finals = {(e["call"], e["turn"]): e["text"] for e in events[1:] if e["kind"] == "final"}

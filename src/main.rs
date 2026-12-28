@@ -21,6 +21,7 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
                     Without clips: serve calls over standard input and output (src/serve.rs)
   --wait            live: begin the final text only when the clip is over, not in every pause
+  --steady          serving calls: do all work after every packet, however fast they come (for tests)
   --whole           live: take the final text from a full pass over the turn
   --steps 24,12,12,100  live, in frames of 80 ms: how many become final at once, how many are heard after them, how often
                     early words come in between, and how far they go back before they start afresh in a pause
@@ -34,6 +35,7 @@ struct Options {
     json: bool,
     live: bool,
     wait: bool,
+    steady: bool,
     steps: Steps,
     profile: bool,
     trace: Option<PathBuf>,
@@ -51,6 +53,7 @@ fn options() -> Result<Options> {
         json: false,
         live: false,
         wait: false,
+        steady: false,
         steps: Steps::default(),
         profile: false,
         trace: None,
@@ -79,6 +82,7 @@ fn options() -> Result<Options> {
             "--json" => o.json = true,
             "--live" => o.live = true,
             "--wait" => o.wait = true,
+            "--steady" => o.steady = true,
             "--whole" => o.steps.whole = true,
             "--steps" => {
                 let numbers = value()?;
@@ -131,7 +135,7 @@ fn run() -> Result<()> {
         session.workers[0].trace = Some(Trace::default());
     }
     if o.live && o.clips.is_empty() {
-        serve::serve(&model, &mut session, &o.request, o.steps)?;
+        serve::serve(&model, &mut session, &o.request, o.steps, o.steady)?;
     }
     let (mut seconds, mut failed) = (0., false);
     for (path, request) in &o.clips {

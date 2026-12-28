@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Sender, TryRecvError, channel};
 
 enum Event {
     /// The flag is set when the speaker goes on after a pause.
@@ -26,60 +26,80 @@ struct Line<'a> {
     /// The speaker has paused and nobody has prepared the final text yet.
     paused: bool,
     resumed: Arc<AtomicBool>,
+    /// The last early words that were sent.
+    shown: String,
 }
 
-pub fn serve(model: &Model, session: &mut Session, request: &Request, steps: Steps) -> Result<()> {
+/// `steady` is for tests: do all work that is due after every packet, however fast they come, as if there were always time.
+pub fn serve(model: &Model, session: &mut Session, request: &Request, steps: Steps, steady: bool) -> Result<()> {
     say(&json!({"ready": true}))?;
     let (sender, events) = channel();
     let reader = std::thread::spawn(move || read(&sender));
     let mut lines: BTreeMap<u32, Line> = BTreeMap::new();
+    // The call that last had its turn with early words.
     let mut last = 0u32;
-    while let Some((id, event)) = next(
-        &events,
-        lines.values().any(|l| l.paused || l.call.too_long() || l.call.due()),
-    ) {
-        if let Some(event) = event {
-            handle(id, event, model, session, request, steps, &mut lines)?;
-            continue;
-        }
-        // Nothing new has come in: time for the work that can wait. First what a final text will need.
-        if let Some(line) = lines.values_mut().find(|l| l.call.too_long()) {
-            line.call.cut(session);
-        } else if let Some(line) = lines.values_mut().find(|l| l.paused) {
-            prepare(line, session);
-        } else {
-            // The calls take turns.
-            let due = |l: &Line| l.call.due();
-            let id = lines
-                .range(last.saturating_add(1)..)
-                .chain(lines.range(..=last))
-                .find(|(_, l)| due(l))
-                .map(|(&id, _)| id);
-            let Some(id) = id else { continue };
-            last = id;
-            if let Some(line) = lines.get_mut(&id)
-                && let Some(early) = line.call.early(session)
-            {
-                say(
-                    &json!({"call": id, "turn": line.turn, "kind": "partial", "text": early.settled.clone() + &early.open, "settled": early.settled}),
-                )?;
+    loop {
+        // While there is work that can wait, only look whether something has come in.
+        let event = match lines.values().any(Line::busy) {
+            true => match events.try_recv() {
+                Ok(event) => Some(event),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => break,
+            },
+            false => match events.recv() {
+                Ok(event) => Some(event),
+                Err(_) => break,
+            },
+        };
+        match event {
+            Some((id, event)) => {
+                handle(id, event, model, session, request, steps, &mut lines)?;
+                while steady && lines.values().any(Line::busy) {
+                    work(&mut lines, &mut last, session)?;
+                }
             }
+            None => work(&mut lines, &mut last, session)?,
         }
     }
     reader.join().map_err(|_| "reading failed")?
 }
 
-/// The next event, or `None` for the event if there is none and `work` can be done meanwhile. Ends when the input has ended.
-fn next(events: &Receiver<(u32, Event)>, work: bool) -> Option<(u32, Option<Event>)> {
-    if work {
-        match events.try_recv() {
-            Ok((id, event)) => Some((id, Some(event))),
-            Err(std::sync::mpsc::TryRecvError::Empty) => Some((0, None)),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
-        }
-    } else {
-        events.recv().ok().map(|(id, event)| (id, Some(event)))
+impl Line<'_> {
+    /// There is something to do before more sound comes in.
+    fn busy(&self) -> bool {
+        self.paused || self.call.too_long() || self.call.due()
     }
+}
+
+/// One piece of the work that can wait. First what a final text will need.
+fn work(lines: &mut BTreeMap<u32, Line>, last: &mut u32, session: &mut Session) -> Result<()> {
+    if let Some(line) = lines.values_mut().find(|l| l.call.too_long()) {
+        line.call.cut(session);
+        return Ok(());
+    }
+    if let Some(line) = lines.values_mut().find(|l| l.paused) {
+        prepare(line, session);
+        return Ok(());
+    }
+    // For early words the calls take turns.
+    let mut due = lines.iter().filter(|(_, l)| l.call.due()).map(|(&id, _)| id);
+    let Some(first) = due.next() else { return Ok(()) };
+    let id = if first > *last {
+        first
+    } else {
+        due.find(|id| id > last).unwrap_or(first)
+    };
+    *last = id;
+    if let Some(line) = lines.get_mut(&id)
+        && let Some(early) = line.call.early(session)
+    {
+        let text = early.settled.clone() + &early.open;
+        if text != line.shown {
+            say(&json!({"call": id, "turn": line.turn, "kind": "partial", "text": text, "settled": early.settled}))?;
+            line.shown = text;
+        }
+    }
+    Ok(())
 }
 
 fn handle<'a>(
@@ -97,6 +117,7 @@ fn handle<'a>(
             turn: 0,
             paused: false,
             resumed: Arc::default(),
+            shown: String::new(),
         });
     }
     let Some(line) = lines.get_mut(&id) else { return Ok(()) };
@@ -110,6 +131,7 @@ fn handle<'a>(
             say(&json!({"call": id, "turn": line.turn, "kind": "final", "text": text}))?;
             line.turn += 1;
             line.paused = false;
+            line.shown.clear();
         }
         Event::CallEnd => {
             lines.remove(&id);
