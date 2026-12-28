@@ -8,20 +8,20 @@
 //! Inputs: each row of `x` is cut into blocks of [`X_BLOCK`] = 128. A block with largest magnitude `m` is stored as
 //! `q = round_ties_even(x * (127 / m))`, so `q` is in -127..=127, with scale `xs = m / 127`.
 //!
-//! Weights: each output row is cut into groups of [`W_GROUP`] = 32 inputs. A group holds small integers `w` and one integer
-//! scale `sw`; the whole row has one f32 `base`. The real weight is `w * sw * base`.
+//! Weights: each output row is cut into groups of [`w_group`] inputs: 128 for Q4, 32 for Q8. A group holds small integers
+//! `w` and one integer scale `sw`; the whole row has one f32 `base`. The real weight is `w * sw * base`.
 //!
 //! ```text
 //! y[o] = bias[o] + base[o] * sum over blocks b of  xs[b] * I[b]
-//! I[b] = sum over the 4 groups g of block b of  sw[o][g] * (sum over the 32 inputs j of g of  q[j] * w[o][j])      (exact, i32)
+//! I[b] = sum over the groups g of block b of  sw[o][g] * (sum over the inputs j of g of  q[j] * w[o][j])      (exact, i32)
 //! ```
 //!
 //! In f32: `t = 0; for b { t = fma(I[b] as f32, xs[b], t) }; y = fma(t, base, bias)`. Everything inside a block is integer, so
 //! backends agree bit for bit whatever order they add in.
 //!
 //! Limits that keep every step inside its integer type (x86 adds products up in 16 bits, that is where its speed comes from):
-//! * Q4: `w` in -8..=7, `|sw| <= 16384`. 16 products of 255 * 8 stay below 32768.
-//! * Q8: `w` in -127..=127, `|sw| <= 2048`, and the window rule: with steps of 4 inputs, take steps 2k and 2k+1 of a group; the
+//! * Q4: `w` in -8..=7, `|sw| <= 16384`. 16 products of 255 * 8 stay below 32768, so 32 inputs can be added up in 16 bits.
+//! * Q8: `w` in -127..=127, `|sw| <= 2048`, and the window rule: with steps of 4 inputs, take steps 2k and 2k+1 of a row; the
 //!   positive weights at positions {0,1} of both steps sum to at most 128, the negative ones to at least -128, and the same for
 //!   positions {2,3}. Then 255 * 128 stays below 32768. [`quantize`] picks scales that respect it.
 
@@ -45,8 +45,6 @@ use std::sync::OnceLock;
 
 /// Inputs that share one input scale.
 pub const X_BLOCK: usize = 128;
-/// Inputs that share one weight scale (per output).
-pub const W_GROUP: usize = 32;
 /// Largest `|sw|` for each quantized format.
 pub const Q4_SW_MAX: i32 = 16384;
 pub const Q8_SW_MAX: i32 = 2048;
@@ -58,6 +56,15 @@ pub enum Format {
     F32,
     Q8,
     Q4,
+}
+
+/// Inputs that share one weight scale (per output). It divides [`X_BLOCK`]. F32 has no scales.
+pub const fn w_group(format: Format) -> usize {
+    match format {
+        Format::Q4 => 128,
+        // The AVX2 rule for Q8 costs precision, and small groups win it back.
+        Format::Q8 | Format::F32 => 32,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -178,6 +185,8 @@ pub struct Backend {
     pub rotate: fn(x: &mut [f32], cos: &[f32], sin: &[f32]),
     pub exp: fn(x: &mut [f32]),
     pub log: fn(x: &mut [f32]),
+    pub f32_to_f16: fn(from: &[f32], to: &mut [u16]),
+    pub f16_to_f32: fn(from: &[u16], to: &mut [f32]),
 }
 
 /// Every backend this CPU can run, best first; `scalar` is always last.
@@ -226,7 +235,7 @@ pub struct Quantized {
     pub format: Format,
     /// rows x cols, one value per byte in both formats.
     pub w: Vec<i8>,
-    /// rows x ceil(cols / W_GROUP).
+    /// rows x ceil(cols / w_group(format)).
     pub sw: Vec<i16>,
     /// One per row.
     pub base: Vec<f32>,
@@ -234,7 +243,7 @@ pub struct Quantized {
 
 impl Quantized {
     pub fn groups(&self) -> usize {
-        self.cols.div_ceil(W_GROUP)
+        self.cols.div_ceil(w_group(self.format))
     }
 
     fn zeros(rows: usize, cols: usize, format: Format) -> Quantized {
@@ -243,13 +252,13 @@ impl Quantized {
             cols,
             format,
             w: vec![0; rows * cols],
-            sw: vec![0; rows * cols.div_ceil(W_GROUP)],
+            sw: vec![0; rows * cols.div_ceil(w_group(format))],
             base: vec![0.0; rows],
         }
     }
 
     /// From the portable file (`FORMAT.md`): one code per byte and one f32 scale per `group` inputs (a multiple of
-    /// [`W_GROUP`], or all of a row).
+    /// [`w_group`], or all of a row).
     ///
     /// The scales become 16-bit multiples of one f32 per row. For Q4 the codes stay as they are and a scale moves by at most
     /// 1/32768 of the largest in its row. For Q8, groups that break the window rule are rounded again with a larger step;
@@ -271,8 +280,8 @@ impl Quantized {
         let mut out = vec![0.0; self.rows * self.cols];
         for r in 0..self.rows {
             for c in 0..self.cols {
-                out[r * self.cols + c] =
-                    self.w[r * self.cols + c] as f32 * (self.sw[r * g + c / W_GROUP] as f32 * self.base[r]);
+                out[r * self.cols + c] = self.w[r * self.cols + c] as f32
+                    * (self.sw[r * g + c / w_group(self.format)] as f32 * self.base[r]);
             }
         }
         out
@@ -296,7 +305,12 @@ impl Quantized {
             return Err(format!("weight {w} is outside {lo}..={hi}"));
         }
         if self.format == Format::Q8 && self.cols > 0 {
-            for (i, group) in self.w.chunks(self.cols).flat_map(|r| r.chunks(W_GROUP)).enumerate() {
+            for (i, group) in self
+                .w
+                .chunks(self.cols)
+                .flat_map(|r| r.chunks(w_group(self.format)))
+                .enumerate()
+            {
                 let m = scalar::q8_window_peak(group);
                 if m > Q8_WINDOW_MAX {
                     return Err(format!("group {i} breaks the Q8 window rule: {m} > {Q8_WINDOW_MAX}"));
@@ -338,8 +352,9 @@ impl Packed {
     }
 
     /// From the codes and scales of a portable file (`FORMAT.md`). `codes` is row-major with one value per byte, also for Q4.
-    /// `scales` holds the same number of values for every row, one per 32, 64 or 128 inputs or one for the whole row; how
-    /// many inputs share one follows from its length. [`Quantized::from_scaled`] says what happens to them.
+    /// `scales` holds the same number of values for every row, one for the whole row or one per group of
+    /// inputs, a multiple of [`w_group`]; how many inputs share one follows from its length.
+    /// [`Quantized::from_scaled`] says what happens to them.
     pub fn from_quantized(codes: &[i8], scales: &[f32], rows: usize, cols: usize, format: Format) -> Packed {
         assert!(rows > 0 && cols > 0 && !scales.is_empty(), "an empty matrix");
         assert!(
@@ -457,6 +472,15 @@ pub fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f3
     if n == 0 || w.rows == 0 {
         return;
     }
+    if w.cols == 0 {
+        for y in y.chunks_exact_mut(w.rows) {
+            match bias {
+                Some(b) => y.copy_from_slice(b),
+                None => y.fill(0.0),
+            }
+        }
+        return;
+    }
     (w.backend.matmul)(w, x, n, bias, y, scratch)
 }
 
@@ -535,6 +559,16 @@ pub fn log(x: &mut [f32]) {
     (best().log)(x);
 }
 
+/// To half precision: nearest, ties to even. Too large becomes infinity, NaN stays NaN.
+pub fn f32_to_f16(from: &[f32], to: &mut [u16]) {
+    best().f32_to_f16(from, to);
+}
+
+/// From half precision, exact.
+pub fn f16_to_f32(from: &[u16], to: &mut [f32]) {
+    best().f16_to_f32(from, to);
+}
+
 /// The same functions on a chosen backend. All sizes are checked here, so the unsafe code behind them can rely on them.
 impl Backend {
     #[allow(clippy::too_many_arguments)]
@@ -605,6 +639,16 @@ impl Backend {
     pub fn add_scaled(&self, y: &mut [f32], x: &[f32], scale: f32) {
         assert_eq!(x.len(), y.len());
         (self.add_scaled)(y, x, scale);
+    }
+
+    pub fn f32_to_f16(&self, from: &[f32], to: &mut [u16]) {
+        assert_eq!(from.len(), to.len());
+        (self.f32_to_f16)(from, to);
+    }
+
+    pub fn f16_to_f32(&self, from: &[u16], to: &mut [f32]) {
+        assert_eq!(from.len(), to.len());
+        (self.f16_to_f32)(from, to);
     }
 
     pub fn rotate(&self, x: &mut [f32], cos: &[f32], sin: &[f32]) {

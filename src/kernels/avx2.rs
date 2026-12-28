@@ -5,12 +5,12 @@
 //! `vpmaddubsw` multiplies 32 pairs of bytes but adds neighbours in 16 bits, and widening those sums to 32 bits every time costs
 //! as much as the multiplication. So the sums stay in 16 bits for as long as the weights allow:
 //!
-//! * Q4: a whole group (8 steps of 4 inputs) before widening, 17 ALU operations for 256 products.
+//! * Q4: a whole chunk (8 steps of 4 inputs) before widening, 17 ALU operations for 256 products.
 //! * Q8: two steps, thanks to the window rule in `mod.rs`, 5 ALU operations for 64 products.
 //!
 //! Three vector ports take these operations, so the ceilings are 45 and 38 multiply-adds per cycle, against 32 for the usual
-//! widen-every-time int8 and 16 for f32. The widening multiplies by the group scale instead of by one, so a weight scale for
-//! every 32 inputs is free.
+//! widen-every-time int8 and 16 for f32. The widening multiplies by the group scale instead of by one, so weight
+//! scales cost no time, even one for every 32 inputs.
 //!
 //! Inputs are shifted to 1..=255 (`q + 128`) because the first operand of `vpmaddubsw` is unsigned. The surplus,
 //! 128 * sum(sw * w), is known in advance and the sums start from its negative.
@@ -28,7 +28,7 @@ use std::arch::x86_64::*;
 pub static BACKEND: Backend = Backend {
     name: "avx2",
     exact: true,
-    layout: "avx2-1",
+    layout: "avx2-2",
     byte_len,
     pack_f32,
     pack_quantized,
@@ -58,6 +58,23 @@ pub static BACKEND: Backend = Backend {
     rotate: |x, c, s| unsafe { rotate(x, c, s) },
     exp: |x| unsafe { exp(x) },
     log: |x| unsafe { log(x) },
+    // Every AVX2 CPU known has F16C, but it is a feature of its own.
+    f32_to_f16: |from, to| {
+        if is_x86_feature_detected!("f16c") {
+            // SAFETY: F16C was just checked, AVX2 as above.
+            unsafe { f32_to_f16(from, to) }
+        } else {
+            (scalar::BACKEND.f32_to_f16)(from, to)
+        }
+    },
+    f16_to_f32: |from, to| {
+        if is_x86_feature_detected!("f16c") {
+            // SAFETY: F16C was just checked, AVX2 as above.
+            unsafe { f16_to_f32(from, to) }
+        } else {
+            (scalar::BACKEND.f16_to_f32)(from, to)
+        }
+    },
 };
 
 pub fn supported() -> bool {
@@ -68,16 +85,31 @@ pub fn supported() -> bool {
 const NR: usize = 24;
 /// Outputs per panel for f32.
 const NR_F: usize = 16;
-/// Bytes of one group of one panel once every weight is a byte.
-const GROUP_BYTES: usize = W_GROUP * NR;
-/// Input blocks handled before moving on to the next rows: 6 x 128 inputs x 24 outputs = 18 KB, which leaves room for the
-/// inputs in a 32 KB first-level cache.
-const KC_BLOCKS: usize = 6;
-/// The same for f32: 256 inputs x 16 outputs = 16 KB.
+/// Inputs that are added up in 16 bits before they are widened, at most. Independent of the scales' groups.
+const CHUNK: usize = 32;
+/// Bytes of one chunk of one panel once every weight is a byte.
+const CHUNK_BYTES: usize = CHUNK * NR;
+const CHUNKS_PER_BLOCK: usize = X_BLOCK / CHUNK;
+/// Room in the first-level cache for the weights and inputs in use, see `blocks_in_cache`.
+const CACHE_ROOM: usize = 28 << 10;
+/// Most blocks of inputs in use at once. It sizes the buffers.
+const MOST_BLOCKS: usize = 18;
+/// Not 0: this many blocks, whatever the cache holds.
+const BLOCKS: usize = 0;
+/// From this many rows on Q4 weights are unpacked to bytes first. With fewer, unpacking costs more than it saves.
+const UNPACK_FROM: usize = 8;
+/// Most rows in one call of the nibble kernel.
+const NIBBLE_ROWS: usize = 6;
+/// 1 fetches the weights that come next exactly in time, 0 never.
+const PREFETCH_WEIGHTS: usize = 1;
+/// 1 fetches the inputs of the next rows early, 0 never.
+const PREFETCH_ROWS: usize = 1;
+/// 1 uses the assembly kernels, 0 the ones with intrinsics.
+const ASM: usize = 1;
+/// f32 inputs handled before moving on to the next rows: 256 inputs x 16 outputs = 16 KB.
 const KC_F: usize = 256;
-const GROUPS_PER_BLOCK: usize = X_BLOCK / W_GROUP;
-/// Up to this many rows it is cheaper to read the nibbles directly than to unpack them first.
-const Q4_DIRECT_ROWS: usize = 2;
+/// Up to this many rows of A, `gemm` reads B where it is instead of packing it.
+const GEMM_DIRECT_ROWS: usize = 2;
 
 // ---------------------------------------------------------------------------------------------------------------------------
 // Packing
@@ -86,6 +118,7 @@ const Q4_DIRECT_ROWS: usize = 2;
 /// Byte offsets inside one panel.
 struct PanelLayout {
     groups: usize,
+    chunks: usize,
     blocks: usize,
     start_values: usize,
     base: usize,
@@ -94,23 +127,25 @@ struct PanelLayout {
 }
 
 fn panel_layout(cols: usize, format: Format) -> PanelLayout {
-    let groups = cols.div_ceil(W_GROUP);
+    let groups = cols.div_ceil(w_group(format));
+    let chunks = cols.div_ceil(CHUNK);
     let blocks = cols.div_ceil(X_BLOCK);
     let start_values = (groups * NR * 2).next_multiple_of(32);
     let base = start_values + if format == Format::Q8 { blocks * NR * 4 } else { 0 };
     let weights = (base + NR * 4).next_multiple_of(64);
     let bytes = if format == Format::Q8 {
-        GROUP_BYTES
+        CHUNK_BYTES
     } else {
-        GROUP_BYTES / 2
+        CHUNK_BYTES / 2
     };
     PanelLayout {
         groups,
+        chunks,
         blocks,
         start_values,
         base,
         weights,
-        size: (weights + groups * bytes).next_multiple_of(64),
+        size: (weights + chunks * bytes).next_multiple_of(64),
     }
 }
 
@@ -163,7 +198,7 @@ fn pack_quantized(q: &Quantized, out: &mut [u8]) {
                 for b in 0..l.blocks {
                     let mut sum = 0i32;
                     for c in b * X_BLOCK..((b + 1) * X_BLOCK).min(q.cols) {
-                        sum += w[c] as i32 * sw[c / W_GROUP] as i32;
+                        sum += w[c] as i32 * sw[c / w_group(q.format)] as i32;
                     }
                     let start = sum.wrapping_mul(-128);
                     panel[l.start_values + (b * NR + o) * 4..][..4].copy_from_slice(&start.to_le_bytes());
@@ -186,7 +221,7 @@ fn unpack_row(w: &Packed, row: usize, out: &mut [f32]) {
     let (panel, o) = (row / NR * l.size, row % NR);
     let base = f32_at(panel + l.base + o * 4);
     for (c, v) in out.iter_mut().enumerate() {
-        let at = panel + (c / W_GROUP * NR + o) * 2;
+        let at = panel + (c / w_group(w.format()) * NR + o) * 2;
         let sw = i16::from_le_bytes([data[at], data[at + 1]]);
         let (step, i) = (c / 4, c % 4);
         let q = if w.format() == Format::Q8 {
@@ -203,30 +238,30 @@ fn unpack_row(w: &Packed, row: usize, out: &mut [f32]) {
 // Quantized products
 // ---------------------------------------------------------------------------------------------------------------------------
 
-/// Quantizes one row into `q` (whole groups, filled up with zeros), with one scale per block in `xs`.
+/// Quantizes one row into `q` (whole chunks, filled up with zeros), with one scale per block in `xs`.
 #[target_feature(enable = "avx2,fma")]
 unsafe fn quantize_row(x: &[f32], q: *mut i8, xs: *mut f32) {
-    // SAFETY: the caller provides `cols` rounded up to whole groups in `q` and one f32 per block in `xs`.
+    // SAFETY: the caller provides `cols` rounded up to whole chunks in `q` and one f32 per block in `xs`.
     unsafe {
         let abs = _mm256_set1_epi32(0x7fff_ffff);
         let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
         for (b, block) in x.chunks(X_BLOCK).enumerate() {
-            let mut last = [0.0f32; W_GROUP];
-            let whole = block.len() / W_GROUP;
-            let rest = &block[whole * W_GROUP..];
+            let mut last = [0.0f32; CHUNK];
+            let whole = block.len() / CHUNK;
+            let rest = &block[whole * CHUNK..];
             last[..rest.len()].copy_from_slice(rest);
-            let groups = block.len().div_ceil(W_GROUP);
-            let group = |g: usize| {
+            let chunks = block.len().div_ceil(CHUNK);
+            let chunk = |g: usize| {
                 if g < whole {
-                    block.as_ptr().add(g * W_GROUP)
+                    block.as_ptr().add(g * CHUNK)
                 } else {
                     last.as_ptr()
                 }
             };
             // Without their sign, floats order like integers, with infinity and then NaN on top.
             let mut m = [_mm256_setzero_si256(); 4];
-            for g in 0..groups {
-                let p = group(g);
+            for g in 0..chunks {
+                let p = chunk(g);
                 for (i, m) in m.iter_mut().enumerate() {
                     *m = _mm256_max_epi32(*m, _mm256_and_si256(abs, _mm256_loadu_si256(p.add(i * 8).cast())));
                 }
@@ -238,18 +273,18 @@ unsafe fn quantize_row(x: &[f32], q: *mut i8, xs: *mut f32) {
             let m = f32::from_bits(_mm_cvtsi128_si32(m) as u32);
             let q = q.add(b * X_BLOCK);
             if !m.is_finite() || m < 1e-30 {
-                std::ptr::write_bytes(q, 0, groups * W_GROUP);
+                std::ptr::write_bytes(q, 0, chunks * CHUNK);
                 *xs.add(b) = if m.is_finite() { 0.0 } else { f32::NAN };
                 continue;
             }
             *xs.add(b) = m / 127.0;
             let inv = _mm256_set1_ps(127.0 / m);
-            for g in 0..groups {
-                let p = group(g);
+            for g in 0..chunks {
+                let p = chunk(g);
                 let v = |i: usize| _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(p.add(i * 8)), inv));
                 let (a, b) = (_mm256_packs_epi32(v(0), v(1)), _mm256_packs_epi32(v(2), v(3)));
                 let bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(a, b), order);
-                _mm256_storeu_si256(q.add(g * W_GROUP).cast(), bytes);
+                _mm256_storeu_si256(q.add(g * CHUNK).cast(), bytes);
             }
         }
     }
@@ -264,42 +299,55 @@ unsafe fn pair_scales(sw: *const i16) -> __m256i {
     _mm256_or_si256(v, _mm256_slli_epi32(v, 16))
 }
 
-/// Weights as bytes for some groups of one panel, with paired scales and start values.
+/// Paired scales for some chunks of one panel, starting at chunk `from`: three vectors per chunk.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pair_all(panel: *const u8, format: Format, from: usize, chunks: usize, to: *mut __m256i) {
+    let per_scale = w_group(format) / CHUNK;
+    for i in 0..chunks * 3 {
+        let at = (from + i / 3) / per_scale * NR + i % 3 * 8;
+        // SAFETY: a panel starts with 24 scales per group, and the caller sizes `to` for `chunks` chunks.
+        unsafe { _mm256_store_si256(to.add(i), pair_scales(panel.cast::<i16>().add(at))) };
+    }
+}
+
+/// Weights as bytes for some chunks of one panel, with paired scales and start values.
 struct Prepared {
     w: *const i8,
     sw: *const i16,
     start: *const i32,
 }
 
-/// Unpacks `groups` groups of nibbles to bytes, starting at a block boundary, and works out the start values.
+/// Unpacks `chunks` chunks of nibbles to bytes, starting at a block boundary, and works out the start values.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn unpack_q4(nibbles: *const u8, groups: usize, w: *mut i8, sw: *const i16, start: *mut i32) {
-    // SAFETY: the caller sizes all buffers for `groups` groups.
+unsafe fn unpack_q4(nibbles: *const u8, chunks: usize, w: *mut i8, sw: *const i16, start: *mut i32) {
+    // SAFETY: the caller sizes all buffers for `chunks` chunks.
     unsafe {
         let low = _mm256_set1_epi8(0x0f);
         let eight = _mm256_set1_epi8(8);
         let ones = _mm256_set1_epi8(1);
         let start = start.cast::<__m256i>();
         let mut sums = [_mm256_setzero_si256(); 3];
-        for g in 0..groups {
+        for g in 0..chunks {
             for (v, sum) in sums.iter_mut().enumerate() {
-                let mut pairs = _mm256_setzero_si256();
+                // Eight weights of at most 8 in size fit a byte.
+                let mut bytes = _mm256_setzero_si256();
                 for k in 0..4 {
-                    let both = _mm256_loadu_si256(nibbles.add(g * GROUP_BYTES / 2 + k * 96 + v * 32).cast());
+                    let both = _mm256_loadu_si256(nibbles.add(g * CHUNK_BYTES / 2 + k * 96 + v * 32).cast());
                     let a = _mm256_sub_epi8(_mm256_and_si256(both, low), eight);
                     let b = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(both, 4), low), eight);
-                    let to = w.add(g * GROUP_BYTES + k * 192 + v * 32).cast::<__m256i>();
+                    let to = w.add(g * CHUNK_BYTES + k * 192 + v * 32).cast::<__m256i>();
                     _mm256_store_si256(to, a);
                     _mm256_store_si256(to.add(3), b);
-                    pairs = _mm256_add_epi16(pairs, _mm256_maddubs_epi16(ones, _mm256_add_epi8(a, b)));
+                    bytes = _mm256_add_epi8(bytes, _mm256_add_epi8(a, b));
                 }
                 let scales = _mm256_load_si256(sw.add(g * NR * 2 + v * 16).cast());
+                let pairs = _mm256_maddubs_epi16(ones, bytes);
                 *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, scales));
             }
-            if (g + 1) % GROUPS_PER_BLOCK == 0 || g + 1 == groups {
+            if (g + 1) % CHUNKS_PER_BLOCK == 0 || g + 1 == chunks {
                 for (v, sum) in sums.iter_mut().enumerate() {
                     let negated = _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_slli_epi32(*sum, 7));
-                    _mm256_store_si256(start.add(g / GROUPS_PER_BLOCK * 3 + v), negated);
+                    _mm256_store_si256(start.add(g / CHUNKS_PER_BLOCK * 3 + v), negated);
                     *sum = _mm256_setzero_si256();
                 }
             }
@@ -310,33 +358,31 @@ unsafe fn unpack_q4(nibbles: *const u8, groups: usize, w: *mut i8, sw: *const i1
 macro_rules! q4_row {
     ($step:literal, $x:literal, $a:literal, $b:literal, $c:literal) => {
         concat!(
-            "vpbroadcastd ymm13, dword ptr [{",
+            "vpbroadcastd ymm14, dword ptr [{",
             $x,
             "} + 4*",
             $step,
             "]\n",
-            "vpmaddubsw ymm14, ymm13, ymm12\n",
+            "vpmaddubsw ymm15, ymm14, ymm12\n",
             "vpaddw ",
             $a,
             ", ",
             $a,
-            ", ymm14\n",
-            "vpmaddubsw ymm14, ymm13, ymmword ptr [{w} + 96*",
-            $step,
-            " + 32]\n",
+            ", ymm15\n",
+            "vpmaddubsw ymm15, ymm14, ymm13\n",
             "vpaddw ",
             $b,
             ", ",
             $b,
-            ", ymm14\n",
-            "vpmaddubsw ymm14, ymm13, ymmword ptr [{w} + 96*",
+            ", ymm15\n",
+            "vpmaddubsw ymm15, ymm14, ymmword ptr [{w} + 96*",
             $step,
             " + 64]\n",
             "vpaddw ",
             $c,
             ", ",
             $c,
-            ", ymm14\n",
+            ", ymm15\n",
         )
     };
 }
@@ -347,6 +393,9 @@ macro_rules! q4_step {
             "vmovdqa ymm12, ymmword ptr [{w} + 96*",
             $step,
             "]\n",
+            "vmovdqa ymm13, ymmword ptr [{w} + 96*",
+            $step,
+            " + 32]\n",
             q4_row!($step, "x0", "ymm0", "ymm1", "ymm2"),
             q4_row!($step, "x1", "ymm3", "ymm4", "ymm5"),
             q4_row!($step, "x2", "ymm6", "ymm7", "ymm8"),
@@ -358,18 +407,18 @@ macro_rules! q4_step {
 macro_rules! q4_first_row {
     ($x:literal, $a:literal, $b:literal, $c:literal) => {
         concat!(
-            "vpbroadcastd ymm13, dword ptr [{",
+            "vpbroadcastd ymm14, dword ptr [{",
             $x,
             "}]\n",
             "vpmaddubsw ",
             $a,
-            ", ymm13, ymm12\n",
+            ", ymm14, ymm12\n",
             "vpmaddubsw ",
             $b,
-            ", ymm13, ymmword ptr [{w} + 32]\n",
+            ", ymm14, ymm13\n",
             "vpmaddubsw ",
             $c,
-            ", ymm13, ymmword ptr [{w} + 64]\n",
+            ", ymm14, ymmword ptr [{w} + 64]\n",
         )
     };
 }
@@ -432,16 +481,20 @@ macro_rules! q4_widen_row {
     };
 }
 
-/// One block of up to 4 groups for 4 rows and 24 outputs. Adds to `acc` (4 x 24 i32).
+/// One block of up to 4 chunks for 4 rows and 24 outputs. Adds to `acc` (4 x 24 i32).
+///
+/// In assembly because a compiler does not keep twelve sums, two weights, one input and one product in the 16 registers:
+/// with intrinsics this loop is about a fifth slower.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn q4_block_4x24(x: *const u8, stride: usize, w: *const i8, sw: *const i16, groups: usize, acc: *mut i32) {
-    // SAFETY: reads groups * 32 bytes at each of the 4 rows of x, groups * 768 at w and groups * 96 at sw (both on 32-byte
+unsafe fn q4_block_4x24(x: *const u8, stride: usize, w: *const i8, sw: *const i16, chunks: usize, acc: *mut i32) {
+    // SAFETY: reads chunks * 32 bytes at each of the 4 rows of x, chunks * 768 at w and chunks * 96 at sw (both on 32-byte
     // boundaries), and updates 384 bytes at acc (same boundary). Registers and flags are declared, the stack is not used.
     unsafe {
         asm!(
             "2:",
             "vmovdqa ymm12, ymmword ptr [{w}]",
+            "vmovdqa ymm13, ymmword ptr [{w} + 32]",
             q4_first_row!("x0", "ymm0", "ymm1", "ymm2"),
             q4_first_row!("x1", "ymm3", "ymm4", "ymm5"),
             q4_first_row!("x2", "ymm6", "ymm7", "ymm8"),
@@ -466,7 +519,7 @@ unsafe fn q4_block_4x24(x: *const u8, stride: usize, w: *const i8, sw: *const i1
             "add {x3}, 32",
             "add {w}, 768",
             "add {sw}, 96",
-            "dec {groups}",
+            "dec {chunks}",
             "jnz 2b",
             x0 = inout(reg) x => _,
             x1 = inout(reg) x.add(stride) => _,
@@ -474,11 +527,11 @@ unsafe fn q4_block_4x24(x: *const u8, stride: usize, w: *const i8, sw: *const i1
             x3 = inout(reg) x.add(stride * 3) => _,
             w = inout(reg) w => _,
             sw = inout(reg) sw => _,
-            groups = inout(reg) groups => _,
+            chunks = inout(reg) chunks => _,
             acc = in(reg) acc,
             out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _, out("ymm5") _,
             out("ymm6") _, out("ymm7") _, out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
-            out("ymm12") _, out("ymm13") _, out("ymm14") _,
+            out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
             options(nostack)
         );
     }
@@ -540,11 +593,12 @@ macro_rules! q8_window {
     };
 }
 
-/// One block of up to 4 groups for 3 rows and 24 outputs. Adds to `acc` (3 x 24 i32).
+/// One block of up to 4 chunks for 3 rows and 24 outputs. Adds to `acc` (3 x 24 i32).
+/// In assembly for the same reason: with intrinsics the loop is about an eighth slower.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn q8_block_3x24(x: *const u8, stride: usize, w: *const i8, sw: *const i16, groups: usize, acc: *mut i32) {
-    // SAFETY: reads groups * 32 bytes at each of the 3 rows of x, groups * 768 at w (any boundary) and groups * 96 at sw
+unsafe fn q8_block_3x24(x: *const u8, stride: usize, w: *const i8, sw: *const i16, chunks: usize, acc: *mut i32) {
+    // SAFETY: reads chunks * 32 bytes at each of the 3 rows of x, chunks * 768 at w (any boundary) and chunks * 96 at sw
     // (32-byte boundary), and updates 288 bytes at acc (same boundary). Registers and flags are declared, no stack.
     unsafe {
         asm!(
@@ -570,7 +624,7 @@ unsafe fn q8_block_3x24(x: *const u8, stride: usize, w: *const i8, sw: *const i1
             "add {x2}, 32",
             "add {w}, 768",
             "add {sw}, 96",
-            "dec {groups}",
+            "dec {chunks}",
             "jnz 2b",
             "vmovdqa ymmword ptr [{acc}], ymm0",
             "vmovdqa ymmword ptr [{acc} + 32], ymm1",
@@ -586,7 +640,7 @@ unsafe fn q8_block_3x24(x: *const u8, stride: usize, w: *const i8, sw: *const i1
             x2 = inout(reg) x.add(stride * 2) => _,
             w = inout(reg) w => _,
             sw = inout(reg) sw => _,
-            groups = inout(reg) groups => _,
+            chunks = inout(reg) chunks => _,
             acc = in(reg) acc,
             out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _, out("ymm5") _,
             out("ymm6") _, out("ymm7") _, out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
@@ -604,7 +658,7 @@ unsafe fn block_rest<const R: usize, const WINDOW: usize>(
     stride: usize,
     w: *const i8,
     sw: *const i16,
-    groups: usize,
+    chunks: usize,
     acc: *mut i32,
 ) {
     // SAFETY: the same ranges as the kernels above, for R rows.
@@ -612,10 +666,10 @@ unsafe fn block_rest<const R: usize, const WINDOW: usize>(
         let acc = acc.cast::<__m256i>();
         let mut sums: [[__m256i; 3]; R] =
             std::array::from_fn(|i| std::array::from_fn(|v| _mm256_load_si256(acc.add(i * 3 + v))));
-        for g in 0..groups {
+        for g in 0..chunks {
             let (x, w, sw) = (
-                x.add(g * W_GROUP),
-                w.add(g * GROUP_BYTES),
+                x.add(g * CHUNK),
+                w.add(g * CHUNK_BYTES),
                 sw.add(g * NR * 2).cast::<__m256i>(),
             );
             for k in 0..8 / WINDOW {
@@ -655,6 +709,54 @@ struct Out {
     stride: usize,
 }
 
+impl Out {
+    fn row(self, i: usize) -> Out {
+        Out {
+            t: self.t.wrapping_add(i * self.stride),
+            stride: self.stride,
+        }
+    }
+}
+
+/// `base` and bias of one panel (24 values each), applied together with the last store.
+type End = Option<(*const f32, *const f32)>;
+
+/// The f32 sums of `R` rows: from the last call, or zero.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn load_sums<const R: usize>(out: Out, first: bool) -> [[__m256; 3]; R] {
+    std::array::from_fn(|i| {
+        std::array::from_fn(|v| {
+            if first {
+                _mm256_setzero_ps()
+            } else {
+                // SAFETY: the callers provide 24 values for each of R rows.
+                unsafe { _mm256_loadu_ps(out.t.add(i * out.stride + v * 8)) }
+            }
+        })
+    })
+}
+
+/// Stores them again, or y = t * base + bias at the end.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn store_sums<const R: usize>(t: &[[__m256; 3]; R], out: Out, end: End) {
+    // SAFETY: the callers provide 24 values for each of R rows, and in `end`.
+    unsafe {
+        for (i, t) in t.iter().enumerate() {
+            for (v, t) in t.iter().enumerate() {
+                let y = match end {
+                    Some((base, bias)) => {
+                        _mm256_fmadd_ps(*t, _mm256_loadu_ps(base.add(v * 8)), _mm256_loadu_ps(bias.add(v * 8)))
+                    }
+                    None => *t,
+                };
+                _mm256_storeu_ps(out.t.add(i * out.stride + v * 8), y);
+            }
+        }
+    }
+}
+
 /// Lines of weights to fetch ahead of time while something else is being multiplied.
 struct Ahead {
     next: *const u8,
@@ -663,6 +765,16 @@ struct Ahead {
 }
 
 impl Ahead {
+    /// Up to `bytes` bytes from `next` on, spread over `calls` calls of `fetch`.
+    fn new(next: *const u8, bytes: usize, data_end: *const u8, calls: usize) -> Ahead {
+        let lines = bytes.div_ceil(64);
+        Ahead {
+            next,
+            end: next.wrapping_add(lines * 64).min(data_end),
+            lines: lines.div_ceil(calls.max(1)) * PREFETCH_WEIGHTS,
+        }
+    }
+
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     fn fetch(&mut self) {
@@ -676,35 +788,71 @@ impl Ahead {
     }
 }
 
+/// Fetches one block of the `R` rows of inputs that come after the current ones.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn fetch_next_rows<const R: usize>(x: *const u8, stride: usize) {
+    if PREFETCH_ROWS == 1 {
+        for i in R..2 * R {
+            // A prefetch never faults, so it does not matter whether those rows exist.
+            _mm_prefetch(x.wrapping_add(i * stride).cast(), _MM_HINT_T0);
+            _mm_prefetch(x.wrapping_add(i * stride + 64).cast(), _MM_HINT_T0);
+        }
+    }
+}
+
+/// Blocks of inputs to handle before moving on to the next rows, so that these weights and all rows of these inputs fit the
+/// first-level cache together (32 KB, minus some room for everything else).
+fn blocks_in_cache(weight_bytes: usize, n: usize, most: usize) -> usize {
+    if BLOCKS != 0 {
+        return BLOCKS.min(most);
+    }
+    (CACHE_ROOM / (weight_bytes + n * X_BLOCK)).clamp(2, most)
+}
+
+/// The quantized inputs: rows of whole chunks and one scale per block.
+#[derive(Clone, Copy)]
+struct Inputs {
+    q: *const u8,
+    stride: usize,
+    scales: *const f32,
+    blocks: usize,
+    /// For the nibble kernel only: per chunk one i32 for each of `n` rows, see [`surplus_of`].
+    surplus: *const i32,
+    n: usize,
+}
+
+impl Inputs {
+    /// From row `i` and block `b` on.
+    fn at(self, i: usize, b: usize) -> Inputs {
+        Inputs {
+            q: self.q.wrapping_add(i * self.stride + b * X_BLOCK),
+            scales: self.scales.wrapping_add(i * self.blocks + b),
+            surplus: self.surplus.wrapping_add(b * CHUNKS_PER_BLOCK * self.n + i),
+            ..self
+        }
+    }
+}
+
 /// `R` rows through all prepared blocks.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn rows<const R: usize, const WINDOW: usize>(
-    x: *const u8,
-    x_stride: usize,
-    xs: *const f32,
-    xs_stride: usize,
+    x: Inputs,
     p: &Prepared,
-    groups: usize,
+    chunks: usize,
     out: Out,
     first: bool,
+    end: End,
     ahead: &mut Ahead,
 ) {
-    // SAFETY: `matmul_q` hands over ranges that cover R rows and `groups` groups.
+    // SAFETY: `matmul_q` hands over ranges that cover R rows and `chunks` chunks.
     unsafe {
         let mut acc = Acc([0; 4 * NR]);
-        let mut t = [[_mm256_setzero_ps(); 3]; R];
-        if !first {
-            for (i, t) in t.iter_mut().enumerate() {
-                for (v, t) in t.iter_mut().enumerate() {
-                    *t = _mm256_loadu_ps(out.t.add(i * out.stride + v * 8));
-                }
-            }
-        }
-        for b in 0..groups.div_ceil(GROUPS_PER_BLOCK) {
-            let g = b * GROUPS_PER_BLOCK;
-            let here = (groups - g).min(GROUPS_PER_BLOCK);
+        let mut t = load_sums::<R>(out, first);
+        for b in 0..chunks.div_ceil(CHUNKS_PER_BLOCK) {
+            let g = b * CHUNKS_PER_BLOCK;
+            let here = (chunks - g).min(CHUNKS_PER_BLOCK);
             let sums = acc.0.as_mut_ptr();
             for v in 0..3 {
                 let start = _mm256_loadu_si256(p.start.add(b * NR + v * 8).cast());
@@ -712,57 +860,248 @@ unsafe fn rows<const R: usize, const WINDOW: usize>(
                     _mm256_store_si256(sums.add(i * NR + v * 8).cast(), start);
                 }
             }
-            let (x, w, sw) = (x.add(b * X_BLOCK), p.w.add(g * GROUP_BYTES), p.sw.add(g * NR * 2));
+            let (q, w, sw) = (x.q.add(b * X_BLOCK), p.w.add(g * CHUNK_BYTES), p.sw.add(g * NR * 2));
+            fetch_next_rows::<R>(q, x.stride);
             match (R, WINDOW) {
-                (4, 8) => q4_block_4x24(x, x_stride, w, sw, here, sums),
-                (3, 2) => q8_block_3x24(x, x_stride, w, sw, here, sums),
-                _ => block_rest::<R, WINDOW>(x, x_stride, w, sw, here, sums),
+                (4, 8) if ASM == 1 => q4_block_4x24(q, x.stride, w, sw, here, sums),
+                (3, 2) if ASM == 1 => q8_block_3x24(q, x.stride, w, sw, here, sums),
+                _ => block_rest::<R, WINDOW>(q, x.stride, w, sw, here, sums),
             }
             for (i, t) in t.iter_mut().enumerate() {
-                let xs = _mm256_broadcast_ss(&*xs.add(i * xs_stride + b));
+                let scale = _mm256_broadcast_ss(&*x.scales.add(i * x.blocks + b));
                 for (v, t) in t.iter_mut().enumerate() {
                     let sum = _mm256_cvtepi32_ps(_mm256_load_si256(sums.add(i * NR + v * 8).cast()));
-                    *t = _mm256_fmadd_ps(sum, xs, *t);
+                    *t = _mm256_fmadd_ps(sum, scale, *t);
                 }
             }
             ahead.fetch();
         }
-        for (i, t) in t.iter().enumerate() {
-            for (v, t) in t.iter().enumerate() {
-                _mm256_storeu_ps(out.t.add(i * out.stride + v * 8), *t);
-            }
-        }
+        store_sums(&t, out, end);
     }
 }
 
-/// y = t * base + bias for one panel; `outs` = how many of its 24 outputs exist.
+macro_rules! nibble_cell {
+    ($at:literal, $x:literal, $weights:literal, $pairs:literal) => {
+        concat!(
+            "vpbroadcastd ymm11, dword ptr [",
+            $x,
+            " + ",
+            $at,
+            "]\n",
+            "vpmaddubsw ymm11, ",
+            $weights,
+            ", ymm11\n",
+            "vpaddw ",
+            $pairs,
+            ", ",
+            $pairs,
+            ", ymm11\n",
+        )
+    };
+}
+
+macro_rules! nibble_half {
+    ($at:literal, $weights:literal) => {
+        concat!(
+            nibble_cell!($at, "{x0}", $weights, "ymm0"),
+            nibble_cell!($at, "{x0} + {s}", $weights, "ymm1"),
+            nibble_cell!($at, "{x0} + 2*{s}", $weights, "ymm2"),
+            nibble_cell!($at, "{x3}", $weights, "ymm3"),
+            nibble_cell!($at, "{x3} + {s}", $weights, "ymm4"),
+            nibble_cell!($at, "{x3} + 2*{s}", $weights, "ymm5"),
+        )
+    };
+}
+
+macro_rules! nibble_steps {
+    ($w:literal, $even:literal, $odd:literal) => {
+        concat!(
+            "vmovdqu ymm12, ymmword ptr [{w} + ",
+            $w,
+            "]\n",
+            "vpsrlw ymm14, ymm12, 4\n",
+            "vpand ymm12, ymm12, ymm15\n",
+            "vpand ymm14, ymm14, ymm15\n",
+            nibble_half!($even, "ymm12"),
+            nibble_half!($odd, "ymm14"),
+        )
+    };
+}
+
+macro_rules! nibble_widen {
+    ($pairs:literal, $sum:literal) => {
+        concat!(
+            "vpmaddwd ",
+            $pairs,
+            ", ",
+            $pairs,
+            ", ymm13\n",
+            "vpaddd ",
+            $pairs,
+            ", ",
+            $pairs,
+            ", ymmword ptr [{acc} + ",
+            $sum,
+            "]\n",
+            "vmovdqa ymmword ptr [{acc} + ",
+            $sum,
+            "], ",
+            $pairs,
+            "\n",
+        )
+    };
+}
+
+/// One block of up to 4 chunks for 6 rows and 8 outputs, straight from the nibbles. Adds to `acc` (6 x 8 i32).
+#[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn finish(t: Out, n: usize, outs: usize, base: *const f32, bias: Option<*const f32>, y: Out) {
-    // SAFETY: `matmul_q` provides 24 values per row at t and base, and `outs` values at bias and per row of y.
+unsafe fn nibble_block_6x8(x: Inputs, w: *const u8, scales: __m256i, chunks: usize, acc: *mut __m256i) {
+    // SAFETY: reads chunks * 32 bytes at each of 6 rows of x, 32 bytes at w + 96 * k for k below chunks * 4, and 6 values at
+    // surplus + n * g for each chunk g; updates 192 bytes at acc on a 32-byte boundary. Registers and flags are declared,
+    // the stack is not used.
     unsafe {
-        let mut b = [0.0f32; NR];
-        if let Some(bias) = bias {
-            std::ptr::copy_nonoverlapping(bias, b.as_mut_ptr(), outs);
+        asm!(
+            "vpcmpeqw ymm15, ymm15, ymm15",
+            "vpsrlw ymm15, ymm15, 12",
+            "vpackuswb ymm15, ymm15, ymm15",
+            "2:",
+            "vpbroadcastd ymm0, dword ptr [{sp}]",
+            "vpbroadcastd ymm1, dword ptr [{sp} + 4]",
+            "vpbroadcastd ymm2, dword ptr [{sp} + 8]",
+            "vpbroadcastd ymm3, dword ptr [{sp} + 12]",
+            "vpbroadcastd ymm4, dword ptr [{sp} + 16]",
+            "vpbroadcastd ymm5, dword ptr [{sp} + 20]",
+            nibble_steps!("0", "0", "4"),
+            nibble_steps!("96", "8", "12"),
+            nibble_steps!("192", "16", "20"),
+            nibble_steps!("288", "24", "28"),
+            nibble_widen!("ymm0", "0"),
+            nibble_widen!("ymm1", "32"),
+            nibble_widen!("ymm2", "64"),
+            nibble_widen!("ymm3", "96"),
+            nibble_widen!("ymm4", "128"),
+            nibble_widen!("ymm5", "160"),
+            "add {x0}, 32",
+            "add {x3}, 32",
+            "add {w}, 384",
+            "lea {sp}, [{sp} + 4*{n}]",
+            "dec {chunks}",
+            "jnz 2b",
+            x0 = inout(reg) x.q => _,
+            x3 = inout(reg) x.q.add(3 * x.stride) => _,
+            s = in(reg) x.stride,
+            w = inout(reg) w => _,
+            sp = inout(reg) x.surplus => _,
+            n = in(reg) x.n,
+            chunks = inout(reg) chunks => _,
+            acc = in(reg) acc,
+            in("ymm13") scales,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _, out("ymm5") _,
+            out("ymm11") _, out("ymm12") _, out("ymm14") _, out("ymm15") _,
+            options(nostack)
+        );
+    }
+}
+
+/// The same for `R` rows with intrinsics.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn nibble_block<const R: usize>(x: Inputs, w: *const u8, scales: __m256i, chunks: usize) -> [__m256i; R] {
+    // SAFETY: the same ranges as above, for R rows.
+    unsafe {
+        let low = _mm256_set1_epi8(0x0f);
+        let mut sums = [_mm256_setzero_si256(); R];
+        for g in 0..chunks {
+            let mut pairs: [__m256i; R] = std::array::from_fn(|i| _mm256_set1_epi32(*x.surplus.add(g * x.n + i)));
+            for k in 0..4 {
+                let both = _mm256_loadu_si256(w.add(g * CHUNK_BYTES / 2 + k * 96).cast());
+                let even = _mm256_and_si256(both, low);
+                let odd = _mm256_and_si256(_mm256_srli_epi16(both, 4), low);
+                for (i, p) in pairs.iter_mut().enumerate() {
+                    let x = x.q.add(i * x.stride + g * CHUNK + k * 8).cast::<i32>();
+                    let x0 = _mm256_set1_epi32(x.read_unaligned());
+                    let x1 = _mm256_set1_epi32(x.add(1).read_unaligned());
+                    *p = _mm256_add_epi16(*p, _mm256_maddubs_epi16(even, x0));
+                    *p = _mm256_add_epi16(*p, _mm256_maddubs_epi16(odd, x1));
+                }
+            }
+            for (sum, p) in sums.iter_mut().zip(pairs) {
+                *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(p, scales));
+            }
         }
-        let mut row = [0.0f32; NR];
-        for i in 0..n {
-            let to = if outs == NR {
-                y.t.add(i * y.stride)
-            } else {
-                row.as_mut_ptr()
-            };
+        sums
+    }
+}
+
+// The nibble kernels take one scale per block and output.
+const _: () = assert!(w_group(Format::Q4) == X_BLOCK);
+
+/// `R` rows through some chunks of one panel, straight from the nibbles.
+///
+/// The weights are the unsigned operand (`w + 8`) and the inputs the signed one. One vector of 8 outputs at a time, so that all
+/// sums stay in registers and every row shares the work of splitting the nibbles.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn nibble_rows<const R: usize>(
+    x: Inputs,
+    w: *const u8,
+    sw: *const i16,
+    chunks: usize,
+    out: Out,
+    first: bool,
+    end: End,
+    ahead: &mut Ahead,
+) {
+    // SAFETY: `matmul_q` hands over ranges that cover R rows and `chunks` chunks.
+    unsafe {
+        let mut t = load_sums::<R>(out, first);
+        for b in 0..chunks.div_ceil(CHUNKS_PER_BLOCK) {
+            let g = b * CHUNKS_PER_BLOCK;
+            let here = (chunks - g).min(CHUNKS_PER_BLOCK);
+            let x = x.at(0, b);
+            fetch_next_rows::<R>(x.q, x.stride);
             for v in 0..3 {
-                let r = _mm256_fmadd_ps(
-                    _mm256_loadu_ps(t.t.add(i * t.stride + v * 8)),
-                    _mm256_loadu_ps(base.add(v * 8)),
-                    _mm256_loadu_ps(b.as_ptr().add(v * 8)),
-                );
-                _mm256_storeu_ps(to.add(v * 8), r);
-            }
-            if outs < NR {
-                std::ptr::copy_nonoverlapping(row.as_ptr(), y.t.add(i * y.stride), outs);
+                let w = w.add(g * CHUNK_BYTES / 2 + v * 32);
+                let scales = pair_scales(sw.add(b * NR + v * 8));
+                let sums: [__m256i; R] = if R == 6 && ASM == 1 {
+                    let mut sums = [_mm256_setzero_si256(); R];
+                    nibble_block_6x8(x, w, scales, here, sums.as_mut_ptr());
+                    sums
+                } else {
+                    nibble_block::<R>(x, w, scales, here)
+                };
+                for (i, t) in t.iter_mut().enumerate() {
+                    let scale = _mm256_broadcast_ss(&*x.scales.add(i * x.blocks));
+                    t[v] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums[i]), scale, t[v]);
+                }
+                ahead.fetch();
             }
         }
+        store_sums(&t, out, end);
+    }
+}
+
+/// -8 times the sums of one chunk of inputs over positions {0,1} and {2,3} of its 8 steps, as two i16: what weights that are
+/// 8 too large add too much.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn surplus_of(q: *const i8) -> i32 {
+    // SAFETY: the caller guarantees a whole chunk.
+    let v = _mm256_maddubs_epi16(_mm256_set1_epi8(1), unsafe { _mm256_loadu_si256(q.cast()) });
+    let v = _mm_add_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    let v = _mm_add_epi16(v, _mm_shuffle_epi32(v, 0b01_00_11_10));
+    let v = _mm_add_epi16(v, _mm_shuffle_epi32(v, 0b00_00_00_01));
+    _mm_cvtsi128_si32(_mm_sub_epi16(_mm_setzero_si128(), _mm_slli_epi16(v, 3)))
+}
+
+/// How many of `left` rows to take next, so that a single row is left over only where there is no way around it.
+fn next_rows(left: usize, most: usize) -> usize {
+    match (most, left) {
+        (6, 7 | 8) => 4,
+        (6, 5) | (4, 5 | 6) => 3,
+        (3, 4) => 2,
+        _ => left.min(most),
     }
 }
 
@@ -770,39 +1109,55 @@ unsafe fn finish(t: Out, n: usize, outs: usize, base: *const f32, bias: Option<*
 unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f32], s: &mut Scratch) {
     let (outputs, cols) = (w.rows(), w.cols());
     let l = panel_layout(cols, w.format());
-    let x_stride = l.groups * W_GROUP;
+    let stride = l.chunks * CHUNK;
     let data = w.as_bytes();
+    let data_end = data.as_ptr_range().end;
     let q4 = w.format() == Format::Q4;
-    let direct = q4 && n <= Q4_DIRECT_ROWS;
-    // SAFETY: every buffer is reserved below for the largest index used; panels lie inside `data` by `byte_len`; y holds
+    let nibbles = q4 && n < UNPACK_FROM;
+    let packed_bytes = if q4 { CHUNK_BYTES / 2 } else { CHUNK_BYTES };
+    let used_bytes = if nibbles { CHUNK_BYTES / 2 } else { CHUNK_BYTES };
+    let kc = blocks_in_cache(used_bytes * CHUNKS_PER_BLOCK, n, MOST_BLOCKS) * CHUNKS_PER_BLOCK;
+    let most_rows = match (q4, nibbles) {
+        (true, true) => NIBBLE_ROWS,
+        (true, false) => 4,
+        _ => 3,
+    };
+    // SAFETY: every buffer is reserved for the largest index used; panels lie inside `data` by `byte_len`; y holds
     // n x outputs values, and a panel that sticks out over the last output goes through `s.acc` instead.
     unsafe {
-        let xq = s.x.reserve(n * x_stride);
-        let xs = s.xs.reserve(n * l.blocks * 4 + l.groups * 4).cast::<f32>();
+        let q = s.x.reserve(n * stride);
+        let scales = s.xs.reserve(n * (l.blocks + l.chunks) * 4).cast::<f32>();
+        let surplus = scales.add(n * l.blocks).cast::<i32>();
         for i in 0..n {
-            quantize_row(
-                &x[i * cols..][..cols],
-                xq.add(i * x_stride).cast(),
-                xs.add(i * l.blocks),
-            );
-        }
-        if !direct {
+            let q = q.add(i * stride);
+            quantize_row(&x[i * cols..][..cols], q.cast(), scales.add(i * l.blocks));
             let flip = _mm256_set1_epi8(-128);
-            for i in 0..n * l.groups {
-                let p = xq.add(i * W_GROUP).cast::<__m256i>();
-                _mm256_store_si256(p, _mm256_xor_si256(_mm256_load_si256(p), flip));
+            for g in 0..l.chunks {
+                let p = q.add(g * CHUNK).cast::<__m256i>();
+                if nibbles {
+                    *surplus.add(g * n + i) = surplus_of(p.cast());
+                } else {
+                    _mm256_store_si256(p, _mm256_xor_si256(_mm256_load_si256(p), flip));
+                }
             }
         }
-        let kc = KC_BLOCKS * GROUPS_PER_BLOCK;
-        let scales = s
+        let x = Inputs {
+            q,
+            stride,
+            scales,
+            blocks: l.blocks,
+            surplus,
+            n,
+        };
+        // Paired scales, start values and unpacked weights of the blocks in use.
+        let most = MOST_BLOCKS * CHUNKS_PER_BLOCK;
+        let paired = s
             .panel
-            .reserve(kc * NR * 4 + KC_BLOCKS * NR * 4 + kc * GROUP_BYTES)
+            .reserve(most * NR * 4 + MOST_BLOCKS * NR * 4 + most * CHUNK_BYTES)
             .cast::<i16>();
-        let start = scales.add(kc * NR * 2).cast::<i32>();
-        let bytes = start.add(KC_BLOCKS * NR).cast::<i8>();
+        let start = paired.add(most * NR * 2).cast::<i32>();
+        let bytes = start.add(MOST_BLOCKS * NR).cast::<i8>();
         let spare = s.acc.reserve(n * NR * 4).cast::<f32>();
-        let group_bytes = if q4 { GROUP_BYTES / 2 } else { GROUP_BYTES };
-        let data_end = data.as_ptr().add(data.len());
 
         for p in 0..outputs.div_ceil(NR) {
             let panel = data.as_ptr().add(p * l.size);
@@ -812,125 +1167,67 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
                 stride: outputs,
             };
             let t = if outs == NR { y } else { Out { t: spare, stride: NR } };
-            if direct {
-                for i in 0..n {
-                    let xs = std::slice::from_raw_parts(xs.add(i * l.blocks), l.blocks);
-                    q4_direct(xq.add(i * x_stride).cast(), xs, panel, &l, t.t.add(i * t.stride));
-                }
-            } else {
-                let mut g0 = 0;
-                while g0 < l.groups || (g0 == 0 && l.groups == 0) {
-                    let groups = (l.groups - g0).min(kc);
-                    let sw = panel.cast::<i16>().add(g0 * NR);
-                    for i in 0..groups * 3 {
-                        _mm256_store_si256(scales.add(i * 16).cast(), pair_scales(sw.add(i * 8)));
+            let mut b = [0.0f32; NR];
+            if let Some(bias) = bias {
+                b[..outs].copy_from_slice(&bias[p * NR..][..outs]);
+            }
+            let end = (panel.add(l.base).cast::<f32>(), b.as_ptr());
+            let mut g0 = 0;
+            while g0 < l.chunks {
+                let chunks = (l.chunks - g0).min(kc);
+                let b0 = g0 / CHUNKS_PER_BLOCK;
+                let packed = panel.add(l.weights + g0 * packed_bytes);
+                let mut ready = Prepared {
+                    w: packed.cast(),
+                    sw: paired,
+                    start: panel.add(l.start_values).cast::<i32>().wrapping_add(b0 * NR),
+                };
+                if !nibbles {
+                    pair_all(panel, w.format(), g0, chunks, paired.cast());
+                    if q4 {
+                        unpack_q4(packed, chunks, bytes, paired, start);
+                        (ready.w, ready.start) = (bytes, start);
                     }
-                    let packed = panel.add(l.weights + g0 * group_bytes);
-                    let b0 = g0 / GROUPS_PER_BLOCK;
-                    let ready = if q4 {
-                        unpack_q4(packed, groups, bytes, scales, start);
-                        Prepared {
-                            w: bytes,
-                            sw: scales,
-                            start,
+                }
+                // While these weights are in use, fetch the ones that come next, spread evenly over the work.
+                let calls = n.div_ceil(most_rows) * chunks.div_ceil(CHUNKS_PER_BLOCK) * if nibbles { 3 } else { 1 };
+                let next = packed.wrapping_add(chunks * packed_bytes);
+                let mut ahead = Ahead::new(next, kc.min(l.chunks) * packed_bytes + l.weights, data_end, calls);
+                let end = (g0 + chunks == l.chunks).then_some(end);
+                let (first, a) = (g0 == 0, &mut ahead);
+                let mut i = 0;
+                while i < n {
+                    let (x, out) = (x.at(i, b0), t.row(i));
+                    let r = next_rows(n - i, most_rows);
+                    if nibbles {
+                        let sw = panel.cast::<i16>().add(b0 * NR);
+                        match r {
+                            1 => nibble_rows::<1>(x, packed, sw, chunks, out, first, end, a),
+                            2 => nibble_rows::<2>(x, packed, sw, chunks, out, first, end, a),
+                            3 => nibble_rows::<3>(x, packed, sw, chunks, out, first, end, a),
+                            4 => nibble_rows::<4>(x, packed, sw, chunks, out, first, end, a),
+                            _ => nibble_rows::<6>(x, packed, sw, chunks, out, first, end, a),
                         }
                     } else {
-                        let start = panel.add(l.start_values).cast::<i32>().add(b0 * NR);
-                        Prepared {
-                            w: packed.cast(),
-                            sw: scales,
-                            start,
+                        match (q4, r) {
+                            (true, 1) => rows::<1, 8>(x, &ready, chunks, out, first, end, a),
+                            (true, 2) => rows::<2, 8>(x, &ready, chunks, out, first, end, a),
+                            (true, 3) => rows::<3, 8>(x, &ready, chunks, out, first, end, a),
+                            (true, _) => rows::<4, 8>(x, &ready, chunks, out, first, end, a),
+                            (false, 1) => rows::<1, 2>(x, &ready, chunks, out, first, end, a),
+                            (false, 2) => rows::<2, 2>(x, &ready, chunks, out, first, end, a),
+                            (false, _) => rows::<3, 2>(x, &ready, chunks, out, first, end, a),
                         }
-                    };
-                    // While these weights are in use, fetch the ones that come next, spread evenly over the calls.
-                    let next = packed.add(groups * group_bytes);
-                    let step = if q4 { 4 } else { 3 };
-                    let calls = n.div_ceil(step) * groups.div_ceil(GROUPS_PER_BLOCK);
-                    let want = (kc.min(l.groups) * group_bytes + l.weights).div_ceil(64);
-                    let mut ahead = Ahead {
-                        next,
-                        end: next.wrapping_add(want * 64).min(data_end),
-                        lines: want.div_ceil(calls.max(1)),
-                    };
-                    let mut i = 0;
-                    while i < n {
-                        let x = xq.add(i * x_stride + g0 * W_GROUP);
-                        let xs = xs.add(i * l.blocks + b0);
-                        let out = Out {
-                            t: t.t.add(i * t.stride),
-                            stride: t.stride,
-                        };
-                        let (a, z) = (&mut ahead, g0 == 0);
-                        i += match (q4, n - i) {
-                            (true, 1) => (rows::<1, 8>(x, x_stride, xs, l.blocks, &ready, groups, out, z, a), 1).1,
-                            (true, 2) => (rows::<2, 8>(x, x_stride, xs, l.blocks, &ready, groups, out, z, a), 2).1,
-                            (true, 3) => (rows::<3, 8>(x, x_stride, xs, l.blocks, &ready, groups, out, z, a), 3).1,
-                            (true, _) => (rows::<4, 8>(x, x_stride, xs, l.blocks, &ready, groups, out, z, a), 4).1,
-                            (false, 1) => (rows::<1, 2>(x, x_stride, xs, l.blocks, &ready, groups, out, z, a), 1).1,
-                            (false, 2) => (rows::<2, 2>(x, x_stride, xs, l.blocks, &ready, groups, out, z, a), 2).1,
-                            (false, _) => (rows::<3, 2>(x, x_stride, xs, l.blocks, &ready, groups, out, z, a), 3).1,
-                        };
                     }
-                    g0 += groups.max(1);
+                    i += r;
+                }
+                g0 += chunks;
+            }
+            if outs < NR {
+                for i in 0..n {
+                    std::ptr::copy_nonoverlapping(spare.add(i * NR), y.row(i).t, outs);
                 }
             }
-            let bias = bias.map(|b| b.as_ptr().add(p * NR));
-            finish(t, n, outs, panel.add(l.base).cast(), bias, y);
-        }
-    }
-}
-
-/// One row straight from the nibbles. Here the weights are the unsigned operand (`w + 8`) and the inputs the signed one; the
-/// surplus, 8 * sum(x), is the same for every output and is taken off in 16 bits.
-#[target_feature(enable = "avx2,fma")]
-unsafe fn q4_direct(x: *const i8, xs: &[f32], panel: *const u8, l: &PanelLayout, t: *mut f32) {
-    // SAFETY: `matmul_q` provides whole groups at x and 24 values at t; the panel offsets come from its layout.
-    unsafe {
-        let low = _mm256_set1_epi8(0x0f);
-        let ones = _mm256_set1_epi8(1);
-        let sw = panel.cast::<i16>();
-        let weights = panel.add(l.weights);
-        let mut total = [_mm256_setzero_ps(); 3];
-        for (b, xs) in xs.iter().enumerate() {
-            let mut sums = [_mm256_setzero_si256(); 3];
-            for g in b * GROUPS_PER_BLOCK..((b + 1) * GROUPS_PER_BLOCK).min(l.groups) {
-                let x = x.add(g * W_GROUP);
-                let w = weights.add(g * GROUP_BYTES / 2);
-                // Six lines a group; the scales are a separate stream that the hardware follows on its own.
-                for line in 0..6 {
-                    _mm_prefetch(w.wrapping_add(1536 + line * 64).cast(), _MM_HINT_T0);
-                }
-                // Sum of x over positions {0,1} and {2,3} of the 8 steps, times -8, in every lane.
-                let v = _mm256_maddubs_epi16(ones, _mm256_loadu_si256(x.cast()));
-                let v = _mm_add_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
-                let v = _mm_add_epi16(v, _mm_shuffle_epi32(v, 0b01_00_11_10));
-                let v = _mm_add_epi16(v, _mm_shuffle_epi32(v, 0b00_00_00_01));
-                let surplus = _mm256_broadcastd_epi32(_mm_slli_epi16(v, 3));
-                let surplus = _mm256_sub_epi16(_mm256_setzero_si256(), surplus);
-                let mut pairs = [surplus; 3];
-                for k in 0..4 {
-                    let x0 = _mm256_set1_epi32(x.add(k * 8).cast::<i32>().read_unaligned());
-                    let x1 = _mm256_set1_epi32(x.add(k * 8 + 4).cast::<i32>().read_unaligned());
-                    for (v, p) in pairs.iter_mut().enumerate() {
-                        let both = _mm256_loadu_si256(w.add(k * 96 + v * 32).cast());
-                        let a = _mm256_and_si256(both, low);
-                        let b = _mm256_and_si256(_mm256_srli_epi16(both, 4), low);
-                        *p = _mm256_add_epi16(*p, _mm256_maddubs_epi16(a, x0));
-                        *p = _mm256_add_epi16(*p, _mm256_maddubs_epi16(b, x1));
-                    }
-                }
-                for (v, p) in pairs.iter().enumerate() {
-                    let scales = pair_scales(sw.add(g * NR + v * 8));
-                    sums[v] = _mm256_add_epi32(sums[v], _mm256_madd_epi16(*p, scales));
-                }
-            }
-            let xs = _mm256_set1_ps(*xs);
-            for (t, sum) in total.iter_mut().zip(sums) {
-                *t = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), xs, *t);
-            }
-        }
-        for (v, total) in total.iter().enumerate() {
-            _mm256_storeu_ps(t.add(v * 8), *total);
         }
     }
 }
@@ -990,6 +1287,7 @@ unsafe fn f32_panel(m: usize, a: *const f32, a_stride: usize, w: *const f32, k: 
                 3 => (f32_rows::<3>(a, a_stride, w, k, c, first), 3).1,
                 4 => (f32_rows::<4>(a, a_stride, w, k, c, first), 4).1,
                 5 => (f32_rows::<5>(a, a_stride, w, k, c, first), 5).1,
+                7 | 8 => (f32_rows::<4>(a, a_stride, w, k, c, first), 4).1,
                 _ => (f32_rows::<6>(a, a_stride, w, k, c, first), 6).1,
             };
         }
@@ -1034,6 +1332,54 @@ unsafe fn matmul_f32(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &
     }
 }
 
+/// c = a * B for one row a of k values, without packing B.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn row_times(k: usize, a: *const f32, b: &[f32], b_stride: usize, c: &mut [f32]) {
+    let n = c.len();
+    let mut j = 0;
+    // SAFETY: a holds k values and b k rows of n values; j + 8 * V stays within n, or the mask cuts the rest off.
+    unsafe {
+        while j < n {
+            let (b, c) = (b.as_ptr().wrapping_add(j), c.as_mut_ptr().add(j));
+            j += match n - j {
+                64.. => (columns::<8>(k, a, b, b_stride, c), 64).1,
+                32.. => (columns::<4>(k, a, b, b_stride, c), 32).1,
+                8.. => (columns::<1>(k, a, b, b_stride, c), 8).1,
+                rest => {
+                    let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+                    let mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(rest as i32), lanes);
+                    let mut t = _mm256_setzero_ps();
+                    for l in 0..k {
+                        let x = _mm256_broadcast_ss(&*a.add(l));
+                        t = _mm256_fmadd_ps(x, _mm256_maskload_ps(b.add(l * b_stride), mask), t);
+                    }
+                    _mm256_maskstore_ps(c, mask, t);
+                    rest
+                }
+            };
+        }
+    }
+}
+
+/// The same for `V` vectors of columns.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn columns<const V: usize>(k: usize, a: *const f32, b: *const f32, b_stride: usize, c: *mut f32) {
+    // SAFETY: see `row_times`.
+    unsafe {
+        let mut t = [_mm256_setzero_ps(); V];
+        for l in 0..k {
+            let x = _mm256_broadcast_ss(&*a.add(l));
+            for (v, t) in t.iter_mut().enumerate() {
+                *t = _mm256_fmadd_ps(x, _mm256_loadu_ps(b.add(l * b_stride + v * 8)), *t);
+            }
+        }
+        for (v, t) in t.iter().enumerate() {
+            _mm256_storeu_ps(c.add(v * 8), *t);
+        }
+    }
+}
+
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn gemm(
@@ -1048,6 +1394,21 @@ unsafe fn gemm(
     c_stride: usize,
     s: &mut Scratch,
 ) {
+    if m <= GEMM_DIRECT_ROWS {
+        for i in 0..m {
+            // SAFETY: `Backend::gemm_f32` checked that row i of a and c exists, and all of b.
+            unsafe {
+                row_times(
+                    k,
+                    a.as_ptr().wrapping_add(i * a_stride),
+                    b,
+                    b_stride,
+                    &mut c[i * c_stride..][..n],
+                )
+            };
+        }
+        return;
+    }
     // SAFETY: `Backend::gemm_f32` checked that a, b and c hold these shapes; the packed panel holds KC_F x 16 values and the
     // spare columns m x 16.
     unsafe {
@@ -1374,4 +1735,27 @@ unsafe fn rotate(x: &mut [f32], cos: &[f32], sin: &[f32]) {
         a[i] = va.mul_add(cos[i], -(vb * sin[i]));
         b[i] = vb.mul_add(cos[i], va * sin[i]);
     }
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn f32_to_f16(from: &[f32], to: &mut [u16]) {
+    let ((from, from_rest), (to, to_rest)) = (from.as_chunks::<8>(), to.as_chunks_mut::<8>());
+    for (v, h) in from.iter().zip(to) {
+        // SAFETY: both sides hold 8 values.
+        unsafe {
+            let half = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(v.as_ptr()));
+            _mm_storeu_si128(h.as_mut_ptr().cast(), half);
+        }
+    }
+    (scalar::BACKEND.f32_to_f16)(from_rest, to_rest);
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn f16_to_f32(from: &[u16], to: &mut [f32]) {
+    let ((from, from_rest), (to, to_rest)) = (from.as_chunks::<8>(), to.as_chunks_mut::<8>());
+    for (h, v) in from.iter().zip(to) {
+        // SAFETY: both sides hold 8 values.
+        unsafe { _mm256_storeu_ps(v.as_mut_ptr(), _mm256_cvtph_ps(_mm_loadu_si128(h.as_ptr().cast()))) };
+    }
+    (scalar::BACKEND.f16_to_f32)(from_rest, to_rest);
 }

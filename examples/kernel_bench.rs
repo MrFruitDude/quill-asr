@@ -71,8 +71,8 @@ fn noise(n: usize, seed: u64) -> Vec<f32> {
 fn products(b: &Bench, backend: &'static Backend) {
     // The matrices as the engine stacks them. It works on 32 frames at a time in the encoder and one token in the decoder.
     let encoder: [(usize, usize, &[usize]); 5] = [
-        (768, 4608, &[6, 8, 12, 25, 32, 64, 128]),
-        (2304, 768, &[6, 8, 12, 25, 32, 64, 128]),
+        (768, 4608, &[6, 12, 16, 25, 32, 40, 128]),
+        (2304, 768, &[6, 12, 16, 25, 32, 40, 128]),
         (768, 2304, &[32]),
         (768, 768, &[32]),
         (4096, 768, &[32]),
@@ -101,6 +101,32 @@ fn products(b: &Bench, backend: &'static Backend) {
                     k::matmul(&pool[i % pool.len()], &x, *n, None, &mut y, &mut s);
                 });
             }
+        }
+    }
+}
+
+/// The same products with the weights in a mapped file, in small pages, as the engine uses them.
+fn mapped(b: &Bench) {
+    for (cols, rows, n) in [(768, 4608, 6), (768, 4608, 32), (1024, 6144, 1)] {
+        for format in [Format::Q8, Format::Q4] {
+            let name = format!("{format:?} {cols}->{rows} n={n} mapped");
+            if !b.wants(&name) {
+                continue;
+            }
+            let first = Packed::from_f32(&noise(rows * cols, 7), rows, cols, format);
+            let len = first.as_bytes().len();
+            let copies = (POOL_BYTES / len).max(1);
+            let path = std::env::temp_dir().join(format!("kernel_bench_{}", std::process::id()));
+            std::fs::write(&path, first.as_bytes().repeat(copies)).unwrap();
+            let file = k::Bytes::map(&std::fs::File::open(&path).unwrap()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let pool: Vec<Packed> = (0..copies)
+                .map(|i| Packed::from_bytes(file.part(i * len..(i + 1) * len).unwrap(), rows, cols, format).unwrap())
+                .collect();
+            let (x, mut y, mut s) = (noise(n * cols, 3), vec![0.0; n * rows], Scratch::new());
+            b.run(&name, (n * rows * cols) as f64, |i| {
+                k::matmul(&pool[i % copies], &x, n, None, &mut y, &mut s)
+            });
         }
     }
 }
@@ -140,8 +166,10 @@ fn helpers(b: &Bench, be: &'static Backend) {
         be.rms_norm(&x, &up[..768], 1e-9, &mut y)
     });
     b.run("add_scaled", len, |_| be.add_scaled(&mut y, &x, 1e-9));
+    let (cos, sin): (Vec<f32>, Vec<f32>) = (0..48).map(|i| ((i as f32).cos(), (i as f32).sin())).unzip();
+    y.copy_from_slice(&x);
     b.run("rotate rows of 96", len, |_| {
-        y.chunks_mut(96).for_each(|h| be.rotate(h, &up[..48], &up[..48]))
+        y.chunks_mut(96).for_each(|h| be.rotate(h, &cos, &sin))
     });
     b.run("exp", len, |_| {
         y.copy_from_slice(&x);
@@ -180,5 +208,6 @@ fn main() {
     );
     memory(&b);
     products(&b, backend);
+    mapped(&b);
     helpers(&b, backend);
 }

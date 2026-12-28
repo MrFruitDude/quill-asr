@@ -7,7 +7,7 @@ use super::*;
 pub static BACKEND: Backend = Backend {
     name: "scalar",
     exact: true,
-    layout: "scalar-1",
+    layout: "scalar-2",
     byte_len,
     pack_f32,
     pack_quantized,
@@ -25,6 +25,8 @@ pub static BACKEND: Backend = Backend {
     rotate,
     exp,
     log,
+    f32_to_f16,
+    f16_to_f32,
 };
 
 // Layout. F32: the weights, row-major, native endian.
@@ -33,13 +35,13 @@ pub static BACKEND: Backend = Backend {
 fn byte_len(rows: usize, cols: usize, format: Format) -> usize {
     match format {
         Format::F32 => rows * cols * 4,
-        Format::Q8 | Format::Q4 => rows * cols + rows * cols.div_ceil(W_GROUP) * 2 + rows * 4,
+        Format::Q8 | Format::Q4 => rows * cols + rows * cols.div_ceil(w_group(format)) * 2 + rows * 4,
     }
 }
 
 fn pack_f32(w: &[f32], _rows: usize, _cols: usize, out: &mut [u8]) {
-    for (o, v) in out.chunks_exact_mut(4).zip(w) {
-        o.copy_from_slice(&v.to_ne_bytes());
+    for (o, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(w) {
+        *o = v.to_ne_bytes();
     }
 }
 
@@ -49,11 +51,11 @@ fn pack_quantized(q: &Quantized, out: &mut [u8]) {
     for (o, v) in w.iter_mut().zip(&q.w) {
         *o = *v as u8;
     }
-    for (o, v) in sw.chunks_exact_mut(2).zip(&q.sw) {
-        o.copy_from_slice(&v.to_ne_bytes());
+    for (o, v) in sw.as_chunks_mut::<2>().0.iter_mut().zip(&q.sw) {
+        *o = v.to_ne_bytes();
     }
-    for (o, v) in base.chunks_exact_mut(4).zip(&q.base) {
-        o.copy_from_slice(&v.to_ne_bytes());
+    for (o, v) in base.as_chunks_mut::<4>().0.iter_mut().zip(&q.base) {
+        *o = v.to_ne_bytes();
     }
 }
 
@@ -89,11 +91,11 @@ fn unpack_row(w: &Packed, row: usize, out: &mut [f32]) {
         }
         return;
     }
-    let groups = cols.div_ceil(W_GROUP);
+    let groups = cols.div_ceil(w_group(w.format));
     let (wq, rest) = data.split_at(rows * cols);
     let (sw, base) = rest.split_at(rows * groups * 2);
     for (j, o) in out.iter_mut().enumerate() {
-        let at = (row * groups + j / W_GROUP) * 2;
+        let at = (row * groups + j / w_group(w.format)) * 2;
         let sw = i16::from_ne_bytes([sw[at], sw[at + 1]]);
         *o = (wq[row * cols + j] as i8) as f32 * (sw as f32 * f32_at(base, row));
     }
@@ -116,7 +118,7 @@ fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f32], 
             }
             continue;
         }
-        let groups = cols.div_ceil(W_GROUP);
+        let groups = cols.div_ceil(w_group(w.format));
         let (wq, rest) = data.split_at(rows * cols);
         let (sw, base) = rest.split_at(rows * groups * 2);
         let mut q = vec![0i8; cols];
@@ -130,7 +132,7 @@ fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f32], 
             for (b, xs) in xs.iter().enumerate() {
                 let mut sum = 0i64;
                 for j in b * X_BLOCK..((b + 1) * X_BLOCK).min(cols) {
-                    let at = (o * groups + j / W_GROUP) * 2;
+                    let at = (o * groups + j / w_group(w.format)) * 2;
                     let sw = i16::from_ne_bytes([sw[at], sw[at + 1]]);
                     sum += q[j] as i64 * wq[o * cols + j] as i8 as i64 * sw as i64;
                 }
@@ -245,8 +247,8 @@ pub fn quantize(w: &[f32], rows: usize, cols: usize, format: Format) -> Quantize
         let row = &w[r * cols..][..cols];
         let q = &mut out.w[r * cols..][..cols];
         let steps: Vec<f32> = row
-            .chunks(W_GROUP)
-            .zip(q.chunks_mut(W_GROUP))
+            .chunks(w_group(format))
+            .zip(q.chunks_mut(w_group(format)))
             .map(|(w, q)| best_step(w, format, q))
             .collect();
         let base = steps.iter().fold(0.0f32, |m, s| m.max(s.abs())) / limits(format).2;
@@ -255,7 +257,11 @@ pub fn quantize(w: &[f32], rows: usize, cols: usize, format: Format) -> Quantize
             q.fill(0);
             continue;
         }
-        for (g, (w, q)) in row.chunks(W_GROUP).zip(q.chunks_mut(W_GROUP)).enumerate() {
+        for (g, (w, q)) in row
+            .chunks(w_group(format))
+            .zip(q.chunks_mut(w_group(format)))
+            .enumerate()
+        {
             out.sw[r * groups + g] = settle(w, steps[g], base, format, q);
         }
     }
@@ -266,8 +272,8 @@ pub fn quantize(w: &[f32], rows: usize, cols: usize, format: Format) -> Quantize
 pub fn from_scaled(codes: &[i8], scales: &[f32], group: usize, rows: usize, cols: usize, format: Format) -> Quantized {
     assert_eq!(codes.len(), rows * cols, "codes are not rows x cols");
     assert!(
-        group > 0 && (group == cols || group.is_multiple_of(W_GROUP)),
-        "groups of {group} do not fit"
+        group > 0 && (group == cols || group.is_multiple_of(w_group(format))),
+        "{format:?} cannot take groups of {group}"
     );
     let per_row = cols.div_ceil(group);
     assert_eq!(scales.len(), rows * per_row, "scales are not one per group");
@@ -279,8 +285,10 @@ pub fn from_scaled(codes: &[i8], scales: &[f32], group: usize, rows: usize, cols
         let q = &mut out.w[r * cols..][..cols];
         // Groups that break the Q8 window rule are rounded again, from their own values, with a larger step.
         let mut again: Vec<Option<Vec<f32>>> = vec![None; groups];
-        let mut steps: Vec<f32> = (0..groups).map(|g| scales[r * per_row + g * W_GROUP / group]).collect();
-        for (g, q) in q.chunks_mut(W_GROUP).enumerate() {
+        let mut steps: Vec<f32> = (0..groups)
+            .map(|g| scales[r * per_row + g * w_group(format) / group])
+            .collect();
+        for (g, q) in q.chunks_mut(w_group(format)).enumerate() {
             if format == Format::Q8 && q8_window_peak(q) > Q8_WINDOW_MAX {
                 let w: Vec<f32> = q.iter().map(|v| *v as f32 * steps[g]).collect();
                 steps[g] = best_step(&w, format, q);
@@ -293,7 +301,7 @@ pub fn from_scaled(codes: &[i8], scales: &[f32], group: usize, rows: usize, cols
             q.fill(0);
             continue;
         }
-        for (g, q) in q.chunks_mut(W_GROUP).enumerate() {
+        for (g, q) in q.chunks_mut(w_group(format)).enumerate() {
             out.sw[r * groups + g] = match &again[g] {
                 Some(w) if steps[g] != 0.0 => settle(w, steps[g], base, format, q),
                 _ => (steps[g] / base).round() as i16,
@@ -417,5 +425,39 @@ fn exp(x: &mut [f32]) {
 fn log(x: &mut [f32]) {
     for v in x {
         *v = v.ln();
+    }
+}
+
+fn f32_to_f16(from: &[f32], to: &mut [u16]) {
+    for (v, h) in from.iter().zip(to) {
+        let sign = (v.to_bits() >> 16) as u16 & 0x8000;
+        let size = v.abs() as f64;
+        *h = sign
+            | if v.is_nan() {
+                0x7e00
+            } else if size >= 65520.0 {
+                0x7c00
+            } else if size < 2f64.powi(-14) {
+                // Whole multiples of the smallest step. 1024 of them are the smallest normal number, with the right bits.
+                (size * 2f64.powi(24)).round_ties_even() as u16
+            } else {
+                let exponent = (v.abs().to_bits() >> 23) as i32 - 127;
+                let steps = (size * 2f64.powi(10 - exponent)).round_ties_even() as u16;
+                // Rounding up to 2048 steps carries into the exponent, as it should.
+                (((exponent + 15) as u16) << 10) + (steps - 1024)
+            };
+    }
+}
+
+fn f16_to_f32(from: &[u16], to: &mut [f32]) {
+    for (h, v) in from.iter().zip(to) {
+        let (exponent, steps) = (*h >> 10 & 31, (*h & 1023) as f32);
+        let size = match exponent {
+            0 => steps * 2f32.powi(-24),
+            31 if steps == 0.0 => f32::INFINITY,
+            31 => f32::NAN,
+            _ => (1024.0 + steps) * 2f32.powi(exponent as i32 - 25),
+        };
+        *v = if *h & 0x8000 != 0 { -size } else { size };
     }
 }

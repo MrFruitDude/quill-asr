@@ -31,7 +31,7 @@ fn others() -> Vec<&'static Backend> {
     all.pop();
     // Without this, a machine that hides its vector unit would pass every comparison by comparing nothing.
     assert!(
-        !all.is_empty() || !cfg!(target_arch = "x86_64"),
+        !all.is_empty() || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")),
         "no fast backend to test. Under Rosetta, set ROSETTA_ADVERTISE_AVX=1"
     );
     all
@@ -115,7 +115,7 @@ fn matmul_matches_scalar_bit_for_bit() {
                     7 => (17, 4096),
                     _ => (1 + rng.below(80), 1 + rng.below(700)),
                 };
-                let n = if case < 8 { 9 } else { rng.below(18) };
+                let n = if case < 8 { 9 } else { rng.below(45) };
                 let w = rng.normals(rows * cols, 0.02);
                 let q = Packed::from_f32_with(b, &w, rows, cols, format);
                 let r = Packed::from_f32_with(&scalar::BACKEND, &w, rows, cols, format);
@@ -136,7 +136,7 @@ fn matmul_survives_the_largest_integers() {
         for format in [Format::Q8, Format::Q4] {
             for case in 0..60 {
                 let (rows, cols, n) = (1 + rng.below(50), 1 + rng.below(400), 1 + rng.below(6));
-                let groups = cols.div_ceil(W_GROUP);
+                let groups = cols.div_ceil(w_group(format));
                 let mut q = Quantized {
                     rows,
                     cols,
@@ -154,7 +154,7 @@ fn matmul_survives_the_largest_integers() {
                     _ => {
                         // Fills every window up to 128: either four times 32, or 127 and 1.
                         for (i, w) in q.w.iter_mut().enumerate() {
-                            let j = i % cols % W_GROUP;
+                            let j = i % cols % 32;
                             let one = if j < 4 && j % 2 == 0 {
                                 127
                             } else {
@@ -187,8 +187,8 @@ fn matmul_with_wild_integers() {
     for b in others() {
         for case in 0..60 {
             let (rows, cols, n) = (1 + rng.below(60), 1 + rng.below(500), 1 + rng.below(9));
-            let groups = cols.div_ceil(W_GROUP);
             let format = if case % 2 == 0 { Format::Q4 } else { Format::Q8 };
+            let groups = cols.div_ceil(w_group(format));
             let (span, low, top) = if case % 2 == 0 {
                 (16, 8, Q4_SW_MAX)
             } else {
@@ -284,7 +284,7 @@ fn quantizer_keeps_the_limits_and_is_close() {
                 let d = q.dequantize();
                 let err: f64 = w.iter().zip(&d).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
                 let all: f64 = w.iter().map(|a| (*a as f64).powi(2)).sum();
-                let limit = if format == Format::Q8 { 4e-4 } else { 1.2e-2 };
+                let limit = if format == Format::Q8 { 4e-4 } else { 1.5e-2 };
                 assert!(
                     err / all < limit,
                     "{format:?} {rows}x{cols}: relative error {}",
@@ -518,7 +518,7 @@ fn rms_norm_of_zeros_is_zero_and_softmax_sums_to_one() {
 fn portable_codes_and_scales_become_the_same_weights() {
     let mut rng = Rng(12);
     for format in [Format::Q8, Format::Q4] {
-        for group in [32, 64, 128, 384] {
+        for group in [32, 64, 128, 384].into_iter().filter(|g| g % w_group(format) == 0) {
             let (rows, cols) = (20, 384);
             let top = if format == Format::Q8 { 127 } else { 7 };
             let codes: Vec<i8> = rng
@@ -547,4 +547,95 @@ fn portable_codes_and_scales_become_the_same_weights() {
             );
         }
     }
+}
+
+#[test]
+fn a_matrix_without_inputs_gives_the_bias() {
+    let mut s = Scratch::new();
+    for b in available() {
+        for format in [Format::F32, Format::Q8, Format::Q4] {
+            let p = Packed::from_f32_with(b, &[], 3, 0, format);
+            let mut y = vec![9.0; 6];
+            matmul(&p, &[], 2, Some(&[1.0, 2.0, 3.0]), &mut y, &mut s);
+            assert_eq!(y, [1.0, 2.0, 3.0, 1.0, 2.0, 3.0]);
+            matmul(&p, &[], 2, None, &mut y, &mut s);
+            assert_eq!(y, [0.0; 6]);
+        }
+    }
+}
+
+fn is_nan_half(h: u16) -> bool {
+    h & 0x7fff > 0x7c00
+}
+
+#[test]
+fn half_precision_is_exact_one_way_and_nearest_the_other() {
+    let halves: Vec<u16> = (0..=u16::MAX).collect();
+    let mut wide = vec![0.0; halves.len()];
+    let s = &scalar::BACKEND;
+    s.f16_to_f32(&halves, &mut wide);
+    // Known values, so that scalar is not only compared with itself.
+    for (h, v) in [
+        (0x3c00, 1.0),
+        (0xc000, -2.0),
+        (0x7bff, 65504.0),
+        (0x0001, 5.960_464_5e-8),
+        (0x0400, 6.103_515_6e-5),
+    ] {
+        assert_eq!(wide[h], v);
+    }
+    // Every half, the points in the middle of two, and their neighbours.
+    let mut x = wide.clone();
+    for pair in wide[..0x7c00].windows(2) {
+        let middle = (pair[0] + pair[1]) / 2.0;
+        x.extend([middle, -middle, middle.next_up(), middle.next_down()]);
+    }
+    x.extend([
+        65519.0,
+        65520.0,
+        -65520.0,
+        1e30,
+        -1e30,
+        1e-30,
+        -1e-30,
+        1e-42,
+        f32::INFINITY,
+        f32::NAN,
+    ]);
+    let mut want = vec![0; x.len()];
+    s.f32_to_f16(&x, &mut want);
+    for (h, back) in halves.iter().zip(&want) {
+        assert!(
+            h == back || (is_nan_half(*h) && is_nan_half(*back)),
+            "{h:#x} came back as {back:#x}"
+        );
+    }
+    let mut tie = [0];
+    s.f32_to_f16(&[1.0 + 1.0 / 2048.0], &mut tie);
+    assert_eq!(tie, [0x3c00], "ties go to even");
+    s.f32_to_f16(&[1.0 + 3.0 / 2048.0], &mut tie);
+    assert_eq!(tie, [0x3c02], "ties go to even");
+    for b in others() {
+        let mut y = vec![0.0; halves.len()];
+        b.f16_to_f32(&halves, &mut y);
+        same_bits(&y, &wide, b.name);
+        // From position 3 on too, so that values also land in the leftovers.
+        for from in [0, 3] {
+            let mut got = vec![0; x.len() - from];
+            b.f32_to_f16(&x[from..], &mut got);
+            for ((x, a), b_) in x[from..].iter().zip(&got).zip(&want[from..]) {
+                assert!(
+                    a == b_ || (is_nan_half(*a) && is_nan_half(*b_)),
+                    "{}: {x:e} is {a:#x}, not {b_:#x}",
+                    b.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "cannot take groups of 32")]
+fn small_groups_of_4_bits_are_refused() {
+    Packed::from_quantized(&[1; 256], &[1.0; 8], 1, 256, Format::Q4);
 }

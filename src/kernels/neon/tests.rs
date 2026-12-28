@@ -1,5 +1,5 @@
 //! What the shared tests in `kernels/tests.rs` cannot reach: the version without the dot product, every tile and group size,
-//! half precision, and the edges of `exp` and `log`. The benchmark at the end runs with
+//! and the edges of `exp` and `log`. The benchmark at the end runs with
 //! `cargo test --release -- --ignored --nocapture neon_speed`.
 use super::*;
 use crate::kernels::scalar::quantize_x_block;
@@ -114,19 +114,6 @@ fn bytes(lines: &[Line]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(lines.as_ptr().cast(), lines.len() * 64) }
 }
 
-fn assert_close(got: &[f32], want: &[f32], size: &[f32], tolerance: f32, what: &str) {
-    assert_eq!(got.len(), want.len());
-    for i in 0..got.len() {
-        let error = (got[i] - want[i]).abs();
-        assert!(
-            error <= tolerance * size[i] + 1e-37,
-            "{what}: value {i} is {}, not {}",
-            got[i],
-            want[i]
-        );
-    }
-}
-
 #[test]
 fn neon_matmul_in_every_variant() {
     let mut random = Random(0x1234_5678_9abc_def1);
@@ -145,7 +132,11 @@ fn neon_matmul_in_every_variant() {
     }
     for (case, &(rows, cols, n)) in shapes.iter().enumerate() {
         for format in [Format::Q8, Format::Q4] {
-            let group = [16, 32, 64, 128][case % 4];
+            let group = if format == Format::Q4 {
+                X_BLOCK
+            } else {
+                [16, 32, 64, 128][case % 4]
+            };
             let kind = case % NASTY;
             let x = nasty(kind, n * cols, &mut random);
             let bias = (case % 3 > 0).then(|| random.values(rows));
@@ -189,41 +180,6 @@ fn choices(step: usize) -> Vec<Choice> {
         }
     }
     all
-}
-
-#[test]
-fn neon_half_products() {
-    let mut random = Random(99);
-    let mut buffers = Buffers::default();
-    for case in 0..200 {
-        let (m, n, k) = (random.below(40), random.below(50), random.below(120));
-        let (a_stride, b_stride, c_stride) = (k + random.below(5), n + random.below(5), n + random.below(5));
-        let kind = case % NASTY;
-        let a = nasty(kind, m * a_stride, &mut random);
-        let b = nasty(if kind == 2 { 0 } else { kind }, k * b_stride, &mut random);
-        let (mut want, mut size) = (vec![7f32; m * c_stride], vec![0f32; m * c_stride]);
-        for i in 0..m {
-            for j in 0..n {
-                let terms = (0..k).map(|p| a[i * a_stride + p] as f64 * b[p * b_stride + j] as f64);
-                want[i * c_stride + j] = terms.clone().sum::<f64>() as f32;
-                size[i * c_stride + j] = terms.map(f64::abs).sum::<f64>() as f32;
-            }
-        }
-        let mut c = vec![7f32; m * c_stride];
-        gemm_half(m, n, k, &a, a_stride, &b, b_stride, &mut c, c_stride, &mut buffers);
-        // Values below 6e-8 are zero in half precision, hence the fixed part.
-        let size: Vec<f32> = size.iter().map(|s| if *s > 0. { s + 1e-3 } else { 0. }).collect();
-        assert_close(&c, &want, &size, 2e-2, &format!("half {m} {n} {k} kind {kind}"));
-    }
-}
-
-#[test]
-fn neon_half_falls_back_when_out_of_range() {
-    let mut buffers = Buffers::default();
-    let (a, b) = (vec![300f32; 64], vec![300f32; 64]);
-    let mut c = vec![0f32; 1];
-    gemm_half(1, 1, 64, &a, 64, &b, 1, &mut c, 1, &mut buffers);
-    assert_eq!(c[0], 5_760_000.);
 }
 
 #[test]
@@ -459,73 +415,68 @@ fn neon_speed() {
     // NEON_STEP=8 times only the matrix product.
     let only: Option<usize> = std::env::var("NEON_STEP").ok().and_then(|s| s.parse().ok());
     for step in [4, 8] {
-        let best = Choice::best(step);
-        if !best.kind.supported() || only.is_some_and(|only| only != step) {
+        let best = |format| Choice::best(step, format);
+        let kind = best(Format::Q8).kind;
+        if !kind.supported() || only.is_some_and(|only| only != step) {
             continue;
         }
-        println!("-- {:?}: the variants, 768->2304 x125", best.kind);
+        println!("-- {kind:?}: the variants, 768->2304 x125");
         for format in both {
             for tile in 1..=8 {
-                integer(2304, 768, 125, format, W_GROUP, Choice { tile, ..best }, 1);
+                integer(
+                    2304,
+                    768,
+                    125,
+                    format,
+                    w_group(format),
+                    Choice { tile, ..best(format) },
+                    1,
+                );
             }
-            for group in [16, 64, 128] {
-                integer(2304, 768, 125, format, group, best, 1);
-            }
-            integer(2304, 768, 125, format, 128, Choice { tile: 8, ..best }, 1);
-        }
-        if step == 4 {
             integer(
                 2304,
                 768,
                 125,
-                Format::Q8,
-                W_GROUP,
+                format,
+                w_group(format),
                 Choice {
-                    kind: Kind::Plain,
-                    ..best
-                },
-                1,
-            );
-            integer(
-                2304,
-                768,
-                125,
-                Format::Q4,
-                W_GROUP,
-                Choice {
-                    kind: Kind::Plain,
-                    ..best
+                    halves: 1000,
+                    ..best(format)
                 },
                 1,
             );
         }
-        println!("-- {:?}: the big products", best.kind);
+        for group in [16, 64, 128] {
+            integer(2304, 768, 125, Format::Q8, group, best(Format::Q8), 1);
+        }
+        println!("-- {kind:?}: the big products");
         for format in both {
             for (cols, rows) in [(768, 2304), (2304, 768), (768, 768), (768, 1536)] {
                 for n in [12, 125, 437] {
-                    integer(rows, cols, n, format, W_GROUP, best, 1);
+                    integer(rows, cols, n, format, w_group(format), best(format), 1);
                 }
             }
         }
-        println!(
-            "-- {:?}: live blocks, first from the cache, then with 64 MB of weights or more",
-            best.kind
-        );
-        for n in [6, 8, 12, 16, 25] {
-            integer(2304, 768, n, Format::Q8, W_GROUP, best, 1);
-            integer(2304, 768, n, Format::Q8, W_GROUP, best, 36);
+        println!("-- {kind:?}: live blocks, first from the cache, then with 64 MB of weights or more");
+        for n in [6, 8, 9, 12, 16, 20, 25] {
+            for copies in [1, 36] {
+                integer(2304, 768, n, Format::Q8, w_group(Format::Q8), best(Format::Q8), copies);
+            }
             for halves in [0, 1000] {
-                integer(2304, 768, n, Format::Q4, W_GROUP, Choice { halves, ..best }, 1);
-                integer(2304, 768, n, Format::Q4, W_GROUP, Choice { halves, ..best }, 72);
+                for copies in [1, 72] {
+                    let choice = Choice {
+                        halves,
+                        ..best(Format::Q4)
+                    };
+                    integer(2304, 768, n, Format::Q4, w_group(Format::Q4), choice, copies);
+                }
             }
         }
-        println!("-- {:?}: one row from the cache", best.kind);
+        println!("-- {kind:?}: one row from the cache");
         for format in both {
-            for group in [32, 128] {
-                integer(64, 1024, 1, format, group, best, 1);
-            }
+            integer(64, 1024, 1, format, w_group(format), best(format), 1);
         }
-        println!("-- {:?}: one row with more weights than any cache holds", best.kind);
+        println!("-- {kind:?}: one row with more weights than any cache holds");
         let big = vec![1u64; 12 << 20];
         report("reading 96 MB, bytes", 96. * 1048576., 0., || {
             // SAFETY: NEON is part of every 64-bit ARM target, and each part holds the 64 bytes that are read.
@@ -543,9 +494,8 @@ fn neon_speed() {
         drop(big);
         for (format, more) in [(Format::Q8, 1), (Format::Q4, 2)] {
             for (cols, rows, copies) in [(1024, 3072, 24), (3072, 1024, 24), (1024, 1024, 72), (1024, 16384, 4)] {
-                integer(rows, cols, 1, format, W_GROUP, best, copies * more);
+                integer(rows, cols, 1, format, w_group(format), best(format), copies * more);
             }
-            integer(3072, 1024, 1, format, 128, best, 24 * more);
         }
     }
     if std::env::var("NEON_ONLY_INTEGER").is_ok() {
@@ -564,15 +514,6 @@ fn neon_speed() {
                 single,
                 || {
                     gemm_f32(m, n, k, black_box(&a), k, &b, n, &mut c, n, &mut buffers);
-                    black_box(&mut c);
-                },
-            );
-            report(
-                &format!("gemm_half {what} {m} x {k} x {n}"),
-                (m * n * k) as f64,
-                half,
-                || {
-                    gemm_half(m, n, k, black_box(&a), k, &b, n, &mut c, n, &mut buffers);
                     black_box(&mut c);
                 },
             );
@@ -601,6 +542,13 @@ fn neon_speed() {
     });
 
     println!("-- values, not multiply-adds");
+    let (row, mut half, mut back) = (random.values(768), vec![0u16; 768], vec![0f32; 768]);
+    report("f32_to_f16 768", 768., 0., || {
+        f32_to_f16(black_box(&row), black_box(&mut half))
+    });
+    report("f16_to_f32 768", 768., 0., || {
+        f16_to_f32(black_box(&half), black_box(&mut back))
+    });
     let (gate, up, mut y) = (random.values(2304), random.values(2304), vec![0.; 2304]);
     report("swiglu 2304", 2304., 0., || {
         swiglu(black_box(&gate), &up, &mut y);
