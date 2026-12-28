@@ -92,12 +92,9 @@ def nibbles(q):
 
 
 def codes(m, n, spec, fit_dir):
-    """Codes, scales and bias correction of one checkpoint matrix, as measured by run.py."""
+    """Codes and scales of one checkpoint matrix, as measured by run.py."""
     if len(spec) > 3:
-        d = torch.load(f"{fit_dir}/{spec[3]}/{n}.pt", map_location="cpu")
-        p = d["q"]
-        q = torch.stack([p & 15, p >> 4], -1).reshape(p.shape[0], -1).to(torch.int8)
-        return torch.where(q > 7, q - 16, q), d["s"].float()
+        return fit.codes(torch.load(f"{fit_dir}/{spec[3]}/{n}.pt", map_location="cpu"))
     return qsim.quant_codes(m.raw(n), spec[0], spec[1], spec[2])
 
 
@@ -154,10 +151,7 @@ def main():
         if parts[0] + ".bias" in m.w.h:
             b = []
             for n in parts:
-                x = m.w[n + ".bias"]
-                if mix.get("bias") and len(spec) > 3:
-                    x = x + torch.load(f"{fit_dir}/{spec[3]}/{n}.bias.pt", map_location="cpu")
-                b.append(x * factor)
+                b.append(m.w[n + ".bias"] * factor)
             floats(name + ".bias", torch.cat(b))
     conv = m.w["encoder.pre_encode.conv.0.weight"].reshape(-1, 9)
     tensors["sub.conv"] = dict(type="F32", rows=conv.shape[0], cols=9, **put(conv.numpy().astype("<f4").tobytes()))

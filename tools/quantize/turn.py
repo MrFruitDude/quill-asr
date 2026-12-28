@@ -4,13 +4,15 @@ As a program: exit code 3 if the turn is over, so a script under `set -e` stops 
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 
 START = float(os.environ.get("TURN_START") or time.time())
 LIMIT = 900
-MEMORY_GB = 3.0
+MEMORY_GB = float(os.environ.get("MEMORY_GB") or 3)
+FREE_GB = float(os.environ.get("FREE_GB") or 6)
 
 
 def others_wait():
@@ -23,6 +25,10 @@ def others_wait():
 
 def check(next_s=0.0):
     """Call between steps, with everything saved. Leaves the program if the next step would not fit into the turn."""
+    free = shutil.disk_usage(".").free / 1e9
+    if free < FREE_GB:
+        print(f"only {free:.1f} GB of disk free, the limit is {FREE_GB}; stopping", flush=True)
+        sys.exit(5)
     if time.time() - START + next_s > LIMIT and others_wait():
         print(f"TURN OVER after {time.time() - START:.0f} s; everything so far is saved, run again to go on", flush=True)
         sys.exit(3)

@@ -24,9 +24,15 @@ for b in (32, 128):
         d = w - fit.fitted(q, s)
         r[k] = float(((d @ h) * d).sum()) / base
         assert torch.equal(fit.unpack(fit.pack(q, s)), fit.fitted(q, s)), "packing"
+        assert torch.equal(fit.codes(fit.pack(q, s))[0].float(), q)
         assert q.min() >= -8 and q.max() <= 7
     print(b, r)
     assert r["gptq"] < r["imp"] < r["mse"] * 1.05
+for bits in (5, 6):
+    q, s = fit.gptq(w, 128, u, im, bits)
+    d = w - fit.fitted(q, s)
+    print(bits, "bits", float(((d @ h) * d).sum()) / base, int(q.min()), int(q.max()))
+    assert torch.equal(fit.unpack(fit.pack(q, s, bits)), fit.fitted(q, s))
 # the two searches agree
 a, b = qsim.quant_w(w, 4, 32), fit.fitted(*fit.plain(w, 32, torch.ones(n)))
 print("squared error, qsim and fit:", float(((w - a) ** 2).mean()), float(((w - b) ** 2).mean()))

@@ -6,7 +6,6 @@ the only difference between this and the Rust kernels is f32 rounding (about 1e-
 """
 import json
 import math
-import mmap
 import re
 import struct
 
@@ -156,22 +155,21 @@ def size_of(rows, cols, spec):
 # ---------------------------------------------------------------- weights
 
 class Weights:
-    """The checkpoint, memory-mapped. Everything comes out as f32."""
+    """The checkpoint, read tensor by tensor. Everything comes out as f32."""
 
     def __init__(self, path):
-        f = open(path, "rb")
-        self.m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)
-        n = struct.unpack("<Q", self.m[:8])[0]
-        self.h = json.loads(self.m[8:8 + n])
+        self.f = open(path, "rb")
+        n = struct.unpack("<Q", self.f.read(8))[0]
+        self.h = json.loads(self.f.read(n))
         self.h.pop("__metadata__", None)
         self.base = 8 + n
 
     def __getitem__(self, k):
         t = self.h[k]
         assert t["dtype"] == "BF16", (k, t)
-        c = math.prod(t["shape"])
-        return torch.frombuffer(self.m, dtype=torch.bfloat16, count=c, offset=self.base + t["data_offsets"][0]) \
-            .reshape(t["shape"]).float()
+        a, b = t["data_offsets"]
+        self.f.seek(self.base + a)
+        return torch.frombuffer(bytearray(self.f.read(b - a)), dtype=torch.bfloat16).reshape(t["shape"]).float()
 
 
 def matrix_names():
@@ -196,15 +194,16 @@ FOLDED = re.compile(r"cross_attention\.[kv]_proj$")
 
 
 class Model:
-    def __init__(self, path, device):
+    def __init__(self, path, device, decoder=True):
         self.w, self.dev = Weights(path), device
         self.mat, self.spec, self.bias, self.v = {}, {}, {}, {}
         self.act = None      # (bits, block) of the inputs, or None
         self.act_skip = None  # regex of matrices that keep f32 inputs
         self.hook = None
         self.override = {}   # name -> f32 matrix that replaces the checkpoint's (fitted weights)
-        self.bias_add = {}
         for n in NAMES:
+            if not decoder and n.startswith(D):
+                continue
             self.mat[n] = self.raw(n).to(device)
             self.spec[n] = None
             if n + ".bias" in self.w.h:
@@ -213,7 +212,7 @@ class Model:
             if k.startswith("aux_ctc") or k.startswith("preprocessor") or k.endswith("num_batches_tracked"):
                 continue
             n = k.rsplit(".", 1)[0]
-            if n not in self.mat and "encoder_bridge" not in k:
+            if n not in NAMES and "encoder_bridge" not in k and (decoder or not k.startswith(D)):
                 self.v[k] = self.w[k].to(device)
         self.rope_e = self.rope(96, 1024)
         self.rope_d = self.rope(128, 1024)
@@ -256,10 +255,7 @@ class Model:
             x = quant_x(x, *self.act)
         if self.hook:
             self.hook(n, x)
-        b = self.bias.get(n)
-        if b is not None and n in self.bias_add:
-            b = b + self.bias_add[n]
-        return F.linear(x, self.mat[n], b).reshape(*shape[:-1], -1)
+        return F.linear(x, self.mat[n], self.bias.get(n)).reshape(*shape[:-1], -1)
 
     def norm(self, k, x):
         return self.v[k + ".weight"] * x * torch.rsqrt((x * x).mean(-1, keepdim=True) + EPS)
@@ -270,7 +266,11 @@ class Model:
         a, b = x.chunk(2, -1)
         return torch.cat([a * c - b * s, b * c + a * s], -1)
 
-    def encode(self, mel):
+    # The encoder in parts. An incremental encoder overrides `attention` and `depthwise` (the only two steps that look at
+    # other frames, besides `subsample`) and keeps everything else. Inputs are rounded frame by frame, so rounding does
+    # not depend on how the frames are grouped.
+
+    def subsample(self, mel):
         v = self.v
         c = "encoder.pre_encode.conv."
         x = mel.to(self.dev)[None, None]
@@ -278,8 +278,10 @@ class Model:
         for dw, pw in ((2, 3), (5, 6)):
             x = F.conv2d(x, v[f"{c}{dw}.weight"], v[f"{c}{dw}.bias"], 2, 1, groups=256)
             x = F.silu(self.lin(f"{c}{pw}", x[0].permute(1, 2, 0))).permute(2, 0, 1)[None]
-        t = x.shape[2]
-        x = self.lin("encoder.pre_encode.out", x[0].permute(1, 2, 0).reshape(t, 4096))
+        return self.lin("encoder.pre_encode.out", x[0].permute(1, 2, 0).reshape(x.shape[2], 4096))
+
+    def encode(self, mel):
+        x = self.subsample(mel)
         for i in range(24):
             x = self.block(i, x)
         return self.norm("encoder.final_norm", x)
@@ -292,17 +294,22 @@ class Model:
         x = x + 0.5 * self.ff(p + "feed_forward1", self.norm(p + "norm_feed_forward1", x))
         h = self.norm(p + "norm_self_att", x)
         q, k, u = (self.lin(f"{p}self_attn.linear_{m}", h).view(t, 8, 96).transpose(0, 1) for m in "qkv")
-        q = self.rot(self.norm(p + "self_attn.q_norm", q), self.rope_e)
-        k = self.rot(self.norm(p + "self_attn.k_norm", k), self.rope_e)
-        h = F.scaled_dot_product_attention(q[None], k[None], u[None])[0].transpose(0, 1).reshape(t, 768)
-        x = x + self.lin(p + "self_attn.linear_out", h)
+        h = self.attention(i, self.norm(p + "self_attn.q_norm", q), self.norm(p + "self_attn.k_norm", k), u)
+        x = x + self.lin(p + "self_attn.linear_out", h.transpose(0, 1).reshape(t, 768))
         h = F.glu(self.lin(p + "conv.pointwise_conv1", self.norm(p + "norm_conv", x)), -1)
-        v, b = self.v, p + "conv.batch_norm."
-        h = F.conv1d(h.T[None], v[p + "conv.depthwise_conv.weight"], v[p + "conv.depthwise_conv.bias"], 1, 4,
-                     groups=768)[0].T
-        h = (h - v[b + "running_mean"]) * torch.rsqrt(v[b + "running_var"] + 1e-5) * v[b + "weight"] + v[b + "bias"]
-        x = x + self.lin(p + "conv.pointwise_conv2", F.silu(h))
+        x = x + self.lin(p + "conv.pointwise_conv2", F.silu(self.depthwise(i, h)))
         return x + 0.5 * self.ff(p + "feed_forward2", self.norm(p + "norm_feed_forward2", x))
+
+    def attention(self, i, q, k, u):
+        """q, k (normed, not yet rotated) and u (values): heads x frames x 96. Returns heads x frames x 96."""
+        return F.scaled_dot_product_attention(self.rot(q, self.rope_e)[None], self.rot(k, self.rope_e)[None], u[None])[0]
+
+    def depthwise(self, i, h):
+        """The convolution over time with its BatchNorm. h: frames x 768, after the GLU."""
+        v, p = self.v, f"encoder.layers.{i}.conv."
+        b = p + "batch_norm."
+        h = F.conv1d(h.T[None], v[p + "depthwise_conv.weight"], v[p + "depthwise_conv.bias"], 1, 4, groups=768)[0].T
+        return (h - v[b + "running_mean"]) * torch.rsqrt(v[b + "running_var"] + 1e-5) * v[b + "weight"] + v[b + "bias"]
 
     def cross(self, enc):
         out, t = [], enc.shape[0]

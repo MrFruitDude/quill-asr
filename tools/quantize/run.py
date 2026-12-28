@@ -71,6 +71,8 @@ def main():
         if new and new % 20 == 0:
             turn.save(torch, ref, ref_path)
             turn.check(30)
+        if dev == "mps" and new % 10 == 9:
+            torch.mps.empty_cache()
         new += 1
         parts = []
         for part in qsim.chunks(x):
@@ -107,16 +109,13 @@ def main():
         size = m.set(lambda n: next((s for r, s in rules if r.search(n)), None))
         m.act = tuple(mix["act"]) if mix.get("act") else None
         m.act_skip = re.compile(mix["act_skip"]) if mix.get("act_skip") else None
-        m.bias_add = {}
-        if mix.get("bias"):
-            for n, sp in m.spec.items():
-                if sp is not None and len(sp) > 3 and n in m.bias:
-                    m.bias_add[n] = torch.load(f"{Fitted.fit_dir}/{sp[3]}/{n}.bias.pt").to(dev)
         if dev == "mps":
             torch.mps.empty_cache()
         tq = time.time() - t
         rows, tot = [], dict(kl=0.0, n=0, flips=0, enc=0.0, same=0)
-        for c, _ in clips:
+        for i, (c, _) in enumerate(clips):
+            if dev == "mps" and i % 10 == 9:
+                torch.mps.empty_cache()
             text, row = [], dict(mix=mix["name"], clip=c["name"], kl=0.0, n=0, flips=0, enc=0.0)
             for mel, r in zip(mels[c["name"]], ref[c["name"]]):
                 enc = m.encode(mel)
@@ -144,6 +143,7 @@ def main():
                  enc=tot["enc"], same=tot["same"], clips=len(clips), quant_s=round(tq, 1), s=round(time.time() - t, 1))
         turn.append(out, rows + [s])
         last = 1.3 * s["s"]
+        turn.memory(torch, "after a mix")
         print(f"{s['summary']:34} {s['mb']:7.1f} MB  kl {s['kl']:.5f}  enc {s['enc']:.4f}  flips {s['flips']:4}/{s['tokens']}"
               f"  same {s['same']}/{s['clips']}  ({s['quant_s']} + {s['s'] - s['quant_s']:.1f} s)", flush=True)
     turn.memory(torch, "at the end")

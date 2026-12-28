@@ -1,11 +1,10 @@
-"""Fit 4-bit weights to calibration audio: fit.py MODEL_DIR AUDIO_META OUT_DIR [--blocks 32,64,128]
+"""Fit 4- to 6-bit weights to calibration audio: fit.py MODEL_DIR AUDIO_META OUT_DIR [--fits 4:128,5:128]
 
 For every matrix the inputs' second moments H = sum x x^T are collected over the calibration clips (f32 model, inputs
-rounded to 8 bits as in the kernels). Then two fits, neither of which trains anything:
-  imp   scale search with every input weighted by its mean square (the diagonal of H)
-  gptq  columns are rounded one after another and the error made so far is pushed into the columns still to come
-OUT_DIR/<method>-b<block>/<matrix>.pt holds {"q": 4-bit pairs, "s": f16 scales}; errors.jsonl holds the relative
-squared error of every matrix's output, tr(D H D^T) / tr(W H W^T), also for the plain least-squares search ("mse").
+rounded to 8 bits as in the kernels). Then the columns are rounded one after another, and the
+error made so far is pushed into the columns still to come (GPTQ). Scales come from a search in which every input counts
+by its mean square. Nothing is trained. OUT_DIR/g<bits>-b<group>/<matrix>.pt holds the codes and f16 scales;
+errors.jsonl the relative squared error of every matrix's output, tr(D H D^T) / tr(W H W^T), on this same audio.
 """
 import json
 import os
@@ -13,6 +12,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import numpy as np  # noqa: E402
 import soundfile as sf  # noqa: E402
 import torch  # noqa: E402
 from tok import Tok  # noqa: E402
@@ -39,15 +39,16 @@ def same_input(n):
     return n
 
 
-def search(g, im):
-    """Best f16 scale for each row of g (rows x block), 4 bits, inputs weighted by im. Returns rows x 1."""
+def search(g, im, bits=4):
+    """Best f16 scale for each row of g (rows x block), inputs weighted by im. Returns rows x 1."""
+    lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
     mx = g.gather(-1, g.abs().argmax(-1, keepdim=True))
     best = bs = None
     for f in torch.linspace(0.55, 1.0, 12).tolist():
-        for lim in (-8, 7):
+        for lim in (lo, hi):
             s = mx * f / lim
             s = torch.where(s.abs() < 1e-12, torch.full_like(s, 1e-12), s)
-            q = torch.round(g / s).clamp(-8, 7)
+            q = torch.round(g / s).clamp(lo, hi)
             qi = q * im
             s = (g * qi).sum(-1, keepdim=True) / (q * qi).sum(-1, keepdim=True).clamp_min(1e-12)
             e = ((g - q * s) ** 2 * im).sum(-1, keepdim=True)
@@ -70,18 +71,19 @@ def plain(w, block, im):
     return q, s
 
 
-def gptq(w, block, u, im):
+def gptq(w, block, u, im, bits=4):
     """u: upper Cholesky factor of the inverse of H."""
+    lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
     w = w.clone()
     q, s = torch.empty_like(w), torch.empty(w.shape[0], w.shape[1] // block)
     for j in range(0, w.shape[1], block):
         e = j + block
         g = w[:, j:e]
-        sc = search(g, im[j:e])
+        sc = search(g, im[j:e], bits)
         err = torch.empty_like(g)
         for i in range(block):
             c = j + i
-            q[:, c] = torch.round(g[:, i] / sc[:, 0]).clamp(-8, 7)
+            q[:, c] = torch.round(g[:, i] / sc[:, 0]).clamp(lo, hi)
             err[:, i] = (g[:, i] - q[:, c] * sc[:, 0]) / u[c, c]
             if i + 1 < block:
                 g[:, i + 1:].addr_(err[:, i], u[c, c + 1:e], alpha=-1)
@@ -91,16 +93,25 @@ def gptq(w, block, u, im):
     return q, s
 
 
-def pack(q, s):
-    p = (q.to(torch.int8) & 15).to(torch.uint8)
-    return dict(q=p[:, 0::2] | (p[:, 1::2] << 4), s=s.half())
+def pack(q, s, bits=4):
+    """Codes in two's complement, `bits` bits each, lowest bit first."""
+    u = q.to(torch.int8).numpy().view("uint8")
+    planes = np.stack([(u >> b) & 1 for b in range(bits)], -1).reshape(len(u), -1)
+    return dict(bits=bits, cols=q.shape[1], q=torch.from_numpy(np.packbits(planes, axis=1, bitorder="little")), s=s.half())
+
+
+def codes(d):
+    """Whole numbers (rows x cols, int8) and scales (rows x blocks, f32)."""
+    b = d["bits"]
+    planes = np.unpackbits(d["q"].numpy(), axis=1, bitorder="little", count=b * d["cols"]).reshape(-1, d["cols"], b)
+    q = (planes * (1 << np.arange(b, dtype=np.uint8))).sum(-1, dtype=np.uint8).astype(np.int16)
+    q = np.where(q >= 1 << (b - 1), q - (1 << b), q).astype(np.int8)
+    return torch.from_numpy(q), d["s"].float()
 
 
 def unpack(d):
-    p = d["q"]
-    q = torch.stack([p & 15, p >> 4], -1).reshape(p.shape[0], -1).to(torch.int8)
-    q = torch.where(q > 7, q - 16, q).float()
-    s = d["s"].float()
+    q, s = codes(d)
+    q = q.float()
     return q * s.repeat_interleave(q.shape[1] // s.shape[1], 1)
 
 
@@ -111,10 +122,9 @@ def fitted(q, s):
 @torch.inference_mode()
 def main():
     model_dir, meta, out = sys.argv[1:4]
-    blocks = [int(b) for b in opt("--blocks", "32,64,128").split(",")]
+    fits = [tuple(map(int, f.split(":"))) for f in opt("--fits", "4:128,5:128").split(",")]
     dev = "mps" if torch.backends.mps.is_available() else "cpu"
     tok = Tok(f"{model_dir}/tokenizer.json")
-    m = qsim.Model(f"{model_dir}/model.safetensors", dev)
     root = os.path.dirname(meta)
     clips = [c for c in map(json.loads, open(meta)) if c["split"] == "calib"]
     mels = []
@@ -135,27 +145,32 @@ def main():
     dec = [k for k in order if not k.startswith("encoder")]
     step = -(-len(enc) // 5)
     parts = [enc[i:i + step] for i in range(0, len(enc), step)] + [dec]
-    m.act = (8, 128)
+    m = None
     fit_s = 0.0
     for part in parts:
         part = [k for k in part if not all(n in done for n in groups[k])]
         if not part:
             continue
         turn.check(60)
-        H, mean, cnt = {}, {}, {}
+        if m is None or part[0] in dec:  # the decoder's matrices are only loaded for its own part
+            m = None
+            m = qsim.Model(f"{model_dir}/model.safetensors", dev, decoder=part[0] in dec)
+            m.act = (8, 128)
+        H, cnt = {}, {}
 
         def hook(n, x):
             if n in H:
                 H[n].addmm_(x.T, x)
-                mean[n] += x.sum(0)
                 cnt[n] += x.shape[0]
 
         for k in part:
             c = m.mat[k].shape[1]
-            H[k], mean[k], cnt[k] = torch.zeros(c, c, device=dev), torch.zeros(c, device=dev), 0
+            H[k], cnt[k] = torch.zeros(c, c, device=dev), 0
         need_dec = part[0] in dec
         t = time.time()
-        for c, mel in zip(clips, mels):
+        for i, (c, mel) in enumerate(zip(clips, mels)):
+            if dev == "mps" and i % 8 == 0:
+                torch.mps.empty_cache()
             m.hook = hook
             e = m.encode(mel)
             if need_dec:
@@ -176,7 +191,6 @@ def main():
         for k in part:
             turn.check(10)
             h = H.pop(k).cpu() / cnt[k]
-            mu = mean.pop(k).cpu() / cnt[k]
             im = h.diagonal().clone()
             im = im + 0.01 * im.mean()
             hd = h.double()
@@ -188,20 +202,12 @@ def main():
                 w = m.raw(n)
                 base = float(((w @ h) * w).sum())
                 rec = dict(matrix=n, rows=w.shape[0], cols=w.shape[1], vectors=cnt[k])
-                for b in blocks:
-                    if w.shape[1] % b:
-                        continue
-                    for method, (q, s) in (("mse", plain(w, b, torch.ones_like(im))), ("imp", plain(w, b, im)),
-                                           ("gptq", gptq(w, b, u, im))):
-                        d = w - fitted(q, s)
-                        rec[f"{method}-b{b}"] = float(((d @ h) * d).sum()) / base
-                        if method == "gptq":
-                            os.makedirs(f"{out}/gptq-b{b}", exist_ok=True)
-                            turn.save(torch, pack(q, s), f"{out}/gptq-b{b}/{n}.pt")
-                            if n in m.bias:
-                                turn.save(torch, d @ mu, f"{out}/gptq-b{b}/{n}.bias.pt")
-                                e2 = d @ mu
-                                rec[f"gptq-b{b}-bias"] = (float(((d @ h) * d).sum()) - float((e2 * e2).sum())) / base
+                for bits, b in fits:
+                    q, sc = gptq(w, b, u, im, bits)
+                    d = w - fitted(q, sc)
+                    rec[f"g{bits}-b{b}"] = float(((d @ h) * d).sum()) / base
+                    os.makedirs(f"{out}/g{bits}-b{b}", exist_ok=True)
+                    turn.save(torch, pack(q, sc, bits), f"{out}/g{bits}-b{b}/{n}.pt")
                 q8 = qsim.quant_w(w, 8, 0)
                 rec["w8"] = float((((w - q8) @ h) * (w - q8)).sum()) / base
                 turn.append(log, [rec])
