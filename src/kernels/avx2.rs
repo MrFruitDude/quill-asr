@@ -75,13 +75,40 @@ pub static BACKEND: Backend = Backend {
             (scalar::BACKEND.f16_to_f32)(from, to)
         }
     },
-    attention_len: portable::len,
-    attention_pack: portable::pack,
-    attention: |packed, t, head, q, stride, n, seen, s| portable::run(&BACKEND, packed, t, head, q, stride, n, seen, s),
+    attention_len,
+    attention_pack: |k, k_stride, v, v_stride, t, head, packed| unsafe {
+        attention_pack(k, k_stride, v, v_stride, t, head, packed)
+    },
+    attention: |packed, t, head, q, q_stride, n, seen, s| unsafe {
+        attention(packed, t, head, q, q_stride, n, seen, s)
+    },
 };
 
 pub fn supported() -> bool {
     is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+}
+
+/// Applies `$f` to 8 values at a time: `y[i] = f(a[i], b[i])`. The last few go through a buffer, so every value gets exactly
+/// the same arithmetic wherever it stands. `$fill` pads that buffer.
+macro_rules! map8 {
+    ($len:expr, $a:expr, $b:expr, $y:expr, $fill:expr, $f:expr) => {{
+        let (len, a, b, y): (usize, *const f32, *const f32, *mut f32) = ($len, $a, $b, $y);
+        let mut i = 0;
+        while i + 8 <= len {
+            _mm256_storeu_ps(y.add(i), $f(_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i))));
+            i += 8;
+        }
+        if i < len {
+            let (mut ta, mut tb, mut ty) = ([$fill; 8], [$fill; 8], [0.0f32; 8]);
+            std::ptr::copy_nonoverlapping(a.add(i), ta.as_mut_ptr(), len - i);
+            std::ptr::copy_nonoverlapping(b.add(i), tb.as_mut_ptr(), len - i);
+            _mm256_storeu_ps(
+                ty.as_mut_ptr(),
+                $f(_mm256_loadu_ps(ta.as_ptr()), _mm256_loadu_ps(tb.as_ptr())),
+            );
+            std::ptr::copy_nonoverlapping(ty.as_ptr(), y.add(i), len - i);
+        }
+    }};
 }
 
 /// Outputs per panel in the quantized formats.
@@ -808,7 +835,7 @@ fn fetch_next_rows<const R: usize>(x: *const u8, stride: usize) {
 /// first-level cache together (32 KB, minus some room for everything else).
 fn blocks_in_cache(weight_bytes: usize, n: usize, most: usize) -> usize {
     if BLOCKS != 0 {
-        return BLOCKS.min(most);
+        return BLOCKS;
     }
     (CACHE_ROOM / (weight_bytes + n * X_BLOCK)).clamp(2, most)
 }
@@ -1458,6 +1485,265 @@ unsafe fn gemm(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
+// Attention with prepared keys and values
+// ---------------------------------------------------------------------------------------------------------------------------
+//
+// Prepared keys: panels of 16 frames, each `head` x 16, the last one filled up with zeros. Prepared values: panels of 16
+// outputs, each t x 16, the last one filled up too. So both products run through `f32_rows` without packing anything, and one
+// row alone takes four panels at once, which keeps eight sums in flight.
+//
+// Softmax weights below 2^-30 of the largest count as zero. That changes a result by less than f32 rounds anyway, it keeps
+// the tiniest numbers (slow on Intel) out of the products, and one row alone can skip those frames without reading them.
+
+/// Rows of queries that share one buffer of scores: a multiple of both kernel heights.
+const ATTENTION_ROWS: usize = 24;
+
+fn attention_len(t: usize, head: usize) -> usize {
+    t.next_multiple_of(NR_F) * head + t * head.next_multiple_of(NR_F)
+}
+
+/// Turns 8 x 8 values: `to[j * to_stride + i] = from[i * from_stride + j]`.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn turn_8x8(from: *const f32, from_stride: usize, to: *mut f32, to_stride: usize) {
+    // SAFETY: the caller provides 8 rows of 8 values on both sides.
+    unsafe {
+        let r: [__m256; 8] = std::array::from_fn(|i| _mm256_loadu_ps(from.add(i * from_stride)));
+        let pairs: [__m256; 8] = std::array::from_fn(|i| {
+            let (a, b) = (r[i / 2 * 2], r[i / 2 * 2 + 1]);
+            if i % 2 == 0 {
+                _mm256_unpacklo_ps(a, b)
+            } else {
+                _mm256_unpackhi_ps(a, b)
+            }
+        });
+        // Fours of rows 0-3 and 4-7: columns 0 and 4, 1 and 5, 2 and 6, 3 and 7.
+        let fours: [__m256; 8] = std::array::from_fn(|i| {
+            let (half, column) = (i / 4 * 4, i % 4);
+            let (a, b) = (pairs[half + column / 2], pairs[half + 2 + column / 2]);
+            if column % 2 == 0 {
+                _mm256_shuffle_ps::<0b01_00_01_00>(a, b)
+            } else {
+                _mm256_shuffle_ps::<0b11_10_11_10>(a, b)
+            }
+        });
+        for column in 0..4 {
+            let (a, b) = (fours[column], fours[4 + column]);
+            _mm256_storeu_ps(to.add(column * to_stride), _mm256_permute2f128_ps::<0x20>(a, b));
+            _mm256_storeu_ps(to.add((column + 4) * to_stride), _mm256_permute2f128_ps::<0x31>(a, b));
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attention_pack(
+    k: &[f32],
+    k_stride: usize,
+    v: &[f32],
+    v_stride: usize,
+    t: usize,
+    head: usize,
+    packed: &mut [f32],
+) {
+    let (keys, values) = packed.split_at_mut(t.next_multiple_of(NR_F) * head);
+    for (p, panel) in keys.chunks_exact_mut((NR_F * head).max(1)).enumerate() {
+        for half in 0..2 {
+            let first = p * NR_F + half * 8;
+            let whole = if first + 8 <= t { head / 8 * 8 } else { 0 };
+            for d in (0..whole).step_by(8) {
+                let (from, to) = (&k[first * k_stride + d..], &mut panel[d * NR_F + half * 8..]);
+                // SAFETY: frames first to first + 7 exist, with 8 more values each, and so do 8 rows of the panel.
+                unsafe { turn_8x8(from.as_ptr(), k_stride, to.as_mut_ptr(), NR_F) };
+            }
+            for d in whole..head {
+                for j in 0..8 {
+                    let frame = first + j;
+                    panel[d * NR_F + half * 8 + j] = if frame < t { k[frame * k_stride + d] } else { 0.0 };
+                }
+            }
+        }
+    }
+    for (p, panel) in values.chunks_exact_mut((NR_F * t).max(1)).enumerate() {
+        let from = p * NR_F;
+        let width = head.saturating_sub(from).min(NR_F);
+        for (i, to) in panel.as_chunks_mut::<NR_F>().0.iter_mut().enumerate() {
+            to[..width].copy_from_slice(&v[i * v_stride + from..][..width]);
+            to[width..].fill(0.0);
+        }
+    }
+}
+
+/// c = a * W for one row a of k values and `P` panels of 16 outputs, `panel` values apart. `used` lists the inputs that are
+/// not zero, if somebody has looked.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn one_row<const P: usize>(
+    a: *const f32,
+    w: *const f32,
+    panel: usize,
+    k: usize,
+    used: Option<&[u32]>,
+    c: *mut f32,
+) {
+    // SAFETY: the caller provides k inputs, P panels of k x 16 values, 16 * P outputs, and indices below k.
+    unsafe {
+        let mut t = [[_mm256_setzero_ps(); 2]; P];
+        let mut step = |j: usize| {
+            let x = _mm256_broadcast_ss(&*a.add(j));
+            for (p, t) in t.iter_mut().enumerate() {
+                let w = w.add(p * panel + j * NR_F);
+                t[0] = _mm256_fmadd_ps(x, _mm256_loadu_ps(w), t[0]);
+                t[1] = _mm256_fmadd_ps(x, _mm256_loadu_ps(w.add(8)), t[1]);
+            }
+        };
+        // Plain loops: code with AVX2 does not always get inlined through an iterator without it.
+        if let Some(used) = used {
+            for j in used {
+                step(*j as usize);
+            }
+        } else {
+            for j in 0..k {
+                step(j);
+            }
+        }
+        for (p, t) in t.iter().enumerate() {
+            _mm256_storeu_ps(c.add(p * NR_F), t[0]);
+            _mm256_storeu_ps(c.add(p * NR_F + 8), t[1]);
+        }
+    }
+}
+
+/// `m` rows a through all panels: c = a * W, with c in rows of whole panels.
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn through_panels(
+    m: usize,
+    a: *const f32,
+    a_stride: usize,
+    w: *const f32,
+    k: usize,
+    panels: usize,
+    used: Option<&[u32]>,
+    c: Out,
+) {
+    let size = k * NR_F;
+    // SAFETY: the caller provides m rows of k inputs, all panels, and m rows of 16 * panels outputs.
+    unsafe {
+        if m == 1 {
+            let mut p = 0;
+            while p < panels {
+                let (w, c) = (w.add(p * size), c.t.add(p * NR_F));
+                p += match panels - p {
+                    4.. => (one_row::<4>(a, w, size, k, used, c), 4).1,
+                    2.. => (one_row::<2>(a, w, size, k, used, c), 2).1,
+                    _ => (one_row::<1>(a, w, size, k, used, c), 1).1,
+                };
+            }
+            return;
+        }
+        for p in 0..panels {
+            let c = Out {
+                t: c.t.add(p * NR_F),
+                stride: c.stride,
+            };
+            for j in (0..k).step_by(KC_F) {
+                let w = w.add(p * size + j * NR_F);
+                f32_panel(m, a.add(j), a_stride, w, (k - j).min(KC_F), c, j == 0);
+            }
+        }
+    }
+}
+
+/// Softmax of one row, with weights below 2^-30 of the largest set to zero.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn attention_weights(row: &mut [f32]) {
+    let top = _mm256_set1_ps(largest(row));
+    let least = _mm256_set1_ps(-20.79);
+    let mut sum = _mm256_setzero_ps();
+    let p = row.as_mut_ptr();
+    // SAFETY: map8 stays inside the row. Its padding is -infinity, so it adds nothing to the sum.
+    unsafe {
+        map8!(row.len(), p, p, p, f32::NEG_INFINITY, |x, _| {
+            let below = _mm256_sub_ps(x, top);
+            let e = _mm256_andnot_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(below, least), exp8(below));
+            sum = _mm256_add_ps(sum, e);
+            e
+        });
+        let scale = _mm256_set1_ps(1.0 / sum8(sum));
+        map8!(row.len(), p, p, p, 0.0f32, |x, _| _mm256_mul_ps(x, scale));
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attention(
+    packed: &[f32],
+    t: usize,
+    head: usize,
+    q: &mut [f32],
+    q_stride: usize,
+    n: usize,
+    mut seen: Option<&mut [f32]>,
+    s: &mut Scratch,
+) {
+    if t == 0 || head == 0 {
+        (0..n).for_each(|r| q[r * q_stride..][..head].fill(0.0));
+        return;
+    }
+    let (frames, outputs) = (t.next_multiple_of(NR_F), head.next_multiple_of(NR_F));
+    let (keys, values) = packed.split_at(frames * head);
+    let rows = ATTENTION_ROWS.min(n);
+    // SAFETY: `Backend::attention` checked packed, q and seen. The scores hold `rows` x frames values, `wide` rows x outputs
+    // and `used` t indices. Products write whole panels: straight to q where the head is whole panels, else to `wide`.
+    unsafe {
+        let scores = s.acc.reserve(rows * frames * 4).cast::<f32>();
+        let wide = s.panel.reserve(rows * outputs * 4).cast::<f32>();
+        let used = s.xs.reserve(t * 4).cast::<u32>();
+        for first in (0..n).step_by(ATTENTION_ROWS) {
+            let m = ATTENTION_ROWS.min(n - first);
+            let q = q.as_mut_ptr().add(first * q_stride);
+            let to = Out {
+                t: scores,
+                stride: frames,
+            };
+            through_panels(m, q, q_stride, keys.as_ptr(), head, frames / NR_F, None, to);
+            for r in 0..m {
+                attention_weights(std::slice::from_raw_parts_mut(scores.add(r * frames), t));
+            }
+            let last = std::slice::from_raw_parts(scores.add((m - 1) * frames), t);
+            if first + m == n
+                && let Some(seen) = &mut seen
+            {
+                add_scaled(seen, last, 1.0);
+            }
+            let mut count = 0;
+            if m == 1 {
+                for (i, w) in last.iter().enumerate() {
+                    used.add(count).write(i as u32);
+                    count += (*w != 0.0) as usize;
+                }
+            }
+            let list = (m == 1).then(|| std::slice::from_raw_parts(used, count));
+            let to = if outputs == head {
+                Out { t: q, stride: q_stride }
+            } else {
+                Out {
+                    t: wide,
+                    stride: outputs,
+                }
+            };
+            through_panels(m, scores, frames, values.as_ptr(), t, outputs / NR_F, list, to);
+            if outputs != head {
+                for r in 0..m {
+                    std::ptr::copy_nonoverlapping(wide.add(r * outputs), q.add(r * q_stride), head);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------
 // Depthwise conv
 // ---------------------------------------------------------------------------------------------------------------------------
 
@@ -1520,28 +1806,23 @@ unsafe fn weighted_sum(rows: [&[f32]; 9], kernel: &[f32], bias: &[f32], y: &mut 
 // Vector helpers
 // ---------------------------------------------------------------------------------------------------------------------------
 
-/// e^x, about 1 ulp. Zero below -87.33, and stops growing at 88.37.
+/// e^x within 4 ulp, for x between -87.33 and 88.37. Beyond that it stays at the value of the nearer end.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 fn exp8(x: __m256) -> __m256 {
     let c = |v: f32| _mm256_set1_ps(v);
-    let tiny = _mm256_cmp_ps::<_CMP_LT_OQ>(x, c(-87.33));
     let x = _mm256_max_ps(_mm256_min_ps(x, c(88.37)), c(-87.33));
-    let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
-        x,
-        c(std::f32::consts::LOG2_E),
-    ));
-    let r = _mm256_fnmadd_ps(n, c(0.693_359_4), x);
-    let r = _mm256_fnmadd_ps(n, c(-2.121_944_4e-4), r);
-    let p = _mm256_fmadd_ps(c(1.987_569_1e-4), r, c(1.398_199_9e-3));
-    let p = _mm256_fmadd_ps(p, r, c(8.333_452e-3));
-    let p = _mm256_fmadd_ps(p, r, c(4.166_579_6e-2));
-    let p = _mm256_fmadd_ps(p, r, c(1.666_666_5e-1));
-    let p = _mm256_fmadd_ps(p, r, c(0.5));
-    let p = _mm256_fmadd_ps(_mm256_mul_ps(p, r), r, r);
-    let p = _mm256_add_ps(p, c(1.0));
-    let two_n = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
-    _mm256_andnot_ps(tiny, _mm256_mul_ps(p, _mm256_castsi256_ps(two_n)))
+    // Adding 1.5 * 2^23 rounds to a whole number n and leaves it in the lowest bits.
+    let shifted = _mm256_fmadd_ps(x, c(std::f32::consts::LOG2_E), c(12_582_912.0));
+    let n = _mm256_sub_ps(shifted, c(12_582_912.0));
+    let r = _mm256_fnmadd_ps(n, c(std::f32::consts::LN_2), x);
+    let mut p = c(8.290_272e-3);
+    for k in [4.189_816e-2, 0.166_676_39, 0.499_991_48, 0.999_999_7, 1.0] {
+        p = _mm256_fmadd_ps(p, r, c(k));
+    }
+    // Times 2^n: n goes straight into the exponent.
+    let two_n = _mm256_slli_epi32(_mm256_castps_si256(shifted), 23);
+    _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), two_n))
 }
 
 /// ln(x) for positive, normal x.
@@ -1583,29 +1864,6 @@ fn log8(x: __m256) -> __m256 {
 fn times_sigmoid(x: __m256, g: __m256) -> __m256 {
     let e = exp8(_mm256_xor_ps(g, _mm256_set1_ps(-0.0)));
     _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0), e))
-}
-
-/// Applies `$f` to 8 values at a time: `y[i] = f(a[i], b[i])`. The last few go through a buffer, so every value gets exactly
-/// the same arithmetic wherever it stands. `$fill` pads that buffer.
-macro_rules! map8 {
-    ($len:expr, $a:expr, $b:expr, $y:expr, $fill:expr, $f:expr) => {{
-        let (len, a, b, y): (usize, *const f32, *const f32, *mut f32) = ($len, $a, $b, $y);
-        let mut i = 0;
-        while i + 8 <= len {
-            _mm256_storeu_ps(y.add(i), $f(_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i))));
-            i += 8;
-        }
-        if i < len {
-            let (mut ta, mut tb, mut ty) = ([$fill; 8], [$fill; 8], [0.0f32; 8]);
-            std::ptr::copy_nonoverlapping(a.add(i), ta.as_mut_ptr(), len - i);
-            std::ptr::copy_nonoverlapping(b.add(i), tb.as_mut_ptr(), len - i);
-            _mm256_storeu_ps(
-                ty.as_mut_ptr(),
-                $f(_mm256_loadu_ps(ta.as_ptr()), _mm256_loadu_ps(tb.as_ptr())),
-            );
-            std::ptr::copy_nonoverlapping(ty.as_ptr(), y.add(i), len - i);
-        }
-    }};
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -1661,26 +1919,35 @@ fn sum8(v: __m256) -> f32 {
     _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 1)))
 }
 
+/// The largest value of a row.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn largest(row: &[f32]) -> f32 {
+    let mut top = _mm256_set1_ps(f32::NEG_INFINITY);
+    let (whole, rest) = row.as_chunks::<8>();
+    for v in whole {
+        // SAFETY: v is 8 values.
+        top = _mm256_max_ps(top, unsafe { _mm256_loadu_ps(v.as_ptr()) });
+    }
+    let mut lanes = [0.0f32; 8];
+    // SAFETY: lanes is 8 values.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), top) };
+    lanes.iter().chain(rest).fold(f32::NEG_INFINITY, |m, v| m.max(*v))
+}
+
 #[target_feature(enable = "avx2,fma")]
 unsafe fn softmax_rows(x: &mut [f32], cols: usize) {
     for row in x.chunks_exact_mut(cols) {
-        let mut top = _mm256_set1_ps(f32::NEG_INFINITY);
-        let (whole, rest) = row.as_chunks::<8>();
-        for v in whole {
-            // SAFETY: v is 8 values.
-            top = _mm256_max_ps(top, unsafe { _mm256_loadu_ps(v.as_ptr()) });
-        }
-        let mut lanes = [0.0f32; 8];
-        // SAFETY: lanes is 8 values.
-        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), top) };
-        let top = lanes.iter().chain(rest).fold(f32::NEG_INFINITY, |m, v| m.max(*v));
-        let top = _mm256_set1_ps(top);
+        let top = _mm256_set1_ps(largest(row));
+        // Below e^-80 of the largest is zero: the scale would push it into the denormal numbers, which are slow.
+        let least = _mm256_set1_ps(-80.0);
         let mut sum = _mm256_setzero_ps();
         let p = row.as_mut_ptr();
         // SAFETY: map8 stays inside the row. Its padding is -infinity, so it adds nothing to the sum.
         unsafe {
             map8!(row.len(), p, p, p, f32::NEG_INFINITY, |x, _| {
-                let e = exp8(_mm256_sub_ps(x, top));
+                let below = _mm256_sub_ps(x, top);
+                let e = _mm256_andnot_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(below, least), exp8(below));
                 sum = _mm256_add_ps(sum, e);
                 e
             });

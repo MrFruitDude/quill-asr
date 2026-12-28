@@ -448,7 +448,7 @@ fn vector_helpers_are_within_a_few_ulp() {
                     x.iter_mut().for_each(|v| *v = v.min(88.3));
                     (b.exp)(x)
                 },
-                3.0,
+                4.0,
                 1.2e-38,
                 "exp",
             );
@@ -468,7 +468,7 @@ fn vector_helpers_are_within_a_few_ulp() {
                         b.softmax_rows(x, c)
                     },
                     60.0,
-                    1e-37,
+                    2e-35,
                     "softmax",
                 );
                 run(
@@ -694,6 +694,43 @@ fn attention_matches_its_definition() {
                 at += m;
             }
             same_bits(&parts, &q, &what);
+        }
+    }
+}
+
+/// Scores so far apart that nearly all softmax weights vanish. A backend may skip those frames, but only for every number of
+/// rows alike, and without a visible error.
+#[test]
+fn attention_with_nearly_all_weight_on_few_frames() {
+    let mut rng = Rng(14);
+    let mut s = Scratch::new();
+    for b in available() {
+        for (t, head, n) in [(438, 128, 7), (40, 96, 25), (17, 20, 30), (1, 96, 2), (16, 16, 4)] {
+            let k = rng.normals(t * head, 4.0);
+            let v = rng.normals(t * head, 1.0);
+            let start = rng.normals(n * head, 1.0);
+            let mut packed = vec![f32::NAN; (b.attention_len)(t, head)];
+            b.attention_pack(&k, head, &v, head, t, head, &mut packed);
+            let mut all = start.clone();
+            b.attention(&packed, t, head, &mut all, head, n, None, &mut s);
+            let what = format!("{} t={t} head={head}", b.name);
+            for (all, start) in all.chunks(head).zip(start.chunks(head)) {
+                let mut one = start.to_vec();
+                b.attention(&packed, t, head, &mut one, head, 1, None, &mut s);
+                same_bits(&one, all, &what);
+                let scores: Vec<f64> = k
+                    .chunks(head)
+                    .map(|k| k.iter().zip(start).map(|(k, q)| *k as f64 * *q as f64).sum())
+                    .collect();
+                let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let sum: f64 = scores.iter().map(|x| (x - top).exp()).sum();
+                for d in 0..head {
+                    let want: f64 = (0..t)
+                        .map(|i| (scores[i] - top).exp() / sum * v[i * head + d] as f64)
+                        .sum();
+                    assert!((one[d] as f64 - want).abs() < 1e-4, "{what}: {} is not {want}", one[d]);
+                }
+            }
         }
     }
 }

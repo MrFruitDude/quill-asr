@@ -46,7 +46,7 @@ impl Bench {
         let median = runs[runs.len() / 2];
         let by_cycles = runs.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
         println!(
-            "{name:<34} {:>8.2} {:>8.2} {:>9.1} {:>9.1} {:>7}",
+            "{name:<42} {:>8.2} {:>8.2} {:>9.1} {:>9.1} {:>7}",
             units / by_cycles,
             units / median.0,
             units / runs[0].1 / 1e9,
@@ -147,6 +147,45 @@ fn helpers(b: &Bench, be: &'static Backend) {
             be.gemm_f32(m, n, d, &a, d, &w, n, &mut c, n, &mut s);
         });
     }
+    // The same attention with prepared keys and values. Peaked: most frames get next to no weight, as when a word is written.
+    for (n, t, head) in [
+        (12, 125, 96),
+        (32, 125, 96),
+        (32, 312, 96),
+        (32, 438, 96),
+        (1, 125, 128),
+        (1, 312, 128),
+        (1, 438, 128),
+    ] {
+        for (how, scale) in [("even", 0.1), ("peaked", 3.0)] {
+            let keys: Vec<f32> = noise(t * head, 1).iter().map(|v| v * scale).collect();
+            let (values, start) = (noise(t * head, 2), noise(n * head, 3));
+            let one = (be.attention_len)(t, head);
+            // As many heads as in the model pass by, so that a single row does not find everything in the cache.
+            let mut packed = vec![0.0; one * 32];
+            packed
+                .chunks_mut(one)
+                .for_each(|p| be.attention_pack(&keys, head, &values, head, t, head, p));
+            let mut q = start.clone();
+            b.run(
+                &format!("attention {n} rows, {t} frames, {how}"),
+                (2 * n * t * head) as f64,
+                |i| {
+                    q.copy_from_slice(&start);
+                    be.attention(&packed[i % 32 * one..][..one], t, head, &mut q, head, n, None, &mut s);
+                },
+            );
+            if how == "even" {
+                b.run(
+                    &format!("attention_pack {t} frames of {head}, values"),
+                    (2 * t * head) as f64,
+                    |i| {
+                        be.attention_pack(&keys, head, &values, head, t, head, &mut packed[i % 32 * one..][..one]);
+                    },
+                );
+            }
+        }
+    }
     let (t, ch) = (125, 768);
     let (x, mut y) = (noise(t * ch, 1), vec![0.0; t * ch]);
     let (kernel, bias) = (noise(9 * ch, 2), noise(ch, 3));
@@ -203,7 +242,7 @@ fn main() {
     let backend = k::best();
     println!("backend {}, best of many short runs, one thread", backend.name);
     println!(
-        "{:<34} {:>8} {:>8} {:>9} {:>9} {:>7}",
+        "{:<42} {:>8} {:>8} {:>9} {:>9} {:>7}",
         "", "/cycle", "median", "G/s", "median", "runs"
     );
     memory(&b);
