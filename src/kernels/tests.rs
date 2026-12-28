@@ -639,3 +639,61 @@ fn half_precision_is_exact_one_way_and_nearest_the_other() {
 fn small_groups_of_4_bits_are_refused() {
     Packed::from_quantized(&[1; 256], &[1.0; 8], 1, 256, Format::Q4);
 }
+
+/// Every backend, `scalar` with the portable version included, against the definition in f64.
+#[test]
+fn attention_matches_its_definition() {
+    let mut rng = Rng(13);
+    let mut s = Scratch::new();
+    for b in available() {
+        for case in 0..60 {
+            let (t, head, n) = match case {
+                0 => (0, 96, 3),
+                1 => (5, 96, 0),
+                2 => (438, 96, 33),
+                3 => (317, 128, 1),
+                4 => (161, 96, 64),
+                _ => (1 + rng.below(90), 1 + rng.below(130), rng.below(70)),
+            };
+            let (sk, sv, sq) = (head + rng.below(5), head + rng.below(5), head + rng.below(5));
+            let k = rng.normals(t * sk, 2.0 / (head as f32).sqrt());
+            let v = rng.normals(t * sv, 1.0);
+            let start = rng.normals(n * sq, 1.0);
+            let mut packed = vec![f32::NAN; (b.attention_len)(t, head)];
+            b.attention_pack(&k, sk, &v, sv, t, head, &mut packed);
+
+            let (mut q, mut seen) = (start.clone(), vec![1.0; t]);
+            b.attention(&packed, t, head, &mut q, sq, n, Some(&mut seen), &mut s);
+            let what = format!("{} t={t} head={head} n={n}", b.name);
+            let mut last = vec![0.0f64; t];
+            for (q, start) in q.chunks(sq).zip(start.chunks(sq)) {
+                let scores: Vec<f64> = (0..t)
+                    .map(|i| (0..head).map(|d| start[d] as f64 * k[i * sk + d] as f64).sum())
+                    .collect();
+                let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let sum: f64 = scores.iter().map(|x| (x - top).exp()).sum();
+                last = scores.iter().map(|x| (x - top).exp() / sum).collect();
+                for d in 0..head {
+                    let want: f64 = (0..t).map(|i| last[i] * v[i * sv + d] as f64).sum();
+                    assert!((q[d] as f64 - want).abs() < 2e-5, "{what}: {} is not {want}", q[d]);
+                }
+                assert_eq!(q[head..], start[head..], "{what}: wrote beside the head");
+            }
+            for (got, want) in seen.iter().zip(&last) {
+                assert!(
+                    (*got as f64 - 1.0 - want).abs() < 2e-5,
+                    "{what}: seen {got}, not 1 + {want}"
+                );
+            }
+
+            // Any part of the rows gives the same bits.
+            let (mut parts, mut at) = (start.clone(), 0);
+            while at < n {
+                let m = (1 + rng.below(40)).min(n - at);
+                b.attention(&packed, t, head, &mut parts[at * sq..], sq, m, None, &mut s);
+                at += m;
+            }
+            same_bits(&parts, &q, &what);
+        }
+    }
+}

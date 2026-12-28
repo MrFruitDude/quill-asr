@@ -27,6 +27,9 @@ pub static BACKEND: Backend = Backend {
     log,
     f32_to_f16,
     f16_to_f32,
+    attention_len: portable::len,
+    attention_pack: portable::pack,
+    attention: |packed, t, head, q, stride, n, seen, s| portable::run(&BACKEND, packed, t, head, q, stride, n, seen, s),
 };
 
 // Layout. F32: the weights, row-major, native endian.

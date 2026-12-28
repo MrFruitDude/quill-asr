@@ -75,6 +75,9 @@ pub static BACKEND: Backend = Backend {
             (scalar::BACKEND.f16_to_f32)(from, to)
         }
     },
+    attention_len: portable::len,
+    attention_pack: portable::pack,
+    attention: |packed, t, head, q, stride, n, seen, s| portable::run(&BACKEND, packed, t, head, q, stride, n, seen, s),
 };
 
 pub fn supported() -> bool {

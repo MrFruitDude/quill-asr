@@ -185,6 +185,204 @@ fn choices(step: usize) -> Vec<Choice> {
     all
 }
 
+/// q = softmax(q * k^T) * v for one row, in f64.
+fn slow_attention(q: &[f32], k: &[f32], v: &[f32], stride: usize, t: usize) -> (Vec<f64>, Vec<f64>) {
+    let row = |x: &[f32], i: usize| x[i * stride..][..q.len()].to_vec();
+    let scores: Vec<f64> = (0..t)
+        .map(|i| row(k, i).iter().zip(q).map(|(k, q)| *k as f64 * *q as f64).sum())
+        .collect();
+    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let sum: f64 = scores.iter().map(|s| (s - max).exp()).sum();
+    let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp() / sum).collect();
+    let mut y = vec![0f64; q.len()];
+    for i in 0..t {
+        y.iter_mut()
+            .zip(row(v, i))
+            .for_each(|(y, v)| *y += weights[i] * v as f64);
+    }
+    (y, weights)
+}
+
+#[test]
+fn neon_attention() {
+    let mut random = Random(2024);
+    let mut buffers = Buffers::default();
+    let mut shapes = vec![
+        (0, 96, 3),
+        (5, 96, 0),
+        (1, 16, 1),
+        (438, 96, 33),
+        (161, 96, 24),
+        (300, 128, 1),
+        (17, 128, 6),
+    ];
+    for _ in 0..120 {
+        shapes.push((
+            1 + random.below(90),
+            [16, 32, 96, 128, 5, 20][random.below(6)],
+            random.below(60),
+        ));
+    }
+    for (t, head, n) in shapes {
+        let stride = head + random.below(9);
+        let mut rows =
+            |n: usize, size: f32| -> Vec<f32> { random.values(n * stride).iter().map(|x| x * size).collect() };
+        // Scores of up to about 20, as in the model.
+        let (q, k, v) = (rows(n, 1.), rows(t, 60. / head as f32), rows(t, 3.));
+        for half in [false, true] {
+            if half && !(head % 16 == 0 && is_aarch64_feature_detected!("fp16")) {
+                continue;
+            }
+            let mut packed = vec![f32::NAN; attention_len_as(t, head, half)];
+            if half {
+                pack_half(&k, stride, &v, stride, t, head, &mut packed);
+            } else {
+                pack_full(&k, stride, &v, stride, t, head, &mut packed);
+            }
+            let (mut all, mut seen) = (q.clone(), vec![1f32; t]);
+            attention_as(
+                &packed,
+                t,
+                head,
+                &mut all,
+                stride,
+                n,
+                Some(&mut seen),
+                &mut buffers,
+                half,
+            );
+
+            let tolerance = if half { 0.1 } else { 3e-5 };
+            let mut last = vec![0f64; t];
+            for r in 0..n {
+                let (want, weights) = slow_attention(&q[r * stride..][..head], &k, &v, stride, t);
+                for (got, want) in all[r * stride..][..head].iter().zip(&want) {
+                    assert!(
+                        (*got as f64 - want).abs() <= tolerance,
+                        "t {t} head {head} n {n} half {half}: {got}, not {want}"
+                    );
+                }
+                assert!(
+                    all[r * stride + head..(r + 1) * stride] == q[r * stride + head..(r + 1) * stride],
+                    "wrote beside"
+                );
+                last = weights;
+            }
+            for (got, want) in seen.iter().zip(&last) {
+                assert!(
+                    (*got as f64 - 1. - want).abs() <= tolerance,
+                    "seen {got}, not 1 + {want}"
+                );
+            }
+
+            // Any part of the rows gives the same bits.
+            let mut parts = q.clone();
+            let mut at = 0;
+            while at < n {
+                let m = (1 + random.below(30)).min(n - at);
+                attention_as(
+                    &packed,
+                    t,
+                    head,
+                    &mut parts[at * stride..],
+                    stride,
+                    m,
+                    None,
+                    &mut buffers,
+                    half,
+                );
+                at += m;
+            }
+            assert!(
+                parts.iter().zip(&all).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "t {t} head {head} n {n} half {half}"
+            );
+        }
+    }
+}
+
+/// The way the engine did it with `gemm_f32`: turn the keys, then blocks of 32 queries.
+fn attention_before(
+    k: &[f32],
+    v: &[f32],
+    t: usize,
+    head: usize,
+    q: &mut [f32],
+    stride: usize,
+    n: usize,
+    turned: &mut [f32],
+    scores: &mut [f32],
+    buffers: &mut Buffers,
+) {
+    for (n, row) in k.chunks_exact(stride).enumerate() {
+        for (d, &x) in row[..head].iter().enumerate() {
+            turned[d * t + n] = x;
+        }
+    }
+    for first in (0..n).step_by(32) {
+        let m = 32.min(n - first);
+        let (q, scores) = (&mut q[first * stride..], &mut scores[..m * t]);
+        gemm_f32(m, t, head, q, stride, turned, t, scores, t, buffers);
+        softmax_rows(scores, t);
+        gemm_f32(m, head, t, scores, t, v, stride, q, stride, buffers);
+    }
+}
+
+fn attention_speed(random: &mut Random, buffers: &mut Buffers) {
+    println!("-- attention of one head, everything included; multiply-adds of the two products");
+    for (what, t, head, stride, n) in [
+        ("encoder", 125, 96, 768, 125),
+        ("encoder", 317, 96, 768, 317),
+        ("encoder", 438, 96, 768, 438),
+        ("live", 161, 96, 768, 24),
+        ("cross", 317, 128, 1024, 1),
+        ("cross", 317, 128, 1024, 6),
+    ] {
+        let (k, v, start) = (
+            random.values(t * stride),
+            random.values(t * stride),
+            random.values(n * stride),
+        );
+        let work = (2 * t * head * n) as f64;
+        let name = format!("{what} t {t} head {head} n {n}");
+        let mut q = start.clone();
+        let (mut turned, mut scores) = (vec![0.; t * head], vec![0.; 32 * t]);
+        report(&format!("{name}: gemm_f32"), work, 0., || {
+            q.copy_from_slice(&start);
+            attention_before(
+                &k,
+                &v,
+                t,
+                head,
+                black_box(&mut q),
+                stride,
+                n,
+                &mut turned,
+                &mut scores,
+                buffers,
+            );
+        });
+        for half in [false, true] {
+            let mut packed = vec![0.; attention_len_as(t, head, half)];
+            let kind = if half { "halves" } else { "f32" };
+            // For the decoder the clip is prepared once and used for every token, so preparing is not counted there.
+            let once = what == "cross";
+            let prepare = |packed: &mut [f32]| match half {
+                true => pack_half(&k, stride, &v, stride, t, head, packed),
+                false => pack_full(&k, stride, &v, stride, t, head, packed),
+            };
+            prepare(&mut packed);
+            report(&format!("{name}: {kind}"), work, 0., || {
+                if !once {
+                    prepare(black_box(&mut packed));
+                }
+                q.copy_from_slice(&start);
+                attention_as(&packed, t, head, black_box(&mut q), stride, n, None, buffers, half);
+            });
+        }
+    }
+}
+
 #[test]
 fn neon_exp_and_log() {
     let mut x: Vec<f32> = (-900_000..900_000).map(|i| i as f32 * 1e-4).collect();
@@ -378,6 +576,20 @@ fn neon_speed() {
         half
     );
     peak!("mla i32", "mla v\\r\\().4s, v30.4s, v31.4s", 4., single);
+    if std::env::var("NEON_ONLY_ATTENTION").is_ok() {
+        attention_speed(&mut random, &mut buffers);
+        let (start, mut x) = (random.values(24 * 317), vec![0.; 24 * 317]);
+        report("softmax_rows 24 x 317, values", (24 * 317) as f64, 0., || {
+            x.copy_from_slice(&start);
+            softmax_rows(black_box(&mut x), 317);
+        });
+        let (gate, up, mut y) = (random.values(2304), random.values(2304), vec![0.; 2304]);
+        report("swiglu 2304, values", 2304., 0., || {
+            swiglu(black_box(&gate), &up, &mut y);
+            black_box(&mut y);
+        });
+        return;
+    }
     if std::env::var("NEON_ONLY_PEAK").is_ok() {
         return;
     }
@@ -521,6 +733,7 @@ fn neon_speed() {
         black_box(&mut y);
     });
 
+    attention_speed(&mut random, &mut buffers);
     println!("-- values, not multiply-adds");
     let (row, mut half, mut back) = (random.values(768), vec![0u16; 768], vec![0f32; 768]);
     report("f32_to_f16 768", 768., 0., || {

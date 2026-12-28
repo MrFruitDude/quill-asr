@@ -130,6 +130,8 @@ pub struct Scratch {
     pub(crate) panel: AlignedBuf,
     /// Running f32 sums.
     pub(crate) acc: AlignedBuf,
+    /// Scores of a block of queries in `attention`.
+    pub(crate) scores: Vec<f32>,
     #[cfg(target_arch = "aarch64")]
     pub(crate) neon: neon::Buffers,
 }
@@ -141,6 +143,7 @@ impl Scratch {
             xs: AlignedBuf::new(0),
             panel: AlignedBuf::new(0),
             acc: AlignedBuf::new(0),
+            scores: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             neon: neon::Buffers::default(),
         }
@@ -187,6 +190,10 @@ pub struct Backend {
     pub log: fn(x: &mut [f32]),
     pub f32_to_f16: fn(from: &[f32], to: &mut [u16]),
     pub f16_to_f32: fn(from: &[u16], to: &mut [f32]),
+    pub attention_len: fn(t: usize, head: usize) -> usize,
+    pub attention_pack:
+        fn(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]),
+    pub attention: fn(&[f32], usize, usize, &mut [f32], usize, usize, Option<&mut [f32]>, &mut Scratch),
 }
 
 /// Every backend this CPU can run, best first; `scalar` is always last.
@@ -654,5 +661,160 @@ impl Backend {
     pub fn rotate(&self, x: &mut [f32], cos: &[f32], sin: &[f32]) {
         assert!(cos.len() * 2 == x.len() && sin.len() == cos.len());
         (self.rotate)(x, cos, sin);
+    }
+}
+
+/// How many f32 values the prepared keys and values of one head need, for `t` frames. It can be more than 2 * t * head.
+pub fn attention_len(t: usize, head: usize) -> usize {
+    (best().attention_len)(t, head)
+}
+
+/// Prepares the keys and values of one head once, for any number of queries. `k` and `v` are t rows of `head` values, not
+/// turned, and `packed` has `attention_len(t, head)` values. What is written there belongs to this backend and this run: it is
+/// plain data that threads can share, but never goes into a file.
+pub fn attention_pack(
+    k: &[f32],
+    k_stride: usize,
+    v: &[f32],
+    v_stride: usize,
+    t: usize,
+    head: usize,
+    packed: &mut [f32],
+) {
+    best().attention_pack(k, k_stride, v, v_stride, t, head, packed);
+}
+
+/// q = softmax(q * k^T) * v for n rows, in place. A row does not depend on the other rows of the call.
+/// `seen` (t values) gets the softmax weights of the last row added. No rows change nothing; with t = 0 the result is zero.
+/// Backends agree within a few units in the last place of the softmax, not bit for bit.
+#[allow(clippy::too_many_arguments)]
+pub fn attention(
+    packed: &[f32],
+    t: usize,
+    head: usize,
+    q: &mut [f32],
+    q_stride: usize,
+    n: usize,
+    seen: Option<&mut [f32]>,
+    scratch: &mut Scratch,
+) {
+    best().attention(packed, t, head, q, q_stride, n, seen, scratch);
+}
+
+impl Backend {
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_pack(
+        &self,
+        k: &[f32],
+        k_stride: usize,
+        v: &[f32],
+        v_stride: usize,
+        t: usize,
+        head: usize,
+        packed: &mut [f32],
+    ) {
+        assert_eq!(
+            packed.len(),
+            (self.attention_len)(t, head),
+            "packed is not attention_len long"
+        );
+        if t > 0 {
+            assert!(
+                k_stride >= head && k.len() >= (t - 1) * k_stride + head,
+                "k is too small"
+            );
+            assert!(
+                v_stride >= head && v.len() >= (t - 1) * v_stride + head,
+                "v is too small"
+            );
+        }
+        (self.attention_pack)(k, k_stride, v, v_stride, t, head, packed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention(
+        &self,
+        packed: &[f32],
+        t: usize,
+        head: usize,
+        q: &mut [f32],
+        q_stride: usize,
+        n: usize,
+        seen: Option<&mut [f32]>,
+        scratch: &mut Scratch,
+    ) {
+        assert_eq!(
+            packed.len(),
+            (self.attention_len)(t, head),
+            "packed is not attention_len long"
+        );
+        assert!(
+            seen.as_ref().is_none_or(|s| s.len() == t),
+            "seen is not one value per frame"
+        );
+        if n > 0 {
+            assert!(
+                q_stride >= head && q.len() >= (n - 1) * q_stride + head,
+                "q is too small"
+            );
+        }
+        (self.attention)(packed, t, head, q, q_stride, n, seen, scratch);
+    }
+}
+
+/// Attention made of a backend's own product and softmax: turned keys, then the values.
+pub(crate) mod portable {
+    use super::{Backend, Scratch};
+
+    const BLOCK: usize = 32;
+
+    pub fn len(t: usize, head: usize) -> usize {
+        2 * t * head
+    }
+
+    pub fn pack(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]) {
+        let (keys, values) = packed.split_at_mut(t * head);
+        for i in 0..t {
+            for (d, x) in k[i * k_stride..][..head].iter().enumerate() {
+                keys[d * t + i] = *x;
+            }
+            values[i * head..][..head].copy_from_slice(&v[i * v_stride..][..head]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        backend: &Backend,
+        packed: &[f32],
+        t: usize,
+        head: usize,
+        q: &mut [f32],
+        q_stride: usize,
+        n: usize,
+        mut seen: Option<&mut [f32]>,
+        s: &mut Scratch,
+    ) {
+        if t == 0 {
+            (0..n).for_each(|r| q[r * q_stride..][..head].fill(0.0));
+            return;
+        }
+        let (keys, values) = packed.split_at(t * head);
+        let mut scores = std::mem::take(&mut s.scores);
+        if scores.len() < BLOCK.min(n) * t {
+            scores.resize(BLOCK.min(n) * t, 0.0);
+        }
+        for first in (0..n).step_by(BLOCK) {
+            let m = BLOCK.min(n - first);
+            let (q, scores) = (&mut q[first * q_stride..], &mut scores[..m * t]);
+            backend.gemm_f32(m, t, head, q, q_stride, keys, t, scores, t, s);
+            backend.softmax_rows(scores, t);
+            if first + m == n
+                && let Some(seen) = &mut seen
+            {
+                backend.add_scaled(seen, &scores[(m - 1) * t..], 1.0);
+            }
+            backend.gemm_f32(m, head, t, scores, t, values, head, q, q_stride, s);
+        }
+        s.scores = scores;
     }
 }
