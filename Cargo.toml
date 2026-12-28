@@ -15,6 +15,7 @@ name = "quill"
 path = "src/main.rs"
 
 [dependencies]
+cpu-time = "1"
 memmap2 = "0.9"
 serde_json = "1"
 

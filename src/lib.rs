@@ -1,5 +1,216 @@
 //! Quill: speech to text with Cohere Transcribe 2 on a plain CPU.
 #![deny(unsafe_code)]
 
+pub mod audio;
+mod chunk;
+pub mod config;
+mod decoder;
+mod encoder;
 #[allow(unsafe_code)]
 pub mod kernels;
+mod mel;
+mod pack;
+mod tokenizer;
+pub mod weights;
+mod worker;
+
+use worker::room;
+pub use worker::{PARTS, Part, Profile, Trace, Worker};
+
+use audio::Wav;
+use config::Config;
+use kernels::Format;
+use pack::{PackedFile, Recorder};
+use std::path::Path;
+use weights::{Checkpoint, Source};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The network and its vocabulary. It never changes, so any number of threads can use one.
+pub struct Model {
+    config: Config,
+    mel: mel::Mel,
+    encoder: encoder::Encoder,
+    decoder: decoder::Decoder,
+    tokenizer: tokenizer::Tokenizer,
+}
+
+impl Model {
+    /// Opens a file made by [`Model::pack`], or the folder of the published checkpoint. A folder is packed in memory every
+    /// time, with `format`. A file already has its format.
+    pub fn open(path: &Path, format: Format) -> Result<Model> {
+        if PackedFile::is_one(path) {
+            Model::load(&PackedFile::open(path)?)
+        } else {
+            Model::load(&Checkpoint::open(path, format)?)
+        }
+    }
+
+    /// Writes the checkpoint in `folder` as one file for this kind of CPU.
+    pub fn pack(folder: &Path, format: Format, file: &Path) -> Result<()> {
+        let source = Checkpoint::open(folder, format)?;
+        // A file in use must not change, so the new one is finished first and then takes its name.
+        let unfinished = file.with_extension("unfinished");
+        let recorder = Recorder::new(&source, &unfinished)?;
+        Model::load(&recorder)?;
+        recorder.finish()?;
+        Ok(std::fs::rename(unfinished, file)?)
+    }
+
+    fn load(source: &impl Source) -> Result<Model> {
+        let config = source.config().clone();
+        Ok(Model {
+            mel: mel::Mel::new(config.mels),
+            encoder: encoder::Encoder::load(source)?,
+            decoder: decoder::Decoder::load(source)?,
+            tokenizer: source.tokenizer()?,
+            config,
+        })
+    }
+}
+
+/// How to write down what is heard.
+#[derive(Clone, Default)]
+pub struct Request {
+    /// Two letters, or `None` to let the model find out.
+    pub language: Option<String>,
+    /// Leave out hesitations and repetitions.
+    pub clean: bool,
+}
+
+pub struct Transcript {
+    pub text: String,
+    /// For every piece of at most 35 s: all tokens, with the prompt and the end.
+    pub tokens: Vec<Vec<u32>>,
+    pub seconds: f64,
+}
+
+/// The working memory for one clip at a time. Keep it for the next clip.
+pub struct Session<'a> {
+    model: &'a Model,
+    pub workers: Vec<Worker>,
+    /// One block for everything whose size follows from the length of the clip. First it holds the encoder's buffers, the
+    /// features and the samples. Then only the encoded frames are still needed, and what the decoder keeps of them takes
+    /// the rest.
+    arena: Vec<f32>,
+    rotary: encoder::Rotary,
+    cache: decoder::Cache,
+    logits: Vec<f32>,
+}
+
+impl<'a> Session<'a> {
+    pub fn new(model: &'a Model, threads: usize) -> Session<'a> {
+        Session {
+            model,
+            workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
+            arena: Vec::new(),
+            rotary: encoder::Rotary::new(&model.config.encoder),
+            cache: decoder::Cache::new(&model.config.decoder),
+            logits: vec![0.; model.config.vocab],
+        }
+    }
+
+    pub fn transcribe(&mut self, wav: &mut Wav, request: &Request) -> Result<Transcript> {
+        let prompt = self.prompt(request)?;
+        let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
+        while at < wav.len {
+            let (taken, heard) = self.chunk(wav, at, &prompt)?;
+            at += taken;
+            texts.push(self.model.tokenizer.decode(&heard));
+            tokens.push(heard);
+        }
+        let spaced = request.language.as_deref().map(|l| l != "ja" && l != "zh");
+        Ok(Transcript {
+            text: tokenizer::join(&texts, spaced),
+            tokens,
+            seconds: wav.len as f64 / audio::RATE as f64,
+        })
+    }
+
+    fn prompt(&self, request: &Request) -> Result<Vec<u32>> {
+        let mode = if request.clean { "<|clean|>" } else { "<|verbatim|>" };
+        let language = format!("<|{}|>", request.language.as_deref().unwrap_or("unklang"));
+        [
+            "\u{2581}",
+            "<|startofcontext|>",
+            "<|startoftranscript|>",
+            "<|pnc|>",
+            mode,
+            &language,
+        ]
+        .iter()
+        .map(|piece| {
+            let found = self.model.tokenizer.find(piece);
+            found.ok_or_else(|| format!("the model does not know {piece}").into())
+        })
+        .collect()
+    }
+
+    /// Transcribes at most 35 s from sample `at` on. Returns how many samples that were, and the tokens.
+    fn chunk(&mut self, wav: &mut Wav, at: usize, prompt: &[u32]) -> Result<(usize, Vec<u32>)> {
+        let (model, workers) = (self.model, &mut self.workers);
+        let (mels, width) = (model.config.mels, model.config.encoder.width);
+        let mut tokens = prompt.to_vec();
+        let mut taken = (wav.len - at).min(chunk::LONGEST);
+        let longest = mel::frames(taken);
+        let t = encoder::frames(longest);
+        let work = model.encoder.space(t);
+        let size = (work + longest * mels + taken).max(t * width + model.decoder.space(t));
+        let arena = room(&mut self.arena, size);
+
+        workers[0].start();
+        let (work, rest) = arena.split_at_mut(work);
+        let (features, samples) = rest.split_at_mut(longest * mels);
+        let samples = &mut samples[..taken];
+        wav.read(at, samples)?;
+        if wav.len - at > taken {
+            taken = chunk::cut(samples);
+        }
+        let frames = mel::frames(taken);
+        // The deviation of a single frame does not exist.
+        if frames < 2 {
+            return Ok((taken, tokens));
+        }
+        let features = &mut features[..frames * mels];
+        model.mel.run(&mut samples[..taken], features);
+        workers[0].lap(Part::Mel);
+        if let Some(trace) = &mut workers[0].trace {
+            trace.put("mel", mels, 0, features);
+        }
+        model.encoder.run(features, &mut self.rotary, work, workers);
+
+        let t = encoder::frames(frames);
+        let (encoded, memory) = arena.split_at_mut(t * width);
+        let memory = &mut memory[..model.decoder.space(t)];
+        model.decoder.begin(encoded, memory, workers);
+        self.cache.cut(0);
+        let mut new = 0;
+        while tokens.len() < model.config.max_tokens {
+            model.decoder.step(
+                &tokens[new..],
+                memory,
+                &mut self.cache,
+                &mut self.logits,
+                &mut workers[0],
+            );
+            new = tokens.len();
+            let next = largest(&self.logits);
+            tokens.push(next);
+            if next == model.config.end_token {
+                break;
+            }
+        }
+        Ok((taken, tokens))
+    }
+}
+
+/// The place of the largest value, the first one if there are several.
+fn largest(x: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, &v) in x.iter().enumerate() {
+        if v > x[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
