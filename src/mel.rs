@@ -1,6 +1,7 @@
 //! Sound to log-mel features: 128 bands every 10 ms, each band with mean 0 and deviation 1 over the clip.
 use crate::kernels;
 use std::f64::consts::TAU;
+use std::ops::Range;
 
 const HOP: usize = 160;
 const WINDOW: usize = 400;
@@ -47,25 +48,35 @@ impl Mel {
         }
     }
 
-    /// Writes `frames(samples.len())` rows. `samples` is used as working space.
+    /// Features of a finished clip: `frames(samples.len())` rows. `samples` is used as working space.
     pub fn run(&self, samples: &mut [f32], out: &mut [f32]) {
-        let bands = self.bands.len();
         let n = frames(samples.len());
-        assert_eq!(out.len(), n * bands);
-        // Pre-emphasis, from the end so that it can be done in place.
-        for i in (1..samples.len()).rev() {
-            samples[i] -= 0.97 * samples[i - 1];
-        }
+        emphasize(samples, None);
+        self.log_energy(samples, 0, 0..n, out);
+        let mut level = Level::new(self.bands.len());
+        level.add(out);
+        level.apply(out);
+    }
+
+    /// The logarithm of the energy in every band for frames `range`, one row per frame. `samples` are emphasized and start at
+    /// sample `start` of the recording. Frame `t` looks at the 400 samples around sample `160 t`. What is not there counts
+    /// as silence.
+    pub fn log_energy(&self, samples: &[f32], start: usize, range: Range<usize>, out: &mut [f32]) {
+        let bands = self.bands.len();
+        assert_eq!(out.len(), range.len() * bands);
         let (mut frame, mut power) = ([0.; 2 * HALF], [0.; BINS]);
-        for (t, out) in out.chunks_exact_mut(bands).enumerate() {
-            // Frame t is centred on sample 160 t. Its place inside the 512 points only changes the phase.
-            let start = (t * HOP) as isize - (WINDOW / 2) as isize;
-            let first = start.max(0) as usize;
-            let last = ((start + WINDOW as isize) as usize).min(samples.len());
+        for (t, out) in range.zip(out.chunks_exact_mut(bands)) {
+            // Where the window lies inside the 512 points only changes the phase, so it sits at their start.
+            let from = (t * HOP) as isize - (WINDOW / 2 + start) as isize;
+            let first = from.clamp(0, samples.len() as isize) as usize;
+            let last = (from + WINDOW as isize).clamp(first as isize, samples.len() as isize) as usize;
+            let skip = (first as isize - from).clamp(0, WINDOW as isize) as usize;
             frame.fill(0.);
-            let skip = (first as isize - start) as usize;
-            let part = &samples[first..last];
-            for ((y, x), w) in frame[skip..].iter_mut().zip(part).zip(&self.window[skip..]) {
+            for ((y, x), w) in frame[skip..]
+                .iter_mut()
+                .zip(&samples[first..last])
+                .zip(&self.window[skip..])
+            {
                 *y = x * w;
             }
             self.power(&frame, &mut power);
@@ -75,7 +86,6 @@ impl Mel {
             }
             kernels::log(out);
         }
-        normalize(out, bands);
     }
 
     fn power(&self, frame: &[f32; 2 * HALF], power: &mut [f32; BINS]) {
@@ -86,9 +96,9 @@ impl Mel {
         let (mut re2, mut im2) = ([0.; HALF], [0.; HALF]);
         // Stockham's order: every stage reads one buffer and writes the other, and the result comes out sorted.
         let mut stride = 1;
-        for pair in self.twiddles.chunks_exact(2) {
-            stage(&pair[0], stride, (&re, &im), (&mut re2, &mut im2));
-            stage(&pair[1], stride * 4, (&re2, &im2), (&mut re, &mut im));
+        for [first, second] in self.twiddles.as_chunks::<2>().0 {
+            stage(first, stride, (&re, &im), (&mut re2, &mut im2));
+            stage(second, stride * 4, (&re2, &im2), (&mut re, &mut im));
             stride *= 16;
         }
         // The spectrum of 512 real samples, from that of 256 pairs.
@@ -140,29 +150,56 @@ fn stage(twiddles: &[[f32; 6]], s: usize, x: Complex, y: ComplexMut) {
     }
 }
 
-fn normalize(x: &mut [f32], bands: usize) {
-    let n = x.len() / bands;
-    let mut mean = vec![0f64; bands];
-    for row in x.chunks_exact(bands) {
-        for (m, &x) in mean.iter_mut().zip(row) {
-            *m += f64::from(x);
+/// Makes high tones louder: every sample minus 0.97 times the one before it, which is `before` for the first one.
+pub fn emphasize(samples: &mut [f32], before: Option<f32>) {
+    // From the end, so that it can be done in place.
+    for i in (1..samples.len()).rev() {
+        samples[i] -= 0.97 * samples[i - 1];
+    }
+    if let (Some(x), Some(before)) = (samples.first_mut(), before) {
+        *x -= 0.97 * before;
+    }
+}
+
+/// Mean and deviation of every band over all frames so far.
+pub struct Level {
+    frames: usize,
+    sum: Vec<f64>,
+    square: Vec<f64>,
+}
+
+impl Level {
+    pub fn new(bands: usize) -> Level {
+        Level {
+            frames: 0,
+            sum: vec![0.; bands],
+            square: vec![0.; bands],
         }
     }
-    mean.iter_mut().for_each(|m| *m /= n as f64);
-    let mut square = vec![0f64; bands];
-    for row in x.chunks_exact(bands) {
-        for ((s, &x), m) in square.iter_mut().zip(row).zip(&mean) {
-            *s += (f64::from(x) - m).powi(2);
+
+    pub fn add(&mut self, rows: &[f32]) {
+        for row in rows.chunks_exact(self.sum.len()) {
+            self.frames += 1;
+            for ((sum, square), &x) in self.sum.iter_mut().zip(&mut self.square).zip(row) {
+                let x = f64::from(x);
+                *sum += x;
+                *square += x * x;
+            }
         }
     }
-    let scale: Vec<f32> = square
-        .iter()
-        .map(|s| (1. / ((s / (n as f64 - 1.)).sqrt() + 1e-5)) as f32)
-        .collect();
-    let mean: Vec<f32> = mean.iter().map(|&m| m as f32).collect();
-    for row in x.chunks_exact_mut(bands) {
-        for ((x, m), s) in row.iter_mut().zip(&mean).zip(&scale) {
-            *x = (*x - m) * s;
+
+    /// Brings every band to mean 0 and deviation 1.
+    pub fn apply(&self, rows: &mut [f32]) {
+        let n = self.frames as f64;
+        let scale = |(sum, square): (&f64, &f64)| {
+            let variance = (square - sum * sum / n).max(0.) / (n - 1.);
+            ((sum / n) as f32, (1. / (variance.sqrt() + 1e-5)) as f32)
+        };
+        let scales: Vec<(f32, f32)> = self.sum.iter().zip(&self.square).map(scale).collect();
+        for row in rows.chunks_exact_mut(scales.len()) {
+            for (x, (mean, scale)) in row.iter_mut().zip(&scales) {
+                *x = (*x - mean) * scale;
+            }
         }
     }
 }
@@ -225,5 +262,28 @@ mod tests {
             let want = (re * re + im * im) as f32;
             assert!((got - want).abs() < 1e-3 * (1. + want), "bin {k}: {got}, not {want}");
         }
+    }
+
+    #[test]
+    fn pieces_give_the_same_features() {
+        let whole: Vec<f32> = (0..8000).map(|i| ((i * i) as f32 * 1e-4).sin() * 0.3).collect();
+        let mel = Mel::new(128);
+        let n = frames(whole.len());
+        let mut want = vec![0.; n * 128];
+        mel.run(&mut whole.clone(), &mut want);
+
+        let mut got = vec![0.; n * 128];
+        let mut level = Level::new(128);
+        for t in 0..n {
+            // Just the samples one frame needs, with the one before them.
+            let (from, to) = ((t * 160).saturating_sub(200), (t * 160 + 200).min(whole.len()));
+            let mut part = whole[from..to].to_vec();
+            emphasize(&mut part, from.checked_sub(1).map(|i| whole[i]));
+            let row = &mut got[t * 128..][..128];
+            mel.log_energy(&part, from, t..t + 1, row);
+            level.add(row);
+        }
+        level.apply(&mut got);
+        assert!(want.iter().zip(&got).all(|(a, b)| (a - b).abs() < 1e-5));
     }
 }

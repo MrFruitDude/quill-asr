@@ -3,7 +3,7 @@ use crate::Result;
 use crate::config::Stack;
 use crate::encoder::{FeedForward, Rotary};
 use crate::kernels::{self, Bytes, Packed};
-use crate::weights::{Source, widen};
+use crate::weights::Source;
 use crate::worker::{Part, Worker, blocks, room, share};
 
 /// Encoder frames that go through the matrices together.
@@ -17,8 +17,7 @@ pub struct Decoder {
     eps: f32,
     layers: Vec<Layer>,
     norm: Bytes,
-    /// One row of 16-bit floats per token.
-    embedding: Bytes,
+    /// From the last state to one score per token. Row `t` is also what token `t` looks like when it comes in.
     output: Packed,
 }
 
@@ -61,10 +60,6 @@ impl Cache {
         }
     }
 
-    pub fn length(&self) -> usize {
-        self.length
-    }
-
     /// Forgets everything after the first `length` tokens.
     pub fn cut(&mut self, length: usize) {
         self.length = self.length.min(length);
@@ -102,7 +97,6 @@ impl Decoder {
             vocab: config.vocab,
             layers: layers.collect::<Result<_>>()?,
             norm: source.vector("dec.norm", size.width)?,
-            embedding: source.embedding()?,
             output: source.matrix("dec.output", config.vocab, size.width)?,
             size,
         })
@@ -154,10 +148,9 @@ impl Decoder {
         let all_heads = size.heads * head;
         let (past, total) = (cache.length, cache.length + n);
         cache.reserve(total, size);
-        let mut x = Vec::with_capacity(n * width);
-        let rows = self.embedding.as_u16();
-        for &token in tokens {
-            x.extend(rows[token as usize * width..][..width].iter().map(|&v| widen(v)));
+        let mut x = vec![0.; n * width];
+        for (&token, x) in tokens.iter().zip(x.chunks_exact_mut(width)) {
+            self.output.row(token as usize, x);
         }
 
         for (i, layer) in self.layers.iter().enumerate() {

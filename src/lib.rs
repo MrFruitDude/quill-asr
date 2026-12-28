@@ -20,7 +20,7 @@ pub use worker::{PARTS, Part, Profile, Trace, Worker};
 use audio::Wav;
 use config::Config;
 use kernels::Format;
-use pack::{PackedFile, Recorder};
+use pack::{ModelFile, Recorder};
 use std::path::Path;
 use weights::{Checkpoint, Source};
 
@@ -36,25 +36,31 @@ pub struct Model {
 }
 
 impl Model {
-    /// Opens a file made by [`Model::pack`], or the folder of the published checkpoint. A folder is packed in memory every
-    /// time, with `format`. A file already has its format.
+    /// Opens a file made by [`Model::pack`], and uses it in place. The folder of the published checkpoint (then with
+    /// `format`) and a portable file work too, but are packed into this process's own memory every time.
     pub fn open(path: &Path, format: Format) -> Result<Model> {
-        if PackedFile::is_one(path) {
-            Model::load(&PackedFile::open(path)?)
+        if ModelFile::is_one(path) {
+            Model::load(&ModelFile::open(path)?)
         } else {
             Model::load(&Checkpoint::open(path, format)?)
         }
     }
 
-    /// Writes the checkpoint in `folder` as one file for this kind of CPU.
-    pub fn pack(folder: &Path, format: Format, file: &Path) -> Result<()> {
-        let source = Checkpoint::open(folder, format)?;
+    /// Writes one file for this kind of CPU, from a folder or a portable file.
+    pub fn pack(from: &Path, format: Format, to: &Path) -> Result<()> {
         // A file in use must not change, so the new one is finished first and then takes its name.
-        let unfinished = file.with_extension("unfinished");
-        let recorder = Recorder::new(&source, &unfinished)?;
-        Model::load(&recorder)?;
-        recorder.finish()?;
-        Ok(std::fs::rename(unfinished, file)?)
+        let unfinished = to.with_extension("unfinished");
+        fn record(source: &impl Source, to: &Path) -> Result<()> {
+            let recorder = Recorder::new(source, to)?;
+            Model::load(&recorder)?;
+            recorder.finish()
+        }
+        if ModelFile::is_one(from) {
+            record(&ModelFile::open(from)?, &unfinished)?;
+        } else {
+            record(&Checkpoint::open(from, format)?, &unfinished)?;
+        }
+        Ok(std::fs::rename(unfinished, to)?)
     }
 
     fn load(source: &impl Source) -> Result<Model> {

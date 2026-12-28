@@ -464,8 +464,8 @@ impl Subsampling {
     /// The 3 x 3 features around every second band, for row `r` of the first map.
     fn patches(&self, mel: &[f32], r: usize, patches: &mut [f32]) {
         let bands = self.bands;
-        for (f, patch) in patches.chunks_exact_mut(9).enumerate() {
-            for (i, patch) in patch.chunks_exact_mut(3).enumerate() {
+        for (f, patch) in patches.as_chunks_mut::<9>().0.iter_mut().enumerate() {
+            for (i, patch) in patch.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let row = (2 * r + i).wrapping_sub(1).saturating_mul(bands);
                 let row = mel.get(row..row.saturating_add(bands));
                 for (j, y) in patch.iter_mut().enumerate() {

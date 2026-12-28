@@ -34,8 +34,6 @@ pub trait Source {
     fn tokenizer(&self) -> Result<Tokenizer>;
     fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed>;
     fn vector(&self, name: &str, len: usize) -> Result<Bytes>;
-    /// The token embedding as 16-bit floats, one row per token. Only the pages of the tokens in use are ever read.
-    fn embedding(&self) -> Result<Bytes>;
 
     fn linear(&self, name: &str, rows: usize, cols: usize) -> Result<Linear> {
         Ok(Linear {
@@ -294,21 +292,10 @@ impl Source for Checkpoint {
     fn vector(&self, name: &str, len: usize) -> Result<Bytes> {
         Ok(Bytes::from_f32(self.vector_f32(name, len)?))
     }
-
-    fn embedding(&self) -> Result<Bytes> {
-        let bytes = self.raw(EMBEDDING, self.config.vocab * self.config.decoder.width)?;
-        // The checkpoint's header can have an odd length. Then nothing in the file is aligned.
-        let aligned = (bytes.as_slice().as_ptr() as usize).is_multiple_of(2);
-        Ok(if aligned {
-            bytes
-        } else {
-            Bytes::from_slice(bytes.as_slice())
-        })
-    }
 }
 
 /// BF16 is the upper half of an f32.
-pub fn widen(x: u16) -> f32 {
+fn widen(x: u16) -> f32 {
     f32::from_bits(u32::from(x) << 16)
 }
 
