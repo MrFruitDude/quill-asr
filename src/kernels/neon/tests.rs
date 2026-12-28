@@ -6,6 +6,11 @@ use crate::kernels::scalar::quantize_x_block;
 use std::hint::black_box;
 use std::time::Instant;
 
+/// Packed weights start on a cache line, as in the real thing.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Line([u8; 64]);
+
 struct Random(u64);
 
 impl Random {
@@ -173,9 +178,7 @@ fn choices(step: usize) -> Vec<Choice> {
     for kind in [Kind::Plain, Kind::Dot, Kind::Matrix] {
         if kind.supported() && kind.step() == step {
             for tile in 1..=TILE {
-                for halves in [0, 1000] {
-                    all.push(Choice { kind, tile, halves });
-                }
+                all.push(Choice { kind, tile });
             }
         }
     }
@@ -392,14 +395,9 @@ fn neon_speed() {
         let x = random.values(n * cols);
         let mut y = vec![0.; n * rows];
         let bias = vec![0.5; rows];
-        let Choice { kind, tile, halves } = choice;
+        let Choice { kind, tile } = choice;
         let label = format!(
-            "{cols}->{rows} x{n} {format:?}/{group} {kind:?} tile {tile}{}{}",
-            if format == Format::Q4 {
-                if n <= halves { " halves" } else { " unpacked" }
-            } else {
-                ""
-            },
+            "{cols}->{rows} x{n} {format:?}/{group} {kind:?} tile {tile}{}",
             if copies > 1 { " from memory" } else { "" },
         );
         let limit = if kind == Kind::Matrix { 2. * int8 } else { int8 };
@@ -433,18 +431,6 @@ fn neon_speed() {
                     1,
                 );
             }
-            integer(
-                2304,
-                768,
-                125,
-                format,
-                w_group(format),
-                Choice {
-                    halves: 1000,
-                    ..best(format)
-                },
-                1,
-            );
         }
         for group in [16, 64, 128] {
             integer(2304, 768, 125, Format::Q8, group, best(Format::Q8), 1);
@@ -462,14 +448,8 @@ fn neon_speed() {
             for copies in [1, 36] {
                 integer(2304, 768, n, Format::Q8, w_group(Format::Q8), best(Format::Q8), copies);
             }
-            for halves in [0, 1000] {
-                for copies in [1, 72] {
-                    let choice = Choice {
-                        halves,
-                        ..best(Format::Q4)
-                    };
-                    integer(2304, 768, n, Format::Q4, w_group(Format::Q4), choice, copies);
-                }
+            for copies in [1, 72] {
+                integer(2304, 768, n, Format::Q4, w_group(Format::Q4), best(Format::Q4), copies);
             }
         }
         println!("-- {kind:?}: one row from the cache");
