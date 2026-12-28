@@ -22,6 +22,8 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
                     Without clips: serve calls over standard input and output (src/serve.rs)
   --wait            live: begin the final text only when the clip is over, not in every pause
   --steady          serving calls: do all work after every packet, however fast they come (for tests)
+  --early 0.96      live: early words every 0.96 or 1.92 s of speech, or off
+  --pause 0.4       live: seconds a pause has to last before the final text is prepared
   --whole           live: take the final text from a full pass over the turn
   --steps 24,12,12,100  live, in frames of 80 ms: how many become final at once, how many are heard after them, how often
                     early words come in between, and how far they go back before they start afresh in a pause
@@ -84,6 +86,15 @@ fn options() -> Result<Options> {
             "--wait" => o.wait = true,
             "--steady" => o.steady = true,
             "--whole" => o.steps.whole = true,
+            "--early" => {
+                (o.steps.words, o.steps.peek) = match value()?.as_str() {
+                    "off" => (false, 0),
+                    "1.92" => (true, 24),
+                    "0.96" => (true, 12),
+                    other => return Err(format!("--early {other}: only 0.96, 1.92 or off").into()),
+                };
+            }
+            "--pause" => o.steps.pause = (value()?.parse::<f64>()? * 100.).round() as usize,
             "--steps" => {
                 let numbers = value()?;
                 let numbers: Vec<usize> = numbers
@@ -154,7 +165,8 @@ fn run() -> Result<()> {
         seconds += clip.seconds;
         if o.json {
             let line = serde_json::json!({
-                "file": path, "text": clip.text, "seconds": clip.seconds, "tokens": clip.tokens,
+                "file": path, "text": clip.text, "seconds": clip.seconds, "tokens": clip.tokens, "alarms": clip.alarms.all(),
+                "unheard": clip.alarms.unheard, "too_much": clip.alarms.too_much,
             });
             println!("{line}");
         } else {
@@ -210,10 +222,9 @@ fn live(
         } else if paused && !o.wait {
             prepare(&mut call, session);
         }
-        while !o.json && call.advance(session) {}
-        if o.json
-            && let Some(early) = call.early(session)
-        {
+        let early = o.json && o.steps.words;
+        while !early && call.advance(session) {}
+        if early && let Some(early) = call.early(session) {
             let seconds = (at + packet.len()) as f64 / RATE as f64;
             let line = serde_json::json!({
                 "file": path, "at": seconds, "settled": early.settled, "open": early.open,
@@ -227,22 +238,23 @@ fn live(
         eprintln!(
             "{}: the call held at most {most:.1} MB, {} alarms",
             path.display(),
-            call.alarms
+            call.alarms.all()
         );
     }
     Ok(Transcript {
         text,
         tokens: Vec::new(),
         seconds: wav.len as f64 / RATE as f64,
+        alarms: call.alarms,
     })
 }
 
 /// Prepares the final text in a pause.
 fn prepare(call: &mut Call, session: &mut Session) {
     let never = AtomicBool::new(false);
-    let done = call.job(session).run(session, &never);
+    let done = call.job(session, &never).and_then(|job| job.run(session, &never));
     if done.is_some_and(|done| !call.keep(done))
-        && let Some(done) = call.whole_job(session).run(session, &never)
+        && let Some(done) = call.whole_job(session).and_then(|job| job.run(session, &never))
     {
         call.keep(done);
     }

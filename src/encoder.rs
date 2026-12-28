@@ -302,8 +302,8 @@ impl Encoder {
     /// With a `past`, the features start at encoder frame [`Past::first`], and the result is only for the frames after the
     /// final ones. The first `keep` of these become final too. With `keep` 0 nothing changes.
     ///
-    /// Returns false if `stop` was set before the end. A step with a past always runs to its end, because half a step would
-    /// leave the past half changed.
+    /// Returns false if `stop` was set before the end. A step that makes frames final always runs to its end, because half a
+    /// step would leave the past half changed.
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
@@ -347,7 +347,8 @@ impl Encoder {
             },
         );
         for i in layers.clone() {
-            if past.is_none() && stop.load(Ordering::Relaxed) {
+            let looking = past.as_ref().is_none_or(|(_, keep)| *keep == 0);
+            if looking && stop.load(Ordering::Relaxed) {
                 return false;
             }
             let (k_all, v_all, before) = (&*k, &*v, past.as_ref().map(|(p, _)| &**p));

@@ -125,6 +125,8 @@ pub struct Transcript {
     /// For every piece of at most 35 s: all tokens, with the prompt and the end.
     pub tokens: Vec<Vec<u32>>,
     pub seconds: f64,
+    /// Live: how often a text had to be made again because it had missed something.
+    pub alarms: live::Alarms,
 }
 
 /// For work that nobody will stop.
@@ -156,6 +158,8 @@ struct Piece {
     /// Tokens the decoder has seen.
     seen: usize,
     done: bool,
+    /// It stops at this many tokens at the latest.
+    limit: usize,
 }
 
 impl Piece {
@@ -169,10 +173,11 @@ impl Piece {
                 tokens: Vec::new(),
                 seen: 0,
                 done: true,
+                limit: 0,
             });
         }
         let piece = &mut pieces[i];
-        (piece.seen, piece.done) = (0, true);
+        (piece.seen, piece.done, piece.limit) = (0, true, model.config.max_tokens);
         piece.cache.clear();
         piece
     }
@@ -208,6 +213,7 @@ impl<'a> Session<'a> {
             text: request.join(&texts),
             tokens,
             seconds: wav.len as f64 / audio::RATE as f64,
+            alarms: live::Alarms::default(),
         })
     }
 
@@ -307,8 +313,14 @@ impl<'a> Session<'a> {
     }
 
     /// Goes on writing after `tokens` about encoder frames, which may come in several parts. Returns all tokens and the latest
-    /// frame that one of the new ones looked at most, or nothing if it was stopped.
-    fn answer(&mut self, encoded: &[&[f32]], tokens: Vec<u32>, stop: &AtomicBool) -> Option<(Vec<u32>, usize)> {
+    /// frame that one of the new ones looked at most, or nothing if it was stopped. It writes at most `most` new ones.
+    fn answer(
+        &mut self,
+        encoded: &[&[f32]],
+        tokens: Vec<u32>,
+        most: usize,
+        stop: &AtomicBool,
+    ) -> Option<(Vec<u32>, usize)> {
         let model = self.model;
         let piece = Piece::fresh(&mut self.pieces, 0, model);
         let known: usize = encoded.iter().map(|x| x.len()).sum();
@@ -321,6 +333,7 @@ impl<'a> Session<'a> {
         }
         self.workers[0].start();
         model.decoder.begin(x, memory, &mut self.workers);
+        piece.limit = piece.limit.min(tokens.len().saturating_add(most));
         (piece.memory, piece.tokens, piece.done) = (known..known + size, tokens, false);
         if !self.write(1, stop) {
             return None;
@@ -356,7 +369,7 @@ impl<'a> Session<'a> {
                 p.seen = p.tokens.len();
                 let next = largest(logits) as u32;
                 p.tokens.push(next);
-                p.done = next == config.end_token || p.tokens.len() == config.max_tokens;
+                p.done = next == config.end_token || p.tokens.len() >= p.limit;
             }
         }
     }
