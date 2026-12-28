@@ -33,9 +33,8 @@ pub use bytes::Bytes;
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
 
-// kernels-arm: uncomment here and in `available` once neon.rs has a `BACKEND`.
-// #[cfg(target_arch = "aarch64")]
-// pub mod neon;
+#[cfg(target_arch = "aarch64")]
+pub mod neon;
 
 #[cfg(test)]
 mod tests;
@@ -124,6 +123,8 @@ pub struct Scratch {
     pub(crate) panel: AlignedBuf,
     /// Running f32 sums.
     pub(crate) acc: AlignedBuf,
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) neon: neon::Buffers,
 }
 
 impl Scratch {
@@ -133,6 +134,8 @@ impl Scratch {
             xs: AlignedBuf::new(0),
             panel: AlignedBuf::new(0),
             acc: AlignedBuf::new(0),
+            #[cfg(target_arch = "aarch64")]
+            neon: neon::Buffers::default(),
         }
     }
 }
@@ -184,8 +187,13 @@ pub fn available() -> Vec<&'static Backend> {
     if avx2::supported() {
         v.push(&avx2::BACKEND);
     }
-    // #[cfg(target_arch = "aarch64")]
-    // v.push(&neon::BACKEND);
+    #[cfg(target_arch = "aarch64")]
+    {
+        v.push(&neon::BACKEND);
+        if neon::matrix_supported() {
+            v.push(&neon::MATRIX_BACKEND);
+        }
+    }
     v.push(&scalar::BACKEND);
     v
 }
