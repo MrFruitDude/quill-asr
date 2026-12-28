@@ -36,6 +36,8 @@ keep = {"att q,k,v": KINDS["att q,k,v"], "att out, conv, sub": SMALL, "ff out": 
         "enc 12-17": r"^encoder\.layers\.1[2-7]\.", "enc 18-23": LAST,
         "dec cross": "cross_attention", "dec self": r"_decoder.*self_attention", "dec ffn": r"_decoder.*ffn", "embedding": "embedding"}
 lang = [t for t in texts if "enc 18-23" not in t["name"]] + [mix(f"all4, 8: {k}", [r, W8], [ALL, G4]) for k, r in keep.items()]
-for n, p in (("sens", sens), ("texts", texts), ("lang", lang)):
+# the decision: these four on `practice`, in this order
+practice = [mix("all4", [ALL, G4]), mix("all5", [ALL, G5]), mix("w8"), mix("enc5 dec4", [E, G5], [ALL, G4])]
+for n, p in (("sens", sens), ("texts", texts), ("lang", lang), ("practice", practice)):
     json.dump(p, open(f"{sys.argv[1]}/{n}.json", "w"), indent=1)
     print(n, len(p))
