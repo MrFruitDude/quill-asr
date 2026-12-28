@@ -1,0 +1,64 @@
+# The weights file
+
+One file holds a whole model: sizes, tokens and all weights. It comes with one of two contents:
+
+- **portable**: whole numbers and scales in plain row order, the same for every CPU. `tools/quantize/convert.py` writes it.
+- **packed**: the same numbers in the order one CPU family wants. `quill pack` writes it from a portable file, once per machine.
+
+Only a packed file is run. It is mapped into memory and used in place, so its pages are shared between processes and can be dropped by
+the system. Packing at every start would put all weights into private memory instead. Packing never rounds: it only moves numbers.
+
+## Container
+
+All numbers are little-endian. Offsets count from the start of the file. Every tensor starts at a multiple of 64; gaps are zero.
+
+```
+0..8     "QUILL\0\0\x01"        the last byte is the version
+8..16    length of the header in bytes, u64
+16..     header, JSON in UTF-8
+...      tensors
+```
+
+```json
+{"layout": "portable",
+ "config": {},
+ "special": 255,
+ "source": {"model": "CohereLabs/cohere-transcribe-2.0-nano", "sha256": "...", "mix": "name of the mix"},
+ "tensors": {
+   "enc.0.ff1.in":      {"type": "Q4", "rows": 4608, "cols": 768, "group": 64, "offset": 0, "length": 0,
+                         "scales": {"type": "f16", "offset": 0, "length": 0}},
+   "enc.0.ff1.in.bias": {"type": "f32", "offset": 0, "length": 0},
+   "vocab.text":        {"type": "bytes", "offset": 0, "length": 0},
+   "vocab.ends":        {"type": "u32", "offset": 0, "length": 0}}}
+```
+
+- `layout` is `portable`, or what `Packed::layout()` returns on the CPU the file was packed for. A reader refuses any other packed layout.
+- `config` is the model's published `config.json`, unchanged.
+- `special`: tokens below this number are never printed.
+- `vocab.text` is every token's piece, one after the other, in UTF-8. `vocab.ends` holds the end of each piece in it.
+- The timestamp heads are left out. A reader must ignore tensors it does not know, so they can be added later.
+
+## Matrices, portable
+
+A matrix is `rows` (outputs) x `cols` (inputs), row by row. `weight[r][c] = code[r][c] * scale[r][c / group]`.
+
+| Type | Codes | Bytes |
+|---|---|---|
+| `Q8` | i8, -127 to 127 | `rows * cols` |
+| `Q4` | -8 to 7, two's complement, two per byte: the even column in the low half, the next one in the high half | `rows * cols / 2` |
+| `F32` | the weights themselves, no `scales` and no `group` | `rows * cols * 4` |
+
+- `group` inputs share one scale. It is 32, 64 or 128, or equal to `cols` (one scale per row). It divides `cols`.
+- `scales` holds `rows * (cols / group)` values, row by row, as `f32` or `f16`. **Scales can be negative**: the largest weight of a group
+  may then sit on -8. A kernel must not assume a sign.
+- `Q4` never has -8 forbidden and has no zero point.
+
+## Which tensors
+
+They are the engine's matrices, not the checkpoint's: see the table at the top of `src/weights.rs`. In short, matrices that read the same input
+are stacked, the half of the feed-forward step is folded into its output matrix, the bridge is folded into `dec.N.cross.memory`, the BatchNorm
+into `enc.N.conv.depth`, and the columns of `sub.out` are in (frequency, channel) order.
+
+`dec.output` is also the token embedding. The file holds it once: the embedding of token `t` is row `t` of `dec.output`, times its scales.
+
+`sub.conv` (9 inputs) is `F32`. All vectors are `f32`.
