@@ -1,4 +1,4 @@
-"""Fit 4-bit weights to calibration audio: fit.py MODEL_DIR AUDIO_META OUT_DIR [--blocks 32,64,128] [--budget SECONDS]
+"""Fit 4-bit weights to calibration audio: fit.py MODEL_DIR AUDIO_META OUT_DIR [--blocks 32,64,128]
 
 For every matrix the inputs' second moments H = sum x x^T are collected over the calibration clips (f32 model, inputs
 rounded to 8 bits as in the kernels). Then two fits, neither of which trains anything:
@@ -18,6 +18,7 @@ import torch  # noqa: E402
 from tok import Tok  # noqa: E402
 
 import qsim  # noqa: E402
+import turn  # noqa: E402
 
 T0 = time.time()
 
@@ -111,7 +112,6 @@ def fitted(q, s):
 def main():
     model_dir, meta, out = sys.argv[1:4]
     blocks = [int(b) for b in opt("--blocks", "32,64,128").split(",")]
-    budget = float(opt("--budget", "1500"))
     dev = "mps" if torch.backends.mps.is_available() else "cpu"
     tok = Tok(f"{model_dir}/tokenizer.json")
     m = qsim.Model(f"{model_dir}/model.safetensors", dev)
@@ -141,9 +141,7 @@ def main():
         part = [k for k in part if not all(n in done for n in groups[k])]
         if not part:
             continue
-        if time.time() - T0 > budget:
-            print("time budget used up; run again to go on")
-            break
+        turn.check(60)
         H, mean, cnt = {}, {}, {}
 
         def hook(n, x):
@@ -170,10 +168,13 @@ def main():
                 m.logits(m.decode(p + ref[c["name"]], cr)[len(p) - 1:])
         m.hook = None
         if need_dec:
-            json.dump(ref, open(ref_path, "w"))
+            json.dump(ref, open(ref_path + ".tmp", "w"))
+            os.replace(ref_path + ".tmp", ref_path)
+        turn.memory(torch, "with the moments")
         print(f"moments of {len(part)} inputs, {time.time() - t:.0f} s, {cnt[part[0]]} vectors", flush=True)
         t = time.time()
         for k in part:
+            turn.check(10)
             h = H.pop(k).cpu() / cnt[k]
             mu = mean.pop(k).cpu() / cnt[k]
             im = h.diagonal().clone()
@@ -182,10 +183,11 @@ def main():
             hd.diagonal().add_(0.01 * float(h.diagonal().mean()))
             u = torch.linalg.cholesky(torch.cholesky_inverse(torch.linalg.cholesky(hd)), upper=True).float()
             for n in groups[k]:
+                if n in done:
+                    continue
                 w = m.raw(n)
                 base = float(((w @ h) * w).sum())
                 rec = dict(matrix=n, rows=w.shape[0], cols=w.shape[1], vectors=cnt[k])
-                biases = {}
                 for b in blocks:
                     if w.shape[1] % b:
                         continue
@@ -195,15 +197,15 @@ def main():
                         rec[f"{method}-b{b}"] = float(((d @ h) * d).sum()) / base
                         if method == "gptq":
                             os.makedirs(f"{out}/gptq-b{b}", exist_ok=True)
-                            torch.save(pack(q, s), f"{out}/gptq-b{b}/{n}.pt")
+                            turn.save(torch, pack(q, s), f"{out}/gptq-b{b}/{n}.pt")
                             if n in m.bias:
-                                torch.save(d @ mu, f"{out}/gptq-b{b}/{n}.bias.pt")
+                                turn.save(torch, d @ mu, f"{out}/gptq-b{b}/{n}.bias.pt")
                                 e2 = d @ mu
                                 rec[f"gptq-b{b}-bias"] = (float(((d @ h) * d).sum()) - float((e2 * e2).sum())) / base
                 q8 = qsim.quant_w(w, 8, 0)
                 rec["w8"] = float((((w - q8) @ h) * (w - q8)).sum()) / base
-                with open(log, "a") as f:
-                    f.write(json.dumps(rec) + "\n")
+                turn.append(log, [rec])
+                done.add(n)
         fit_s += time.time() - t
         print(f"fitted {sum(len(groups[k]) for k in part)} matrices, {time.time() - t:.0f} s; total {time.time() - T0:.0f} s",
               flush=True)
