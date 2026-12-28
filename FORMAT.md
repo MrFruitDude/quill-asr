@@ -51,7 +51,7 @@ A matrix is `rows` (outputs) x `cols` (inputs), row by row. `weight[r][c] = code
 - `group` inputs share one scale. It is 32, 64 or 128, or equal to `cols` (one scale per row). It divides `cols`.
 - `scales` holds `rows * (cols / group)` values, row by row, as `f32` or `f16`. **Scales can be negative**: the largest weight of a group
   may then sit on -8. A kernel must not assume a sign.
-- `Q4` never has -8 forbidden and has no zero point.
+- There are no zero points.
 
 ## Which tensors
 
