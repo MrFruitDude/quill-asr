@@ -185,14 +185,25 @@ impl Choice {
     }
 }
 
-/// Copies the first values of a panel's results. Nearly always that is all of them, and a fixed length is much faster.
+/// Copies the first values of a panel's results. Nearly always that is all of them. Written with slices, the compiler joins both
+/// cases to one call of memcpy, eight times for every tile, and that took longer than a short product.
 #[inline(always)]
 fn put<const N: usize>(to: &mut [f32], from: &[f32; N]) {
-    if let Ok(to) = <&mut [f32; N]>::try_from(&mut *to) {
-        *to = *from;
+    const { assert!(N.is_multiple_of(4)) };
+    if to.len() == N {
+        for (to, from) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
+            // SAFETY: NEON is part of every 64-bit ARM target, and both arrays hold 4 values.
+            unsafe { vst1q_f32(to.as_mut_ptr(), vld1q_f32(from.as_ptr())) };
+        }
     } else {
-        to.copy_from_slice(&from[..to.len()]);
+        put_some(to, from);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn put_some(to: &mut [f32], from: &[f32]) {
+    to.copy_from_slice(&from[..to.len()]);
 }
 
 /// Shares `left` rows out evenly over as few tiles as they need, because small tiles are slow: 9 rows are 5 and 4, not 8 and 1.

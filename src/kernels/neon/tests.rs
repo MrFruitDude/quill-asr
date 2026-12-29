@@ -223,7 +223,7 @@ fn neon_exponentials_keep_their_bits() {
                 four(vmulq_f32(low, plain_sigmoid(all))),
                 "silu of {x}"
             );
-            if x <= 0. && x >= EXP_LOW {
+            if (EXP_LOW..=0.).contains(&x) {
                 assert_eq!(four(exp4_or_tiny(all)), four(exp4_below_zero(all)), "e^{x}");
             }
         }
