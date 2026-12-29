@@ -1,0 +1,10 @@
+diff --git a/src/chunk.rs b/src/chunk.rs
+index fb5e44b..72fee39 100644
+--- a/src/chunk.rs
++++ b/src/chunk.rs
+@@ -1,4 +1,4 @@
+-//! Audio over 35 s is cut at a quiet place in the last 5 s of every 35 s.
++//! Audio over 35 s is cut at a quiet place in the last 5 s of every 35 s. (Same code.)
+ use crate::audio::RATE;
+ 
+ pub const LONGEST: usize = 35 * RATE;
