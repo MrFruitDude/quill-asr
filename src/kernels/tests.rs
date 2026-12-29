@@ -751,19 +751,22 @@ fn attention_matches_its_definition() {
             let mut packed = vec![f32::NAN; (b.attention_len)(t, head)];
             b.attention_pack(&k, sk, &v, sv, t, head, &mut packed);
 
-            let (mut q, mut seen) = (start.clone(), vec![1.0; t]);
+            // The weights of the last row, of a few, or of all.
+            let rows = [1, 1 + rng.below(12), n][case % 3].clamp(1, n.max(1));
+            let (mut q, mut seen) = (start.clone(), vec![1.0; rows * t]);
             b.attention(&packed, t, head, &mut q, sq, n, Some(&mut seen), &mut s);
             let what = format!("{} t={t} head={head} n={n}", b.name);
             let limit = attention_limit(b, head);
             let worst = &mut worst[usize::from(limit > 1e-3)];
-            let mut last = vec![0.0f64; t];
+            let mut weights = vec![0.0f64; rows.saturating_sub(n) * t];
             for (q, start) in q.chunks(sq).zip(start.chunks(sq)) {
                 let scores: Vec<f64> = (0..t)
                     .map(|i| (0..head).map(|d| start[d] as f64 * k[i * sk + d] as f64).sum())
                     .collect();
                 let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 let sum: f64 = scores.iter().map(|x| (x - top).exp()).sum();
-                last = scores.iter().map(|x| (x - top).exp() / sum).collect();
+                weights.extend(scores.iter().map(|x| (x - top).exp() / sum));
+                let last = &weights[weights.len() - t..];
                 for d in 0..head {
                     let want: f64 = (0..t).map(|i| last[i] * v[i * sv + d] as f64).sum();
                     let error = (q[d] as f64 - want).abs();
@@ -772,7 +775,7 @@ fn attention_matches_its_definition() {
                 }
                 assert_eq!(q[head..], start[head..], "{what}: wrote beside the head");
             }
-            for (got, want) in seen.iter().zip(&last) {
+            for (got, want) in seen.iter().zip(&weights[weights.len() - seen.len()..]) {
                 assert!(
                     (*got as f64 - 1.0 - want).abs() < limit,
                     "{what}: seen {got}, not 1 + {want}"

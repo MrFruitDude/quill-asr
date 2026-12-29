@@ -862,16 +862,16 @@ fn around(r: usize, length: usize) -> Range<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::kernels::Format;
     use crate::tokenizer::Tokenizer;
 
     /// A small network with random weights.
-    struct Random(Config);
+    pub(crate) struct Random(pub Config, pub Format);
 
     impl Random {
-        fn new() -> Random {
+        pub(crate) fn new() -> Random {
             let size = Stack {
                 layers: 3,
                 width: 16,
@@ -881,7 +881,7 @@ mod tests {
                 head: 8,
                 theta: 1e4,
             };
-            Random(Config {
+            let config = Config {
                 mels: 16,
                 sub_channels: 4,
                 encoder: size.clone(),
@@ -890,10 +890,11 @@ mod tests {
                 end_token: 3,
                 max_tokens: 16,
                 eps: 1e-9,
-            })
+            };
+            Random(config, Format::F32)
         }
 
-        fn numbers(name: &str, count: usize) -> Vec<f32> {
+        pub(crate) fn numbers(name: &str, count: usize) -> Vec<f32> {
             let mut seed = name
                 .bytes()
                 .fold(7u32, |s, b| s.wrapping_mul(31).wrapping_add(b.into()));
@@ -920,7 +921,7 @@ mod tests {
 
         fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed> {
             let w = Random::numbers(name, rows * cols);
-            Ok(Packed::from_f32(&w, rows, cols, Format::F32))
+            Ok(Packed::from_f32(&w, rows, cols, self.1))
         }
 
         fn vector(&self, name: &str, len: usize) -> Result<Bytes> {

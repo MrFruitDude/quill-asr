@@ -44,6 +44,7 @@ pub mod neon;
 mod tests;
 
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
@@ -741,7 +742,8 @@ pub fn attention_pack(
 }
 
 /// q = softmax(q * k^T) * v for n rows, in place. A row does not depend on the other rows of the call.
-/// `seen` (t values) gets the softmax weights of the last row added. No rows change nothing; with t = 0 the result is zero.
+/// `seen` (t values for each of the last rows, one row or more) gets their softmax weights added. No rows change nothing; with
+/// t = 0 the result is zero.
 /// Backends agree within a few units in the last place of the softmax, not bit for bit.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
@@ -805,8 +807,9 @@ impl Backend {
             "packed is not attention_len long"
         );
         assert!(
-            seen.as_ref().is_none_or(|s| s.len() == t),
-            "seen is not one value per frame"
+            seen.as_ref()
+                .is_none_or(|s| s.len() <= n.max(1) * t && (t == 0 || s.len().is_multiple_of(t))),
+            "seen is not one value per frame for some of the rows"
         );
         if n > 0 {
             assert!(
@@ -818,9 +821,17 @@ impl Backend {
     }
 }
 
+/// `seen` holds the last rows of all scores, and `scores` a block of them that `after` more follow (all counted in values). Where
+/// the block goes in `seen`, and which part of it. Both are empty if the block comes too early.
+pub(crate) fn last_rows(seen: usize, scores: usize, after: usize) -> (Range<usize>, Range<usize>) {
+    let end = seen.saturating_sub(after);
+    let len = end.min(scores);
+    (end - len..end, scores - len..scores)
+}
+
 /// Attention made of a backend's own product and softmax: turned keys, then the values.
 pub(crate) mod portable {
-    use super::{Backend, Scratch};
+    use super::{Backend, Scratch, last_rows};
 
     const BLOCK: usize = 32;
 
@@ -864,10 +875,9 @@ pub(crate) mod portable {
             let (q, scores) = (&mut q[first * q_stride..], &mut scores[..m * t]);
             backend.gemm_f32(m, t, head, q, q_stride, keys, t, scores, t, s);
             backend.softmax_rows(scores, t);
-            if first + m == n
-                && let Some(seen) = &mut seen
-            {
-                backend.add_scaled(seen, &scores[(m - 1) * t..], 1.0);
+            if let Some(seen) = &mut seen {
+                let (to, from) = last_rows(seen.len(), scores.len(), (n - first - m) * t);
+                backend.add_scaled(&mut seen[to], &scores[from], 1.0);
             }
             backend.gemm_f32(m, head, t, scores, t, values, head, q, q_stride, s);
         }
