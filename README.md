@@ -4,24 +4,25 @@ Speech to text on a plain CPU, written in Rust. Quill runs the open model [Coher
 
 No GPU, Python, BLAS or ONNX Runtime is needed to run it. The inner loops are Rust and a little assembly for AVX2 (Intel, AMD) and NEON (ARM, Apple).
 
-**Early work.** Finished recordings work well. Live mode works, but does not reach its accuracy goal yet. There is no release and no ready-made 4-bit weights file. Options and file formats can still change.
+**Early work.** Finished recordings and live calls work. It is tested on Linux (x86-64 and ARM) and on macOS with Apple silicon, not on Windows. There is no release and no ready-made 4-bit weights file. Options and file formats can still change.
 
 Quill is an independent project. It is not made or endorsed by Cohere.
 
 ## Where it stands
 
-Our own measurements from 28 December 2026, one thread, 4-bit weights. The Apple row comes from a benchmark of the whole program. The Intel row is the program's own timing on a busy machine and still has to be confirmed that way.
+Our own measurements, one thread, 4-bit weights.
 
-| 25 s recording | Speed, times real time | Peak memory, model included |
-|---|---:|---:|
-| Intel i5-8400 (AVX2, 2017) | 16.3 | 241 MB |
-| Apple M1 | 23.9 | 250 MB |
+| 25 s recording | Benchmark of commit 3e5132a | | Since then, side by side |
+|---|---:|---:|---:|
+| | Speed, times real time | Peak memory, model included | Processor time |
+| Intel i5-8400 (AVX2, 2017) | 16.3 | 253 MB | 11% less |
+| Apple M1 | 23.9 | 250 MB | 15% less |
 
-Speed is seconds of audio per second of processor time. Only about 20 MB of the memory belongs to one process. The rest is the weights file, which several processes share.
+Speed is seconds of audio per second of processor time. Only about 17 MB of the memory belongs to one process. The rest is the weights file, which several processes share. The current version has not been through the whole benchmark yet. On ARM servers with `smmla` it takes 31 to 36% less processor time than commit 3e5132a.
 
-**Accuracy.** On 496 public clips (one hour of meetings, calls, speeches and read sentences in English, French and Spanish) word error is 4.0% with 4-bit weights and 3.95% with the original at full precision. We used these clips while building Quill, so they are not an independent test. That one is still to come.
+**Accuracy.** On 1,090 public clips that nobody had used before (two hours of meetings, calls, speeches and read sentences in English, French and Spanish) word error is 4.78% with 4-bit weights and 4.87% with the original at full precision. The difference is within chance (-0.24 to +0.05 points). This was one run with commit 3e5132a on an Apple M1. Later versions wrote the same words on all 496 of our practice clips.
 
-**Live mode.** On the same clips with a short pause around each one, the final texts have 4.3% word error. The original has 4.1% on the same sound. The processor time of a live call has not been measured at the speed of speech yet.
+**Live calls.** On the same new clips, with a short pause around each one, the final texts have 5.23% word error. The original has 5.20% on the same sound; pauses make it worse too. A call that also shows early words took about 20% of an i5-8400 core with commit 3e5132a, half of that without early words. Since then the version with early words takes 24% less processor time, measured faster than the speed of speech. A word first appears after 1.2 s in the middle.
 
 ## Try it
 
