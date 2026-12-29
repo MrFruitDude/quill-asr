@@ -147,8 +147,11 @@ fn options() -> Result<Options> {
 }
 
 fn run() -> Result<()> {
-    quill::kernels::return_large_blocks();
     let o = options()?;
+    // Live calls ask for the same blocks all the time, and getting them anew from the system costs them time.
+    if !o.live {
+        quill::kernels::return_large_blocks();
+    }
     if let Some(file) = &o.pack {
         return Model::pack(&o.model, o.format, file);
     }
