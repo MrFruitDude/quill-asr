@@ -41,6 +41,10 @@ const _: () = assert!(LANE_MAX as i32 * 127 <= i16::MAX as i32);
 // One scale per block and output.
 const _: () = assert!(w_group(Format::Q4) == X_BLOCK);
 
+/// From this many rows on [`feed_forward`] is worth it. With 8 rows it was 7% slower than its three parts on a Zen 4, with 12 as fast.
+const JOIN_FROM: usize = 12;
+const _: () = assert!(JOIN_FROM >= UNPACK_FROM);
+
 /// Hidden units between two roundings in [`feed_forward`]: whole panels and whole blocks.
 const UNITS: usize = 384;
 const _: () = assert!(UNITS.is_multiple_of(NR) && UNITS.is_multiple_of(X_BLOCK));
@@ -440,6 +444,12 @@ pub(super) unsafe fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]
     }
 }
 
+/// See `kernels::joins`.
+pub(super) fn joins([input, output]: [&Packed; 2], n: usize) -> bool {
+    let q4 = input.format() == Format::Q4 && output.format() == Format::Q4;
+    q4 && n >= JOIN_FROM && output.cols().is_multiple_of(UNITS)
+}
+
 /// See `kernels::feed_forward`.
 #[target_feature(enable = "avx2,fma")]
 pub(super) unsafe fn feed_forward(
@@ -449,12 +459,8 @@ pub(super) unsafe fn feed_forward(
     bias: [Option<&[f32]>; 2],
     y: &mut [f32],
     s: &mut Scratch,
-) -> bool {
+) {
     let inner = output.cols();
-    let q4 = input.format() == Format::Q4 && output.format() == Format::Q4;
-    if !q4 || n < UNPACK_FROM || !inner.is_multiple_of(UNITS) {
-        return false;
-    }
     let (first, second) = (Matrix::new(input), Matrix::new(output));
     let (before, blocks) = (first.layout.blocks, first.layout.blocks + second.layout.blocks);
     let into_first = Rows {
@@ -472,7 +478,7 @@ pub(super) unsafe fn feed_forward(
     };
     let (half, calls) = (inner / NR, n.div_ceil(4));
     // SAFETY: the buffers were just reserved for these sizes, on 64-byte boundaries, of which every part is a multiple of 32
-    // bytes; `kernels::feed_forward` checked x, y and that `input` has 2 * inner outputs, so all its panels are full.
+    // bytes; `kernels::feed_forward` checked x, y, `joins` and that `input` has 2 * inner outputs, so all its panels are full.
     unsafe {
         into_first.fill(x, input.cols());
         for p in 0..half {
@@ -501,5 +507,4 @@ pub(super) unsafe fn feed_forward(
         }
         product(&second, into_second, bias[1], y, space);
     }
-    true
 }

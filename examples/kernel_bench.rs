@@ -145,7 +145,7 @@ fn mapped(b: &Bench) {
 fn feed_forward(b: &Bench) {
     let (width, inner) = (768, 2304);
     let name = |n: usize, how: &str| format!("Q4 feed-forward {width} n={n} {how}");
-    let ns = [8, 12, 32, 48, 64];
+    let ns = [12, 16, 32, 48, 64];
     if !ns
         .iter()
         .any(|n| b.wants(&name(*n, "apart")) || b.wants(&name(*n, "together")))
@@ -172,7 +172,7 @@ fn feed_forward(b: &Bench) {
         });
         // together: begin
         let [input, output] = &pool[0];
-        if k::feed_forward([input, output], &x, n, [None; 2], &mut y, &mut s) {
+        if k::joins([input, output], n) {
             b.run(&name(n, "together"), units, |i| {
                 let [input, output] = &pool[i % layers];
                 k::feed_forward([input, output], &x, n, [None; 2], &mut y, &mut s);

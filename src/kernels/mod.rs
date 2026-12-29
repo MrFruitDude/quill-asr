@@ -190,8 +190,9 @@ pub struct Backend {
     pub rms_norm: fn(x: &[f32], weight: &[f32], eps: f32, y: &mut [f32]),
     pub add_scaled: fn(y: &mut [f32], x: &[f32], scale: f32),
     pub rotate: fn(x: &mut [f32], cos: &[f32], sin: &[f32]),
-    /// [`feed_forward`], or `None`. It returns false for matrices it has no fast way for.
-    pub feed_forward: Option<fn([&Packed; 2], &[f32], usize, [Option<&[f32]>; 2], &mut [f32], &mut Scratch) -> bool>,
+    /// See [`joins`] and [`feed_forward`]. A backend without that shortcut says no to everything.
+    pub joins: fn([&Packed; 2], n: usize) -> bool,
+    pub feed_forward: Option<fn([&Packed; 2], &[f32], usize, [Option<&[f32]>; 2], &mut [f32], &mut Scratch)>,
     pub exp: fn(x: &mut [f32]),
     pub log: fn(x: &mut [f32]),
     pub f32_to_f16: fn(from: &[f32], to: &mut [u16]),
@@ -515,9 +516,17 @@ pub fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f3
     (w.backend.matmul)(w, x, n, bias, y, scratch)
 }
 
-/// A whole feed-forward step, y = out(silu(gate) * up), where gate and up are the first and the second half of what `input` makes
-/// of x. The same bits as [`matmul`], [`swiglu`] and [`matmul`], but nothing in between is ever written to memory as a whole.
-/// Returns false, with y untouched, where the CPU or these matrices have no such shortcut.
+/// Whether [`feed_forward`] can take these matrices (into the hidden units, and out of them) with `n` rows.
+pub fn joins([input, output]: [&Packed; 2], n: usize) -> bool {
+    std::ptr::eq(input.backend, output.backend)
+        && input.rows == 2 * output.cols
+        && input.backend.feed_forward.is_some()
+        && (input.backend.joins)([input, output], n)
+}
+
+/// A whole feed-forward step, y = out(silu(gate) * up), where gate and up are the first and the second half of what `input`
+/// makes of x. The same bits as [`matmul`], [`swiglu`] and [`matmul`], but nothing in between is ever written to memory as a
+/// whole. Only where [`joins`] says yes.
 pub fn feed_forward(
     [input, output]: [&Packed; 2],
     x: &[f32],
@@ -525,20 +534,15 @@ pub fn feed_forward(
     bias: [Option<&[f32]>; 2],
     y: &mut [f32],
     scratch: &mut Scratch,
-) -> bool {
+) {
+    assert!(joins([input, output], n), "no shortcut for these matrices");
     assert_eq!(x.len(), n * input.cols, "x is not n x cols");
     assert_eq!(y.len(), n * output.rows, "y is not n x rows");
-    assert_eq!(
-        input.rows,
-        2 * output.cols,
-        "input does not make gates and values for output"
-    );
     for (b, w) in bias.iter().zip([input, output]) {
         assert!(b.is_none_or(|b| b.len() == w.rows), "bias is not one value per output");
     }
-    match input.backend.feed_forward {
-        Some(f) if n > 0 && std::ptr::eq(input.backend, output.backend) => f([input, output], x, n, bias, y, scratch),
-        _ => false,
+    if let Some(f) = input.backend.feed_forward {
+        f([input, output], x, n, bias, y, scratch);
     }
 }
 

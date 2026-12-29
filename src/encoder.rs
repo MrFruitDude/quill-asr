@@ -84,15 +84,18 @@ impl FeedForward {
     pub fn add(&self, x: &mut [f32], eps: f32, space: &mut Vec<f32>, scratch: &mut Scratch) {
         let (width, inner) = (self.output.weight.rows(), self.output.weight.cols());
         let n = x.len() / width;
-        let (h, y) = room(space, 2 * n * width).split_at_mut(n * width);
-        kernels::rms_norm(x, self.norm.as_f32(), eps, h);
         let both = [&self.input, &self.output];
-        let bias = both.map(|m| m.bias.as_ref().map(Bytes::as_f32));
-        if kernels::feed_forward(both.map(|m| &m.weight), h, n, bias, y, scratch) {
-            return kernels::add_scaled(x, y, 1.);
+        let weights = both.map(|m| &m.weight);
+        let joined = kernels::joins(weights, n);
+        // All of it at once: growing later could lose `h`.
+        let space = room(space, n * (width + if joined { width } else { 3 * inner }));
+        let (h, space) = space.split_at_mut(n * width);
+        kernels::rms_norm(x, self.norm.as_f32(), eps, h);
+        if joined {
+            let bias = both.map(|m| m.bias.as_ref().map(Bytes::as_f32));
+            kernels::feed_forward(weights, h, n, bias, space, scratch);
+            return kernels::add_scaled(x, space, 1.);
         }
-        // Growing keeps `h`, which is at the start.
-        let (h, space) = room(space, n * (width + 3 * inner)).split_at_mut(n * width);
         let (both, y) = space.split_at_mut(2 * n * inner);
         self.input.run(h, both, scratch);
         self.activate(both, y);
