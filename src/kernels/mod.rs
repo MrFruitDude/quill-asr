@@ -509,6 +509,11 @@ impl Packed {
         Packed::new(backend, rows, cols, format, data)
     }
 
+    /// A matrix with nothing in it, for somebody who only writes the weights down.
+    pub fn none() -> Packed {
+        Packed::new(best(), 0, 0, Format::F32, Bytes::from_slice(&[]))
+    }
+
     /// Weights that were packed earlier with the same [`Packed::layout`], used in place from a memory-mapped file.
     /// They must start on a 64-byte boundary.
     pub fn from_bytes(data: Bytes, rows: usize, cols: usize, format: Format) -> Result<Packed, String> {

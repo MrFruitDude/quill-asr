@@ -113,9 +113,11 @@ fn matmul_matches_scalar_bit_for_bit() {
                     5 => (16, 2304),
                     6 => (40, 3072),
                     7 => (17, 4096),
+                    8 => (56, 1280),
+                    9 => (32, 3840),
                     _ => (1 + rng.below(80), 1 + rng.below(700)),
                 };
-                let n = if case < 8 { 9 } else { rng.below(45) };
+                let n = if case < 10 { 9 } else { rng.below(45) };
                 let w = rng.normals(rows * cols, 0.02);
                 let q = Packed::from_f32_with(b, &w, rows, cols, format);
                 let r = Packed::from_f32_with(&scalar::BACKEND, &w, rows, cols, format);
@@ -141,6 +143,8 @@ fn few_rows_match_scalar_bit_for_bit() {
             (56, 1024),
             (50, 1500),
             (31, 3072),
+            (40, 1280),
+            (25, 3840),
         ] {
             for format in [Format::F32, Format::Q8, Format::Q4] {
                 let w = rng.normals(rows * cols, 0.02);
@@ -287,10 +291,10 @@ fn feed_forward_in_one_pass_changes_no_bit() {
     let mut rng = Rng(13);
     let mut s = Scratch::new();
     for b in others() {
-        for case in 0..32 {
-            let (width, inner) = [(128, 384), (50, 768), (300, 384), (768, 2304)][case % 4];
+        for case in 0..40 {
+            let (width, inner) = [(128, 384), (50, 768), (300, 384), (768, 2304), (1280, 3840)][case % 5];
             // The encoder sends 64 rows at once, and up to 80 at the end of a clip.
-            let n = [32, 64, 80].get(case / 4).copied().unwrap_or_else(|| 1 + rng.below(80));
+            let n = [32, 64, 80].get(case / 5).copied().unwrap_or_else(|| 1 + rng.below(80));
             let format = if case == 13 { Format::Q8 } else { Format::Q4 };
             let mut matrix = |rows: usize, cols: usize| {
                 let mut w = rng.normals(rows * cols, 0.05);
@@ -480,6 +484,7 @@ fn depthwise_matches_scalar_bit_for_bit() {
                 1 => (1, 768),
                 2 => (3, 768),
                 3 => (437, 768),
+                4 => (125, 1280),
                 _ => (rng.below(30), 1 + rng.below(100)),
             };
             let (x, k, bias) = (rng.normals(t * ch, 1.0), rng.normals(9 * ch, 1.0), rng.normals(ch, 1.0));
@@ -788,6 +793,7 @@ fn attention_matches_its_definition() {
                 2 => (438, 96, 33),
                 3 => (317, 128, 1),
                 4 => (161, 96, 64),
+                5 => (438, 160, 33),
                 _ => (1 + rng.below(90), 1 + rng.below(130), rng.below(70)),
             };
             let (sk, sv, sq) = (head + rng.below(5), head + rng.below(5), head + rng.below(5));
@@ -849,7 +855,16 @@ fn attention_matches_its_definition() {
 fn attention_can_be_prepared_in_parts() {
     let mut rng = Rng(15);
     for b in attention_backends() {
-        for (t, head) in [(1, 96), (16, 128), (31, 96), (33, 20), (90, 5), (318, 128), (438, 96)] {
+        for (t, head) in [
+            (1, 96),
+            (16, 128),
+            (31, 96),
+            (33, 20),
+            (90, 5),
+            (318, 128),
+            (438, 96),
+            (437, 160),
+        ] {
             let (sk, sv) = (head + rng.below(5), head + rng.below(5));
             let (k, v) = (rng.normals(t * sk, 1.0), rng.normals(t * sv, 1.0));
             let mut whole = vec![f32::NAN; (b.attention_len)(t, head)];
@@ -874,7 +889,14 @@ fn attention_with_nearly_all_weight_on_few_frames() {
     let mut rng = Rng(14);
     let mut s = Scratch::new();
     for b in attention_backends() {
-        for (t, head, n) in [(438, 128, 7), (40, 96, 25), (17, 20, 30), (1, 96, 2), (16, 16, 4)] {
+        for (t, head, n) in [
+            (438, 128, 7),
+            (437, 160, 64),
+            (40, 96, 25),
+            (17, 20, 30),
+            (1, 96, 2),
+            (16, 16, 4),
+        ] {
             let k = rng.normals(t * head, 4.0);
             let v = rng.normals(t * head, 1.0);
             let start = rng.normals(n * head, 1.0);
@@ -952,6 +974,7 @@ fn wider_backends_give_the_bits_of_avx2() {
             let (t, head, n) = match case {
                 0 => (438, 96, 32),
                 1 => (317, 128, 1),
+                2 => (437, 160, 32),
                 _ => (1 + rng.below(200), 1 + rng.below(130), 1 + rng.below(40)),
             };
             let k = rng.normals(t * head, [0.2, 4.0][case % 2]);
