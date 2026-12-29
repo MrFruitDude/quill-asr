@@ -18,9 +18,10 @@
 //! Everything inside a block of inputs is integer, as the module text asks, so results equal `scalar`'s.
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
-use super::{Backend, Format, Packed, Quantized, Scratch, X_BLOCK, w_group};
+use super::{Backend, Format, PACK_FRAMES, Packed, Quantized, Scratch, X_BLOCK, w_group};
 use std::arch::aarch64::*;
 use std::arch::is_aarch64_feature_detected;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 /// Outputs per panel.
@@ -1150,11 +1151,20 @@ fn attention_len(t: usize, head: usize) -> usize {
     attention_len_as(t, head, half_attention(head))
 }
 
-fn attention_pack(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]) {
+fn attention_pack(
+    k: &[f32],
+    k_stride: usize,
+    v: &[f32],
+    v_stride: usize,
+    part: Range<usize>,
+    t: usize,
+    head: usize,
+    packed: &mut [f32],
+) {
     if half_attention(head) {
-        pack_half(k, k_stride, v, v_stride, t, head, packed);
+        pack_half(k, k_stride, v, v_stride, part, t, head, packed);
     } else {
-        pack_full(k, k_stride, v, v_stride, t, head, packed);
+        pack_full(k, k_stride, v, v_stride, part, t, head, packed);
     }
 }
 
@@ -1181,15 +1191,32 @@ fn attention_len_as(t: usize, head: usize, half: bool) -> usize {
     }
 }
 
-fn pack_full(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]) {
+const _: () = assert!(PACK_FRAMES.is_multiple_of(WIDE), "a part has whole panels");
+
+fn pack_full(
+    k: &[f32],
+    k_stride: usize,
+    v: &[f32],
+    v_stride: usize,
+    part: Range<usize>,
+    t: usize,
+    head: usize,
+    packed: &mut [f32],
+) {
     assert_eq!(packed.len(), attention_len_as(t, head, false));
-    if t == 0 || head == 0 {
+    if part.is_empty() || head == 0 {
         return;
     }
     let (keys, values) = packed.split_at_mut(t.next_multiple_of(PANEL) * head);
-    for (p, panel) in keys.chunks_exact_mut(PANEL * head).enumerate() {
+    // Frames are counted from the start of the part, as k and v are.
+    let n = part.len();
+    let panels = keys
+        .chunks_exact_mut(PANEL * head)
+        .skip(part.start / PANEL)
+        .take(n.div_ceil(PANEL));
+    for (p, panel) in panels.enumerate() {
         let row = |r: usize| {
-            if p * PANEL + r < t {
+            if p * PANEL + r < n {
                 Some(&k[(p * PANEL + r) * k_stride..][..head])
             } else {
                 None
@@ -1231,9 +1258,9 @@ fn pack_full(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, h
             }
         }
     }
-    for i in 0..t {
+    for (i, frame) in part.enumerate() {
         for (p, v) in v[i * v_stride..][..head].chunks(PANEL).enumerate() {
-            let to = &mut values[(p * t + i) * PANEL..][..PANEL];
+            let to = &mut values[(p * t + frame) * PANEL..][..PANEL];
             if let Ok(v) = <&[f32; PANEL]>::try_from(v) {
                 to.copy_from_slice(v);
             } else {
@@ -1255,20 +1282,35 @@ fn halves_mut(packed: &mut [f32]) -> &mut [u16] {
     unsafe { std::slice::from_raw_parts_mut(packed.as_mut_ptr().cast(), packed.len() * 2) }
 }
 
-fn pack_half(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]) {
+fn pack_half(
+    k: &[f32],
+    k_stride: usize,
+    v: &[f32],
+    v_stride: usize,
+    part: Range<usize>,
+    t: usize,
+    head: usize,
+    packed: &mut [f32],
+) {
     assert!(head.is_multiple_of(WIDE));
     assert_eq!(packed.len(), attention_len_as(t, head, true));
-    if t == 0 || head == 0 {
+    if part.is_empty() || head == 0 {
         return;
     }
     let (keys, values) = halves_mut(packed).split_at_mut(t.next_multiple_of(WIDE) * head);
-    for (p, panel) in keys.chunks_exact_mut(WIDE * head).enumerate() {
+    // Frames are counted from the start of the part, as k and v are.
+    let n = part.len();
+    let panels = keys
+        .chunks_exact_mut(WIDE * head)
+        .skip(part.start / WIDE)
+        .take(n.div_ceil(WIDE));
+    for (p, panel) in panels.enumerate() {
         for (c, to) in panel.as_chunks_mut::<{ 8 * WIDE }>().0.iter_mut().enumerate() {
             for h in 0..2 {
                 let mut rows = [[0u16; 8]; 8];
                 for (r, row) in rows.iter_mut().enumerate() {
                     let r = p * WIDE + h * 8 + r;
-                    if r < t {
+                    if r < n {
                         f32_to_f16(&k[r * k_stride + c * 8..][..8], row);
                     }
                 }
@@ -1276,10 +1318,12 @@ fn pack_half(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, h
             }
         }
     }
+    // The last part fills up the rows after the last frame.
     let deep = t.next_multiple_of(8);
+    let place = part.start..part.end.next_multiple_of(8);
     for (p, panel) in values.chunks_exact_mut(WIDE * deep).enumerate() {
-        for (i, to) in panel.as_chunks_mut::<WIDE>().0.iter_mut().enumerate() {
-            if i < t {
+        for (i, to) in panel.as_chunks_mut::<WIDE>().0[place.clone()].iter_mut().enumerate() {
+            if i < n {
                 f32_to_f16(&v[i * v_stride + p * WIDE..][..WIDE], to);
             } else {
                 *to = [0; WIDE];

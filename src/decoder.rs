@@ -6,8 +6,8 @@ use crate::kernels::{self, Bytes, Packed};
 use crate::weights::Source;
 use crate::worker::{Part, Worker, blocks, room, share};
 
-/// Encoder frames that go through the matrices together.
-const BLOCK: usize = 32;
+/// Encoder frames that go through the matrices together: whole parts for [`kernels::attention_pack_part`].
+const BLOCK: usize = 2 * kernels::PACK_FRAMES;
 /// The cache of past tokens grows by this many.
 const GROWTH: usize = 64;
 /// The last layers show best which sound a token stands for.
@@ -149,20 +149,20 @@ impl Decoder {
                     .iter()
                     .zip(memory.chunks_exact_mut(self.size.heads * size))
                 {
-                    // Rows of keys and then values, for all heads.
-                    let (both, k) = room(&mut worker.space, (2 * t + 1) * width).split_at_mut(2 * t * width);
+                    // Rows of keys and then values, for all heads. A block goes where it belongs before the next one is made.
+                    let (both, k) = room(&mut worker.space, (2 * BLOCK + 1) * width).split_at_mut(2 * BLOCK * width);
                     for b in blocks(0..t, BLOCK) {
                         let encoded = &encoded[b.start * from..b.end * from];
-                        let both = &mut both[b.start * 2 * width..b.end * 2 * width];
+                        let both = &mut both[..b.len() * 2 * width];
                         kernels::matmul(&layer.memory, encoded, b.len(), None, both, &mut worker.scratch);
                         for both in both.chunks_exact_mut(2 * width) {
                             kernels::rms_norm(&both[..width], layer.cross_k_norm.as_f32(), self.eps, k);
                             both[..width].copy_from_slice(k);
                         }
-                    }
-                    for (at, packed) in (0..width).step_by(head).zip(memory.chunks_exact_mut(size)) {
-                        let (k, v) = (&both[at..], &both[width + at..]);
-                        kernels::attention_pack(k, 2 * width, v, 2 * width, t, head, packed);
+                        for (at, packed) in (0..width).step_by(head).zip(memory.chunks_exact_mut(size)) {
+                            let (k, v) = (&both[at..], &both[width + at..]);
+                            kernels::attention_pack_part(k, 2 * width, v, 2 * width, b.clone(), t, head, packed);
+                        }
                     }
                 }
                 worker.lap(Part::DecoderMemory);

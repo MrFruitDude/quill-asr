@@ -718,6 +718,29 @@ fn attention_matches_its_definition() {
     }
 }
 
+/// Keys and values that come in parts end up as the same bits, the filling included.
+#[test]
+fn attention_can_be_prepared_in_parts() {
+    let mut rng = Rng(15);
+    for b in available() {
+        for (t, head) in [(1, 96), (16, 128), (31, 96), (33, 20), (90, 5), (318, 128), (438, 96)] {
+            let (sk, sv) = (head + rng.below(5), head + rng.below(5));
+            let (k, v) = (rng.normals(t * sk, 1.0), rng.normals(t * sv, 1.0));
+            let mut whole = vec![f32::NAN; (b.attention_len)(t, head)];
+            b.attention_pack(&k, sk, &v, sv, t, head, &mut whole);
+            for size in [PACK_FRAMES, 2 * PACK_FRAMES] {
+                let mut parts = vec![f32::NAN; whole.len()];
+                for start in (0..t).step_by(size) {
+                    let part = start..(start + size).min(t);
+                    let (k, v) = (&k[start * sk..part.end * sk], &v[start * sv..part.end * sv]);
+                    b.attention_pack_part(k, sk, v, sv, part, t, head, &mut parts);
+                }
+                same_bits(&parts, &whole, &format!("{} t={t} head={head} parts of {size}", b.name));
+            }
+        }
+    }
+}
+
 /// Scores so far apart that nearly all softmax weights vanish. A backend may skip those frames, but only for every number of
 /// rows alike, and without a visible error.
 #[test]

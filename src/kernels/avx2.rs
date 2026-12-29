@@ -79,8 +79,8 @@ pub(super) const TABLE: Backend = Backend {
         }
     },
     attention_len,
-    attention_pack: |k, k_stride, v, v_stride, t, head, packed| unsafe {
-        attention_pack(k, k_stride, v, v_stride, t, head, packed)
+    attention_pack: |k, k_stride, v, v_stride, part, t, head, packed| unsafe {
+        attention_pack(k, k_stride, v, v_stride, part, t, head, packed)
     },
     attention: |packed, t, head, q, q_stride, n, seen, s| unsafe {
         attention(packed, t, head, q, q_stride, n, seen, s)
@@ -1522,15 +1522,23 @@ unsafe fn attention_pack(
     k_stride: usize,
     v: &[f32],
     v_stride: usize,
+    part: Range<usize>,
     t: usize,
     head: usize,
     packed: &mut [f32],
 ) {
+    const { assert!(PACK_FRAMES.is_multiple_of(NR_F), "a part has whole panels") };
     let (keys, values) = packed.split_at_mut(t.next_multiple_of(NR_F) * head);
-    for (p, panel) in keys.chunks_exact_mut((NR_F * head).max(1)).enumerate() {
+    // Frames are counted from the start of the part, as k and v are.
+    let n = part.len();
+    let panels = keys
+        .chunks_exact_mut((NR_F * head).max(1))
+        .skip(part.start / NR_F)
+        .take(n.div_ceil(NR_F));
+    for (p, panel) in panels.enumerate() {
         for half in 0..2 {
             let first = p * NR_F + half * 8;
-            let whole = if first + 8 <= t { head / 8 * 8 } else { 0 };
+            let whole = if first + 8 <= n { head / 8 * 8 } else { 0 };
             for d in (0..whole).step_by(8) {
                 let (from, to) = (&k[first * k_stride + d..], &mut panel[d * NR_F + half * 8..]);
                 // SAFETY: frames first to first + 7 exist, with 8 more values each, and so do 8 rows of the panel.
@@ -1539,7 +1547,7 @@ unsafe fn attention_pack(
             for d in whole..head {
                 for j in 0..8 {
                     let frame = first + j;
-                    panel[d * NR_F + half * 8 + j] = if frame < t { k[frame * k_stride + d] } else { 0.0 };
+                    panel[d * NR_F + half * 8 + j] = if frame < n { k[frame * k_stride + d] } else { 0.0 };
                 }
             }
         }
@@ -1547,7 +1555,7 @@ unsafe fn attention_pack(
     for (p, panel) in values.chunks_exact_mut((NR_F * t).max(1)).enumerate() {
         let from = p * NR_F;
         let width = head.saturating_sub(from).min(NR_F);
-        for (i, to) in panel.as_chunks_mut::<NR_F>().0.iter_mut().enumerate() {
+        for (i, to) in panel.as_chunks_mut::<NR_F>().0[part.clone()].iter_mut().enumerate() {
             to[..width].copy_from_slice(&v[i * v_stride + from..][..width]);
             to[width..].fill(0.0);
         }
