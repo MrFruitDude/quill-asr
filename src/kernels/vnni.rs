@@ -1,7 +1,8 @@
 //! x86-64 with VNNI, in two widths: AVX-512 VNNI (servers since Ice Lake, Zen 4) and AVX-VNNI (since Alder Lake, Zen 5).
 //!
-//! **Never chosen on its own.** The right answers are tested wherever a CPU has the instructions, but nobody has measured the
-//! speed yet. `QUILL_KERNELS=avx512-vnni` or `QUILL_KERNELS=avx-vnni` selects one.
+//! **Never chosen on its own.** Both give the same bits as the scalar version on a CPU that has the instructions (the test
+//! output names the kernels it covered), but nobody has measured their speed yet. `QUILL_KERNELS=avx512-vnni` or
+//! `QUILL_KERNELS=avx-vnni` selects one.
 //!
 //! `vpdpbusd` multiplies four unsigned by four signed bytes and adds the products to a 32-bit sum, so nothing has to be added
 //! up in 16 bits first. The weights are the unsigned operand (`w + 8` for Q4, `w + 128` for Q8), the inputs the signed one.

@@ -123,22 +123,12 @@ pub(super) const CHUNK: usize = 32;
 /// Bytes of one chunk of one panel once every weight is a byte.
 const CHUNK_BYTES: usize = CHUNK * NR;
 const CHUNKS_PER_BLOCK: usize = X_BLOCK / CHUNK;
-/// Room in the first-level cache for the weights and inputs in use, see `blocks_in_cache`.
-const CACHE_ROOM: usize = 28 << 10;
 /// Most blocks of inputs in use at once. It sizes the buffers.
 const MOST_BLOCKS: usize = 18;
-/// Not 0: this many blocks, whatever the cache holds.
-const BLOCKS: usize = 0;
 /// From this many rows on Q4 weights are unpacked to bytes first. With fewer, unpacking costs more than it saves.
 const UNPACK_FROM: usize = 8;
 /// Most rows in one call of the nibble kernel.
 const NIBBLE_ROWS: usize = 6;
-/// 1 fetches the weights that come next exactly in time, 0 never.
-const PREFETCH_WEIGHTS: usize = 1;
-/// 1 fetches the inputs of the next rows early, 0 never.
-const PREFETCH_ROWS: usize = 1;
-/// 1 uses the assembly kernels, 0 the ones with intrinsics.
-const ASM: usize = 1;
 /// f32 inputs handled before moving on to the next rows: 256 inputs x 16 outputs = 16 KB.
 const KC_F: usize = 256;
 /// Up to this many rows of A, `gemm` reads B where it is instead of packing it.
@@ -517,7 +507,7 @@ macro_rules! q4_widen_row {
 /// One block of up to 4 chunks for 4 rows and 24 outputs. Adds to `acc` (4 x 24 i32).
 ///
 /// In assembly because a compiler does not keep twelve sums, two weights, one input and one product in the 16 registers:
-/// with intrinsics this loop is about a fifth slower.
+/// with intrinsics this loop is about a fifth slower, and the whole product at 32 rows a seventh.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn q4_block_4x24(x: *const u8, stride: usize, w: *const i8, sw: *const i16, chunks: usize, acc: *mut i32) {
@@ -804,7 +794,7 @@ impl Ahead {
         Ahead {
             next,
             end: next.wrapping_add(lines * 64).min(data_end),
-            lines: lines.div_ceil(calls.max(1)) * PREFETCH_WEIGHTS,
+            lines: lines.div_ceil(calls.max(1)),
         }
     }
 
@@ -821,26 +811,16 @@ impl Ahead {
     }
 }
 
-/// Fetches one block of the `R` rows of inputs that come after the current ones.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn fetch_next_rows<const R: usize>(x: *const u8, stride: usize) {
-    if PREFETCH_ROWS == 1 {
-        for i in R..2 * R {
-            // A prefetch never faults, so it does not matter whether those rows exist.
-            _mm_prefetch(x.wrapping_add(i * stride).cast(), _MM_HINT_T0);
-            _mm_prefetch(x.wrapping_add(i * stride + 64).cast(), _MM_HINT_T0);
-        }
+/// Blocks of inputs to handle before moving on to the next rows. Measured on an i5-8400 (32 KB first-level cache), not derived.
+/// For few rows it pays to leave most of the cache to the weights that are being fetched for later: 3 blocks of unpacked
+/// weights are 9 KB. Fetching the next inputs early as well brought no gain that could be repeated.
+fn blocks_at_once(format: Format, nibbles: bool, n: usize) -> usize {
+    match format {
+        // So few rows mostly wait for weights from memory: nothing is worth keeping in the cache.
+        Format::Q4 if nibbles && n <= 4 => MOST_BLOCKS,
+        Format::Q4 if !nibbles && n < 64 => 3,
+        _ => 6,
     }
-}
-
-/// Blocks of inputs to handle before moving on to the next rows, so that these weights and all rows of these inputs fit the
-/// first-level cache together (32 KB, minus some room for everything else).
-fn blocks_in_cache(weight_bytes: usize, n: usize, most: usize) -> usize {
-    if BLOCKS != 0 {
-        return BLOCKS;
-    }
-    (CACHE_ROOM / (weight_bytes + n * X_BLOCK)).clamp(2, most)
 }
 
 /// The quantized inputs: rows of whole chunks and one scale per block.
@@ -894,10 +874,9 @@ unsafe fn rows<const R: usize, const WINDOW: usize>(
                 }
             }
             let (q, w, sw) = (x.q.add(b * X_BLOCK), p.w.add(g * CHUNK_BYTES), p.sw.add(g * NR * 2));
-            fetch_next_rows::<R>(q, x.stride);
             match (R, WINDOW) {
-                (4, 8) if ASM == 1 => q4_block_4x24(q, x.stride, w, sw, here, sums),
-                (3, 2) if ASM == 1 => q8_block_3x24(q, x.stride, w, sw, here, sums),
+                (4, 8) => q4_block_4x24(q, x.stride, w, sw, here, sums),
+                (3, 2) => q8_block_3x24(q, x.stride, w, sw, here, sums),
                 _ => block_rest::<R, WINDOW>(q, x.stride, w, sw, here, sums),
             }
             for (i, t) in t.iter_mut().enumerate() {
@@ -1093,11 +1072,10 @@ unsafe fn nibble_rows<const R: usize>(
             let g = b * CHUNKS_PER_BLOCK;
             let here = (chunks - g).min(CHUNKS_PER_BLOCK);
             let x = x.at(0, b);
-            fetch_next_rows::<R>(x.q, x.stride);
             for v in 0..3 {
                 let w = w.add(g * CHUNK_BYTES / 2 + v * 32);
                 let scales = pair_scales(sw.add(b * NR + v * 8));
-                let sums: [__m256i; R] = if R == 6 && ASM == 1 {
+                let sums: [__m256i; R] = if R == 6 {
                     let mut sums = [_mm256_setzero_si256(); R];
                     nibble_block_6x8(x, w, scales, here, sums.as_mut_ptr());
                     sums
@@ -1128,12 +1106,12 @@ unsafe fn surplus_of(q: *const i8) -> i32 {
     _mm_cvtsi128_si32(_mm_sub_epi16(_mm_setzero_si128(), _mm_slli_epi16(v, 3)))
 }
 
-/// How many of `left` rows to take next, so that a single row is left over only where there is no way around it.
+/// How many of `left` rows to take next. The nibble kernel splits 5, 7 and 8 so that no row is left alone. The other two are
+/// so much faster with all their rows that a single row at the end costs less than two smaller calls.
 fn next_rows(left: usize, most: usize) -> usize {
     match (most, left) {
         (6, 7 | 8) => 4,
-        (6, 5) | (4, 5 | 6) => 3,
-        (3, 4) => 2,
+        (6, 5) => 3,
         _ => left.min(most),
     }
 }
@@ -1148,8 +1126,7 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
     let q4 = w.format() == Format::Q4;
     let nibbles = q4 && n < UNPACK_FROM;
     let packed_bytes = if q4 { CHUNK_BYTES / 2 } else { CHUNK_BYTES };
-    let used_bytes = if nibbles { CHUNK_BYTES / 2 } else { CHUNK_BYTES };
-    let kc = blocks_in_cache(used_bytes * CHUNKS_PER_BLOCK, n, MOST_BLOCKS) * CHUNKS_PER_BLOCK;
+    let kc = blocks_at_once(w.format(), nibbles, n) * CHUNKS_PER_BLOCK;
     let most_rows = match (q4, nibbles) {
         (true, true) => NIBBLE_ROWS,
         (true, false) => 4,
