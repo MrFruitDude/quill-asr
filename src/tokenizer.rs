@@ -76,6 +76,11 @@ impl Tokenizer {
         &self.text[start..self.ends[id] as usize]
     }
 
+    /// The token begins with a space, so whatever is before it is complete.
+    pub fn starts_word(&self, id: u32) -> bool {
+        self.piece(id).starts_with(SPACE)
+    }
+
     pub fn find(&self, piece: &str) -> Option<u32> {
         (0..self.ends.len() as u32).find(|&id| self.piece(id) == piece)
     }

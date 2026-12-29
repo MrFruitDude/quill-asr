@@ -152,7 +152,11 @@ fn handle<'a>(
 /// Prepares the final text in a pause, until it is ready or the speaker goes on.
 fn prepare(line: &mut Line, session: &mut Session) {
     line.paused = false;
-    let resumed = line.resumed.clone();
+    // Early words that start afresh need this text even if the speaker goes on.
+    let resumed = match line.call.stale() {
+        true => Arc::default(),
+        false => line.resumed.clone(),
+    };
     let done = line
         .call
         .job(session, &resumed)

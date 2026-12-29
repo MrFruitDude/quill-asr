@@ -8,7 +8,7 @@
 //!   ([`Call::job`]). That can start before anybody knows that the turn is over. If the text ends although there is speech
 //!   that it never looked at, it is thrown away, and a full pass over the turn replaces it ([`Call::whole_job`]).
 //! - **Early words.** They come from steps through all layers ([`Call::early`]). After a pause in a long turn the upper half
-//!   and the text start afresh.
+//!   and the text start afresh. What was said before then comes from a pass over the turn so far, like a final text.
 //!
 //! A [`Call`] holds only what one conversation has to remember. The working memory is in a [`Session`], which any number of
 //! calls on the same thread can share. The rules and numbers are those of the simulator that the measurements were made with.
@@ -61,12 +61,15 @@ const MOST: usize = 10;
 /// A look is worth its price if at least this share of the new sound is speech.
 const NEWS: f32 = 0.15;
 /// Early words start afresh after this many quiet steps of 10 ms.
-const REST: usize = 30;
+const REST: usize = 50;
+/// If nobody pauses until they go back twice as far as they should, they do so at the quietest of this many last frames.
+const LATEST: usize = 50;
 
 /// What a listener could read by now, from the start of the turn on.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Early {
-    /// Two passes in a row agreed on this. It does not change until the final text.
+    /// Two passes in a row agreed on this. It only changes when a better text of the turn so far takes its place: after a
+    /// pause in a long turn, and at the end.
     pub settled: String,
     /// The rest, which may still change. It follows `settled` directly and brings its own space.
     pub open: String,
@@ -105,11 +108,22 @@ pub struct Call<'a> {
     open: Vec<f32>,
     /// Frames that the last step saw.
     seen: usize,
-    /// Early words from before that.
-    said: Vec<String>,
+    /// The text from before that.
+    said: String,
+    /// A pause that was long enough to start afresh in is over, and nobody had the time.
+    missed: Option<Fresh>,
     /// What the last pass wrote, and how much of it is settled.
     tokens: Vec<u32>,
     settled: usize,
+}
+
+/// Early words start afresh at `frame`.
+struct Fresh {
+    frame: usize,
+    /// The text up to there, if it is known.
+    tokens: Option<Vec<u32>>,
+    /// Somebody is speaking, and has been since `frame`.
+    speaking: bool,
 }
 
 /// How often a text from the upper half alone was wrong and a full pass had to replace it.
@@ -263,7 +277,8 @@ impl<'a> Call<'a> {
             encoded: Vec::new(),
             open: Vec::new(),
             seen: 0,
-            said: Vec::new(),
+            said: String::new(),
+            missed: None,
             tokens: Vec::new(),
             settled: 0,
         })
@@ -297,8 +312,17 @@ impl<'a> Call<'a> {
         for &x in samples {
             match self.pauses.next(x) {
                 Some(Change::Paused) => paused = true,
-                Some(Change::Speaking) => {
-                    (paused, self.ready) = (false, None);
+                Some(Change::Speaking(quiet)) => {
+                    paused = false;
+                    let tokens = self.ready.take();
+                    if quiet >= REST && self.stale() {
+                        let frame = (self.pauses.loud.len() - 1 - quiet / 2) / MELS;
+                        self.missed = Some(Fresh {
+                            frame,
+                            tokens,
+                            speaking: false,
+                        });
+                    }
                 }
                 None => {}
             }
@@ -332,9 +356,9 @@ impl<'a> Call<'a> {
         rows
     }
 
-    fn job_until(&mut self, end: usize, whole: bool, session: &mut Session, stop: &AtomicBool) -> Option<Job> {
-        let energy = self.energy_until(end);
-        let count = mel::frames(end);
+    /// The work for a text of what these rows of energy hold, from the start of the turn on.
+    fn job_for(&mut self, energy: Vec<f32>, whole: bool, session: &mut Session, stop: &AtomicBool) -> Option<Job> {
+        let count = energy.len() / self.model.config.mels;
         let (t, width) = (encoder::frames(count), self.model.encoder.size.width);
         // The deviation of a single frame does not exist, and that of digital silence is zero: the features would be noise.
         let work = if count < 2 || self.flat {
@@ -355,7 +379,7 @@ impl<'a> Call<'a> {
         Some(Job {
             work,
             prompt: self.prompt.clone(),
-            heard: end,
+            heard: self.heard,
             after: self.pauses.speech_after(count),
             most: MOST + MOST * self.pauses.speech(count) / 100,
         })
@@ -364,12 +388,12 @@ impl<'a> Call<'a> {
     /// Everything for the final text of the turn so far. This runs the lower half for the frames that are still open, 3 s at
     /// most. The rest is in the job. Give its result back with [`Call::keep`]. Returns nothing if `stop` was set.
     pub fn job(&mut self, session: &mut Session, stop: &AtomicBool) -> Option<Job> {
-        self.job_until(self.heard, self.steps.whole, session, stop)
+        self.job_for(self.energy_until(self.heard), self.steps.whole, session, stop)
     }
 
     /// The same as a full pass, as for a finished clip.
     pub fn whole_job(&mut self, session: &mut Session) -> Option<Job> {
-        self.job_until(self.heard, true, session, &NEVER)
+        self.job_for(self.energy_until(self.heard), true, session, &NEVER)
     }
 
     /// Keeps a finished job in case the turn ends in this pause. If the speaker has gone on, it is dropped. Returns false if the
@@ -394,7 +418,7 @@ impl<'a> Call<'a> {
     pub fn cut(&mut self, session: &mut Session) {
         let from = chunk::EARLIEST - self.start;
         let end = chunk::EARLIEST + chunk::quietest(&self.samples[from..from + chunk::LONGEST - chunk::EARLIEST]);
-        let text = self.pass(end, session);
+        let text = self.pass(self.energy_until(end), session);
         let rest = self.samples.split_off(end - self.start);
         self.clear();
         self.parts.push(text);
@@ -408,7 +432,7 @@ impl<'a> Call<'a> {
         }
         let last = match self.ready.take() {
             Some(tokens) => self.model.tokenizer.decode(&tokens),
-            None => self.pass(self.heard, session),
+            None => self.pass(self.energy_until(self.heard), session),
         };
         self.clear();
         let mut parts = std::mem::take(&mut self.parts);
@@ -416,9 +440,12 @@ impl<'a> Call<'a> {
         tokenizer::join(&parts, self.spaced)
     }
 
-    fn pass(&mut self, end: usize, session: &mut Session) -> String {
+    fn pass(&mut self, energy: Vec<f32>, session: &mut Session) -> String {
         let whole = self.steps.whole;
-        let mut run = |whole, session: &mut Session| self.job_until(end, whole, session, &NEVER)?.run(session, &NEVER);
+        let mut run = |whole, session: &mut Session| {
+            self.job_for(energy.clone(), whole, session, &NEVER)?
+                .run(session, &NEVER)
+        };
         let mut done = run(whole, session);
         if let Some(alarm) = done.as_ref().and_then(|d| d.alarm) {
             done = run(true, session);
@@ -438,6 +465,7 @@ impl<'a> Call<'a> {
         self.lower.restart(0);
         self.middle = Vec::new();
         self.said.clear();
+        self.missed = None;
         self.refresh(0);
     }
 
@@ -480,21 +508,56 @@ impl<'a> Call<'a> {
         let speech = new.iter().filter(|&&l| l).count() as f32;
         let peek = self.steps.peek > 0 && there >= last + self.steps.peek && speech > NEWS * new.len() as f32;
         // Of several looks that are due, only the last one tells something new.
-        let look = peek || (self.resting() && there > last && speech > 0.);
-        (self.steps.words && look).then_some((there, 0))
+        (self.steps.words && peek).then_some((there, 0))
     }
 
-    /// The early words go back far enough, and nobody is speaking.
-    fn resting(&self) -> bool {
-        self.steps.words
-            && self.steps.stretch > 0
-            && self.there() >= self.begun + self.steps.stretch
-            && self.pauses.quiet >= REST
+    /// Steps of 10 ms with speech since the early words last started afresh.
+    fn speech(&self) -> usize {
+        let new = self.pauses.loud.get(self.begun * MELS..).unwrap_or_default();
+        new.iter().filter(|&&l| l).count()
+    }
+
+    /// The early words go back far enough to start afresh in the next pause. They need its text, so whoever prepares it should
+    /// finish even if the speaker goes on.
+    pub fn stale(&self) -> bool {
+        let stretch = self.steps.stretch;
+        self.steps.words && stretch > 0 && self.there() >= self.begun + stretch && self.speech() > 0
+    }
+
+    /// Whether the early words should start afresh now.
+    fn tired(&self) -> bool {
+        let long = self.there() >= self.begun + 2 * self.steps.stretch;
+        self.missed.is_some() || (self.stale() && (long || self.pauses.quiet >= REST))
+    }
+
+    /// Where they do so.
+    fn fresh(&mut self) -> Fresh {
+        if let Some(missed) = self.missed.take() {
+            return missed;
+        }
+        let there = self.there();
+        if self.pauses.quiet >= REST {
+            let middle = (self.pauses.loud.len() - self.pauses.quiet / 2) / MELS;
+            let (frame, tokens) = (middle.min(there), self.ready.clone());
+            return Fresh {
+                frame,
+                tokens,
+                speaking: false,
+            };
+        }
+        let size = MELS * self.model.config.mels;
+        let power = |f: &usize| -> f32 { self.energy[f * size..][..size].iter().map(|e| e.exp()).sum() };
+        let quietest = (there - LATEST.min(there - self.begun)..there).min_by(|a, b| power(a).total_cmp(&power(b)));
+        Fresh {
+            frame: quietest.unwrap_or(there),
+            tokens: None,
+            speaking: true,
+        }
     }
 
     /// Whether [`Call::early`], or [`Call::advance`] without early words, has something to do.
     pub fn due(&self) -> bool {
-        self.next().is_some() || self.resting()
+        self.next().is_some() || self.tired()
     }
 
     /// The lower half over all frames up to `seen`. The first `keep` new ones become final.
@@ -527,54 +590,66 @@ impl<'a> Call<'a> {
     pub fn early(&mut self, session: &mut Session) -> Option<Early> {
         let width = self.model.encoder.size.width;
         let (lower, all) = (self.model.encoder.lower(), self.model.encoder.size.layers);
-        // Steps without early words have gone on without the upper half.
-        if self.upper.frames() < self.lower.frames() {
-            self.refresh(self.lower.frames());
+        let (mut changed, mut look) = (false, false);
+        if self.tired() {
+            // The upper half has nothing more to do for the old stretch.
+            while self.advance(session) {}
+            let Fresh {
+                frame,
+                tokens,
+                speaking,
+            } = self.fresh();
+            self.said = match tokens {
+                Some(tokens) => self.model.tokenizer.decode(&tokens),
+                None => {
+                    let rows = frame * MELS * self.model.config.mels;
+                    self.pass(self.energy[..rows].to_vec(), session)
+                }
+            };
+            self.refresh(frame);
+            // What was said since then has been on the screen already.
+            (changed, look) = (true, speaking && self.there() > self.lower.frames());
         }
-        let resting = self.resting();
         let mut stepped = false;
-        while let Some((seen, keep)) = self.next() {
+        while let Some((seen, keep)) = self.next().or_else(|| look.then(|| (self.there(), 0))) {
+            look = false;
             let first = self.lower.frames();
-            let open = self.step(seen, keep, session)?;
-            // After a fresh start the upper half may begin later than the open frames.
+            let mut rows = self.step(seen, keep, session)?;
+            // The upper half has its own start. That may be later than the open frames, or earlier.
             let from = self.upper.frames();
             self.open.clear();
             if seen > from {
                 let kept = (first + keep).saturating_sub(from);
+                if from < first {
+                    rows = [&self.middle[from * width..first * width], &rows].concat();
+                }
+                let skip = from.saturating_sub(first) * width;
                 let past = Some((&mut self.upper, kept));
-                let x = session.climb(&open[(from - first) * width..], lower..all, past, &NEVER)?;
+                let x = session.climb(&rows[skip..], lower..all, past, &NEVER)?;
                 self.encoded.extend_from_slice(&x[..kept * width]);
                 self.open.extend_from_slice(&x[kept * width..]);
             }
             stepped = true;
         }
-        if !stepped && !resting {
-            return None;
-        }
-        if stepped && self.encoded.len() + self.open.len() > 0 {
+        // Nothing can be written about a pause.
+        if stepped && self.speech() > 0 && self.encoded.len() + self.open.len() > 0 {
             self.rewrite(session)?;
+        }
+        if !stepped && !changed {
+            return None;
         }
 
         let decode = |tokens: &[u32]| self.model.tokenizer.decode(tokens);
         let whole = decode(&self.tokens);
-        let mut settled = match resting {
-            true => whole.clone(),
-            false => decode(&self.tokens[..self.settled]),
-        };
+        let mut settled = decode(&self.tokens[..self.settled]);
         // Half of a character may stand at the border. Then the last word is not settled after all.
         if !whole.starts_with(&settled) {
             settled.clear();
         }
-        let mut parts = [&self.parts[..], &self.said[..], &[settled]].concat();
+        let mut parts = [&self.parts[..], &[self.said.clone(), settled]].concat();
         let settled = tokenizer::join(&parts, self.spaced);
-        *parts.last_mut()? = whole.clone();
+        *parts.last_mut()? = whole;
         let text = tokenizer::join(&parts, self.spaced);
-        if resting {
-            self.said.push(whole);
-            // Somewhere in the pause, but not before what the lower half can still give.
-            let middle = self.there() - self.pauses.quiet / 2 / MELS;
-            self.refresh(middle.max(self.lower.frames()));
-        }
         Some(Early {
             open: text.strip_prefix(&settled).unwrap_or_default().to_owned(),
             settled,
@@ -585,11 +660,17 @@ impl<'a> Call<'a> {
     fn rewrite(&mut self, session: &mut Session) -> Option<()> {
         let mut tokens = self.prompt.clone();
         tokens.extend_from_slice(&self.tokens[..self.settled]);
-        let (tokens, _) = session.answer(&[&self.encoded, &self.open], tokens, usize::MAX, &NEVER)?;
+        // One token more than anybody can say is enough to know.
+        let most = MOST + MOST * self.speech() / 100;
+        let new = (most + 1).saturating_sub(self.settled);
+        let (tokens, _) = session.answer(&[&self.encoded, &self.open], tokens, new, &NEVER)?;
         let tokens = strip(tokens, self.prompt.len(), self.model.config.end_token);
-        let same = tokens.iter().zip(&self.tokens).take_while(|(a, b)| a == b).count();
-        // The last token they share may be the beginning of a word that goes on differently.
-        self.settled = self.settled.max(same.saturating_sub(1));
+        if tokens.len() > most {
+            // It goes round in circles. The last text is better.
+            return Some(());
+        }
+        let starts = |token| self.spaced == Some(false) || self.model.tokenizer.starts_word(token);
+        self.settled = agreed(&self.tokens, &tokens, self.settled, starts);
         self.tokens = tokens;
         Some(())
     }
@@ -605,6 +686,14 @@ impl<'a> Call<'a> {
 /// Frames of 10 ms whose sound is complete: frame t needs the 200 samples after sample 160 t.
 fn complete(samples: usize) -> usize {
     (samples + mel::HOP).saturating_sub(mel::REACH) / mel::HOP
+}
+
+/// How many tokens of `new` are the same as in `old`, in whole words, but not fewer than `least`: the last token they share may
+/// be the beginning of a word that goes on differently.
+fn agreed(old: &[u32], new: &[u32], least: usize, starts_word: impl Fn(u32) -> bool) -> usize {
+    let same = new.iter().zip(old).take_while(|(a, b)| a == b).count();
+    let whole = |&n: &usize| new.get(n).is_some_and(|&t| starts_word(t));
+    (least..=same).rev().find(whole).unwrap_or(least)
 }
 
 /// Only the tokens after the prompt, without the end.
@@ -637,7 +726,8 @@ pub struct Pauses {
 
 enum Change {
     Paused,
-    Speaking,
+    /// After this many quiet steps of 10 ms.
+    Speaking(usize),
 }
 
 impl Pauses {
@@ -686,9 +776,9 @@ impl Pauses {
             self.quiet += 1;
             (self.quiet == self.least && self.heard).then_some(Change::Paused)
         } else {
-            let changed = self.quiet > 0;
-            (self.quiet, self.heard) = (0, true);
-            changed.then_some(Change::Speaking)
+            let quiet = std::mem::take(&mut self.quiet);
+            self.heard = true;
+            (quiet > 0).then_some(Change::Speaking(quiet))
         }
     }
 
@@ -698,7 +788,7 @@ impl Pauses {
         self.loud.clear();
         let mut resumed = false;
         for &x in samples {
-            resumed |= matches!(self.next(x), Some(Change::Speaking));
+            resumed |= matches!(self.next(x), Some(Change::Speaking(_)));
         }
         resumed
     }
@@ -749,7 +839,7 @@ mod tests {
         for (i, &x) in sound.concat().iter().enumerate() {
             match pauses.next(x) {
                 Some(Change::Paused) => found.push((true, i as f32 / RATE as f32)),
-                Some(Change::Speaking) => found.push((false, i as f32 / RATE as f32)),
+                Some(Change::Speaking(_)) => found.push((false, i as f32 / RATE as f32)),
                 None => {}
             }
         }
@@ -774,6 +864,19 @@ mod tests {
         );
         assert!(!pauses.loud[..99].contains(&true));
         assert!(after.is_sorted_by(|a, b| a >= b));
+    }
+
+    #[test]
+    fn only_whole_words_are_settled() {
+        // Even tokens start a word.
+        let starts = |t: u32| t.is_multiple_of(2);
+        assert_eq!(agreed(&[2, 4, 5, 6], &[2, 4, 5, 8], 0, starts), 3);
+        // The word 4 5 may go on.
+        assert_eq!(agreed(&[2, 4, 5, 6], &[2, 4, 5, 7], 0, starts), 1);
+        assert_eq!(agreed(&[2, 4, 5], &[2, 4, 5], 0, starts), 1);
+        // What is settled stays settled.
+        assert_eq!(agreed(&[2, 4, 5], &[2, 4, 5], 2, starts), 2);
+        assert_eq!(agreed(&[], &[2, 4], 0, starts), 0);
     }
 
     #[test]
