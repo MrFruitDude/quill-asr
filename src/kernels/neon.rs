@@ -83,6 +83,8 @@ const fn backend<const STEP: usize>(name: &'static str) -> Backend {
         weighted_sum_9,
         silu,
         swiglu,
+        joins: |_, _| false,
+        feed_forward: None,
         glu,
         softmax_rows,
         rms_norm,
