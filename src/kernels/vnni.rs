@@ -8,9 +8,10 @@
 //! What the shifted weights add too much is the same for all outputs, 8 or 128 times the sum of the inputs, and the sums start
 //! from its negative.
 //!
-//! One vector of outputs times as many rows as there are registers for: 16 rows with 512 bits, 12 with 256. For 128 inputs, 16
-//! outputs and 16 rows of Q4 that is 512 products of 64 bytes, 48 operations to split nibbles and 48 to apply the scales. With
-//! two 512-bit ports that is 108 multiply-adds per cycle, with one (or two of 256 bits) 64, because the rest fits beside it.
+//! The kernel takes 12 rows. With 512 bits it takes two vectors of outputs, one from each of two panels, with 256 bits one. For
+//! 128 inputs, 32 outputs and 12 rows of Q4 that is 768 products of 64 bytes, 96 operations to split nibbles and 76 to apply
+//! the scales. With two 512-bit ports that is 104 multiply-adds per cycle on Intel, where all of it goes through these ports,
+//! and 117 on Zen 5. With one port (or two of 256 bits) it is 59.
 //!
 //! The rows of such a group are stored interleaved, 4 inputs of each in turn, so the kernel reads them as one stream.
 //!
@@ -74,25 +75,33 @@ pub fn avx_supported() -> bool {
 }
 
 /// Whether the 512-bit backend is faster than AVX2 on this CPU: only where the whole program was measured and took at least 10%
-/// less CPU time. A CPU can have the instructions and still lose with them: the first Intel generation that has them is known to lower its
-/// clock a lot for 512-bit multiplications.
+/// less CPU time. A CPU can have the instructions and still lose with them: the first Intel generation that has them is known
+/// to lower its clock a lot for 512-bit multiplications.
 pub fn avx512_is_faster() -> bool {
-    // SAFETY: every x86-64 CPU has these two leaves. Newer compilers call the function safe.
+    // SAFETY: every x86-64 CPU has this leaf. Newer compilers call the function safe.
     #[allow(unused_unsafe)]
-    let (vendor, version) = unsafe { (__cpuid(0), __cpuid(1).eax) };
-    let name = [vendor.ebx, vendor.edx, vendor.ecx].map(u32::to_le_bytes);
-    avx512_supported() && measured(name.as_flattened(), version)
+    let version = unsafe { __cpuid(1).eax };
+    avx512_supported() && measured(vendor(), version)
+}
+
+/// Twelve letters that name the maker of the CPU.
+fn vendor() -> [u8; 12] {
+    // SAFETY: as above.
+    #[allow(unused_unsafe)]
+    let name = unsafe { __cpuid(0) };
+    let name = [name.ebx, name.edx, name.ecx].map(u32::to_le_bytes);
+    name.as_flattened().try_into().expect("three times four letters")
 }
 
 /// The CPUs that were measured, by what `cpuid` says about them.
-fn measured(vendor: &[u8], version: u32) -> bool {
+fn measured(vendor: [u8; 12], version: u32) -> bool {
     let family = (version >> 8 & 15) + (version >> 20 & 255);
     let model = (version >> 4 & 15) | (version >> 12 & 0xf0);
-    match vendor {
-        // Zen 4 and Zen 5. Zen 3 is 19h too, but does not have the instructions.
-        b"AuthenticAMD" => matches!(family, 0x19 | 0x1a),
-        // Ice Lake and Granite Rapids servers.
-        b"GenuineIntel" => family == 6 && matches!(model, 0x6a | 0xad),
+    match &vendor {
+        // Servers with Zen 4 and with Zen 5. Desktops and laptops have other models, and some have narrower units.
+        b"AuthenticAMD" => matches!((family, model), (0x19, 0x10..=0x1f) | (0x1a, 0..=0x0f)),
+        // Ice Lake, Emerald Rapids and Granite Rapids servers.
+        b"GenuineIntel" => family == 6 && matches!(model, 0x6a | 0xcf | 0xad),
         _ => false,
     }
 }
@@ -207,12 +216,11 @@ fn groups_of(n: usize, most: usize) -> impl Iterator<Item = Group> {
     let mut first = 0;
     std::iter::from_fn(move || {
         let rows = match (n - first).min(most) {
-            r @ (0 | 1 | 2 | 4 | 6 | 8 | 12 | 16) => r,
+            r @ (0 | 1 | 2 | 4 | 6 | 8 | 12) => r,
             3 => 2,
             5 => 4,
             7 => 6,
-            9..12 => 8,
-            _ => 12,
+            _ => 8,
         };
         first += rows;
         (rows > 0).then_some(Group {
@@ -334,11 +342,13 @@ unsafe fn interleave(from: *const i32, rows: usize, steps: usize, to: *mut i32, 
 // Products
 // ---------------------------------------------------------------------------------------------------------------------------
 
+/// Most rows of Q4 in one call of the kernel.
+const ROWS: usize = 12;
 /// Blocks of inputs that stay in the first-level cache while all outputs pass by, from 8 rows on: 6 blocks of 32 rows are
 /// 24 KB. The sums of the outputs wait in `y` until the next blocks.
 const BLOCKS: usize = 6;
 /// How far ahead of the kernel weights are fetched when only one or two rows use them, in bytes.
-const FAR: usize = 2048;
+const FAR: usize = 16384;
 
 /// Weights of one panel for the blocks in use, and what belongs to them.
 #[derive(Clone, Copy)]
@@ -347,6 +357,8 @@ struct Weights {
     scales: *const i16,
     /// `base` and bias, applied with the last store.
     end: Option<(*const f32, *const f32)>,
+    /// Bytes from one panel to the next.
+    size: usize,
 }
 
 /// Where the outputs of a panel go: row i starts at `t + i * stride`.
@@ -359,50 +371,69 @@ struct Out {
 /// The product, written once for both widths. The including module provides the vector operations.
 macro_rules! product {
     ($features:tt) => {
-        /// One block of inputs for `R` rows and one vector of outputs: the sums I of the module text above, as f32. Every row
-        /// adds up in `U` registers in turn, because a sum can only take a new product every 4 or 5 cycles.
+        /// One block of inputs for `R` rows and one vector of outputs from each of `P` panels: the sums I of the module text
+        /// above, as f32. Every sum adds up in `U` registers in turn, because one can only take a new product every 3 to 6 cycles.
         #[inline]
         #[target_feature(enable = $features)]
-        unsafe fn block<const R: usize, const U: usize, const Q4: bool>(
+        unsafe fn block<const R: usize, const P: usize, const U: usize, const Q4: bool>(
             q: *const i32,
             starts: *const i32,
             w: *const u8,
             scales: *const i16,
-        ) -> [Floats; R] {
+            size: usize,
+        ) -> [[Floats; P]; R] {
             // SAFETY: the caller provides a block of R interleaved rows, the start values of its groups, and weights and scales
-            // of one block of one panel. Prefetching never faults.
+            // of one block of P panels, `size` bytes apart. Prefetching never faults.
             unsafe {
-                let mut out = [zero_f32(); R];
+                let mut out = [[zero_f32(); P]; R];
                 if Q4 {
                     let low = low_halves();
-                    let mut sums = [[zero(); U]; R];
+                    let mut sums = [[[zero(); U]; P]; R];
                     for (i, sums) in sums.iter_mut().enumerate() {
-                        sums[0] = set_i32(*starts.add(i));
-                    }
-                    for k in 0..X_BLOCK / 8 {
-                        let w = w.add(k * NR * 4);
-                        if R <= 2 {
-                            _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(FAR).cast());
+                        for sums in sums {
+                            sums[0] = set_i32(*starts.add(i));
                         }
-                        let both = load(w);
-                        let even = and(both, low);
-                        let odd = and(shift_4(both), low);
-                        for (i, sums) in sums.iter_mut().enumerate() {
-                            let (u, v) = (k * 2 % U, (k * 2 + 1) % U);
-                            sums[u] = add_products(sums[u], even, set_i32(*q.add(k * 2 * R + i)));
-                            sums[v] = add_products(sums[v], odd, set_i32(*q.add((k * 2 + 1) * R + i)));
+                    }
+                    // Two steps of 8 inputs in turn, so that it is known beforehand which register takes which product.
+                    for k in 0..X_BLOCK / 16 {
+                        for half in 0..2 {
+                            let k = k * 2 + half;
+                            let (mut even, mut odd) = ([zero(); P], [zero(); P]);
+                            for p in 0..P {
+                                let w = w.add(k * NR * 4 + p * size);
+                                if R <= 2 {
+                                    _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(FAR).cast());
+                                }
+                                let both = load(w);
+                                even[p] = and(both, low);
+                                odd[p] = and(shift_4(both), low);
+                            }
+                            let (u, v) = (half * 2 % U, (half * 2 + 1) % U);
+                            for (i, sums) in sums.iter_mut().enumerate() {
+                                let x = set_i32(*q.add(k * 2 * R + i));
+                                for (sums, w) in sums.iter_mut().zip(even) {
+                                    sums[u] = add_products(sums[u], w, x);
+                                }
+                                let x = set_i32(*q.add((k * 2 + 1) * R + i));
+                                for (sums, w) in sums.iter_mut().zip(odd) {
+                                    sums[v] = add_products(sums[v], w, x);
+                                }
+                            }
                         }
                     }
                     // Both factors are whole numbers below 2^24, so this rounds once, as the conversion of their product does.
-                    let scales = to_f32(load_i16(scales));
-                    for (out, sums) in out.iter_mut().zip(&sums) {
-                        let mut sum = sums[0];
-                        for more in &sums[1..] {
-                            sum = add(sum, *more);
+                    for p in 0..P {
+                        let scales = to_f32(load_i16(scales.byte_add(p * size)));
+                        for (out, sums) in out.iter_mut().zip(&sums) {
+                            let mut sum = sums[p][0];
+                            for more in &sums[p][1..] {
+                                sum = add(sum, *more);
+                            }
+                            out[p] = multiply_f32(to_f32(sum), scales);
                         }
-                        *out = multiply_f32(to_f32(sum), scales);
                     }
                 } else {
+                    const { assert!(Q4 || P == 1) };
                     let mut sums = [zero(); R];
                     let steps = w_group(Format::Q8) / 4;
                     for g in 0..X_BLOCK / w_group(Format::Q8) {
@@ -422,24 +453,24 @@ macro_rules! product {
                         }
                     }
                     for (out, sum) in out.iter_mut().zip(sums) {
-                        *out = to_f32(sum);
+                        out[0] = to_f32(sum);
                     }
                 }
                 out
             }
         }
 
-        /// The rows of one group through blocks `from..to` of one panel.
+        /// The rows of one group through blocks `from..to` of `P` panels.
         #[target_feature(enable = $features)]
         #[allow(clippy::too_many_arguments)]
-        unsafe fn rows<const R: usize, const U: usize, const Q4: bool>(
+        unsafe fn rows<const R: usize, const P: usize, const U: usize, const Q4: bool>(
             x: Inputs,
             first: usize,
             w: Weights,
             from: usize,
             to: usize,
             out: Out,
-            ahead: &mut Ahead,
+            ahead: &mut [Ahead; 2],
         ) {
             let format = if Q4 { Format::Q4 } else { Format::Q8 };
             let groups = X_BLOCK / w_group(format);
@@ -448,38 +479,51 @@ macro_rules! product {
                 let q = x.q.add(first * x.blocks * X_BLOCK).cast::<i32>();
                 let starts = x.starts.add(first * x.blocks * groups);
                 for v in (0..NR).step_by(LANES) {
-                    let mut t = [zero_f32(); R];
+                    let mut t = [[zero_f32(); P]; R];
                     if from > 0 {
                         for (i, t) in t.iter_mut().enumerate() {
-                            *t = load_f32(out.t.add(i * out.stride + v));
+                            for (p, t) in t.iter_mut().enumerate() {
+                                *t = load_f32(out.t.add(i * out.stride + p * NR + v));
+                            }
                         }
                     }
                     for b in from..to {
-                        let sums = block::<R, U, Q4>(
+                        let sums = block::<R, P, U, Q4>(
                             q.add(b * X_BLOCK / 4 * R),
                             starts.add(b * groups * R),
                             w.weights.add((b - from) * block_bytes(format) + v * 4),
                             w.scales.add(b * groups * NR + v),
+                            w.size,
                         );
-                        for (i, (t, sum)) in t.iter_mut().zip(sums).enumerate() {
-                            *t = multiply_add(sum, set_f32(*x.scales.add((first + i) * x.blocks + b)), *t);
+                        for (i, (t, sums)) in t.iter_mut().zip(sums).enumerate() {
+                            let scale = set_f32(*x.scales.add((first + i) * x.blocks + b));
+                            for (t, sum) in t.iter_mut().zip(sums) {
+                                *t = multiply_add(sum, scale, *t);
+                            }
                         }
                         if R > 2 || !Q4 {
-                            ahead.fetch();
+                            ahead[0].fetch();
+                            ahead[1].fetch();
                         }
                     }
                     for (i, t) in t.into_iter().enumerate() {
-                        let y = match w.end {
-                            Some((base, bias)) => multiply_add(t, load_f32(base.add(v)), load_f32(bias.add(v))),
-                            None => t,
-                        };
-                        store_f32(out.t.add(i * out.stride + v), y);
+                        for (p, t) in t.into_iter().enumerate() {
+                            let y = match w.end {
+                                Some((base, bias)) => {
+                                    let base = load_f32(base.byte_add(p * w.size).add(v));
+                                    multiply_add(t, base, load_f32(bias.add(p * NR + v)))
+                                }
+                                None => t,
+                            };
+                            store_f32(out.t.add(i * out.stride + p * NR + v), y);
+                        }
                     }
                 }
             }
         }
 
         #[target_feature(enable = $features)]
+        #[allow(clippy::too_many_arguments)]
         pub unsafe fn matmul<const Q4: bool>(
             w: &Packed,
             x: &[f32],
@@ -492,8 +536,10 @@ macro_rules! product {
             let (outputs, cols) = (w.rows(), w.cols());
             let l = panel_layout(cols, format);
             let (data, panels) = (w.as_bytes(), outputs.div_ceil(NR));
+            // With 512 bits two products share the load of an input. AMD can load no more vectors than it can multiply.
+            let pairs = Q4 && LANES == NR;
             // Q8 needs a second register for each row.
-            let most = if Q4 { ROWS } else { ROWS / 2 };
+            let most = if Q4 { ROWS } else { Q8_ROWS };
             // SAFETY: `prepare` reserves what it writes; panels lie inside `data` by `byte_len`; y holds n x outputs values, and
             // a panel that sticks out over the last output goes through `spare` instead.
             unsafe {
@@ -504,10 +550,13 @@ macro_rules! product {
                 for from in (0..x.blocks).step_by(step) {
                     let to = (from + step).min(x.blocks);
                     let bytes = (to - from) * block_bytes(format);
-                    for p in 0..panels {
+                    let mut p = 0;
+                    while p < panels {
                         let panel = data.as_ptr().add(p * l.size);
-                        let outs = (outputs - p * NR).min(NR);
-                        let out = if outs == NR {
+                        let two = pairs && outputs - p * NR >= 2 * NR;
+                        let taken = if two { 2 } else { 1 };
+                        let outs = (outputs - p * NR).min(taken * NR);
+                        let out = if outs == taken * NR {
                             Out {
                                 t: y.as_mut_ptr().add(p * NR),
                                 stride: outputs,
@@ -515,7 +564,7 @@ macro_rules! product {
                         } else {
                             Out { t: spare, stride: NR }
                         };
-                        let mut b = [0.0f32; NR];
+                        let mut b = [0.0f32; 2 * NR];
                         if let Some(bias) = bias {
                             b[..outs].copy_from_slice(&bias[p * NR..][..outs]);
                         }
@@ -523,14 +572,15 @@ macro_rules! product {
                             weights: panel.add(l.weights + from * block_bytes(format)),
                             scales: panel.add(l.scales).cast(),
                             end: (to == x.blocks).then_some((panel.cast(), b.as_ptr())),
+                            size: l.size,
                         };
                         // While these weights are in use, fetch the ones that come next, spread evenly over the work.
-                        let next = if p + 1 < panels {
-                            part.weights.wrapping_add(l.size)
+                        let next = if p + taken < panels {
+                            part.weights.wrapping_add(taken * l.size)
                         } else {
                             data.as_ptr().wrapping_add(l.weights + to * block_bytes(format))
                         };
-                        let head = panel.wrapping_add(l.size);
+                        let head = panel.wrapping_add(taken * l.size);
                         let groups = X_BLOCK / w_group(format);
                         for at in [
                             0,
@@ -538,24 +588,38 @@ macro_rules! product {
                             l.scales + to * groups * NR * 2 - 1,
                         ] {
                             _mm_prefetch::<_MM_HINT_T0>(head.wrapping_add(at).cast());
+                            _mm_prefetch::<_MM_HINT_T0>(head.wrapping_add((taken - 1) * l.size + at).cast());
                         }
-                        let mut ahead = Ahead::new(next, bytes, data.as_ptr_range().end, count * (to - from));
+                        let (end, calls) = (data.as_ptr_range().end, count * (to - from));
+                        let mut ahead = [
+                            Ahead::new(next, bytes, end, calls),
+                            Ahead::new(next.wrapping_add(l.size), (taken - 1) * bytes, end, calls),
+                        ];
                         for group in groups_of(n, most) {
                             let out = Out {
                                 t: out.t.add(group.first * out.stride),
                                 ..out
                             };
                             let (first, a) = (group.first, &mut ahead);
+                            macro_rules! take {
+                                ($r:literal, $u:literal) => {
+                                    if two {
+                                        rows::<$r, 2, $u, true>(x, first, part, from, to, out, a)
+                                    } else {
+                                        rows::<$r, 1, $u, Q4>(x, first, part, from, to, out, a)
+                                    }
+                                };
+                            }
                             match group.rows {
-                                1 => rows::<1, 4, Q4>(x, first, part, from, to, out, a),
-                                2 => rows::<2, 4, Q4>(x, first, part, from, to, out, a),
-                                4 => rows::<4, 2, Q4>(x, first, part, from, to, out, a),
-                                6 => rows::<6, 2, Q4>(x, first, part, from, to, out, a),
-                                8 => rows::<8, 1, Q4>(x, first, part, from, to, out, a),
-                                12 => rows::<12, 1, Q4>(x, first, part, from, to, out, a),
-                                _ => rows::<16, 1, Q4>(x, first, part, from, to, out, a),
+                                1 => take!(1, 4),
+                                2 => take!(2, 4),
+                                4 => take!(4, 2),
+                                6 => take!(6, 2),
+                                8 => take!(8, 1),
+                                _ => take!(12, 1),
                             }
                         }
+                        p += taken;
                     }
                 }
                 let whole = outputs / NR * NR;
@@ -602,7 +666,7 @@ mod wide {
     type Ints = __m512i;
     type Floats = __m512;
     const LANES: usize = 16;
-    const ROWS: usize = 16;
+    const Q8_ROWS: usize = 8;
 
     operations! { "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl,avx512vnni";
         zero() -> Ints = _mm512_setzero_si512();
@@ -635,7 +699,7 @@ mod narrow {
     type Ints = __m256i;
     type Floats = __m256;
     const LANES: usize = 8;
-    const ROWS: usize = 12;
+    const Q8_ROWS: usize = 6;
 
     operations! { "avx2,fma,avxvnni";
         zero() -> Ints = _mm256_setzero_si256();
