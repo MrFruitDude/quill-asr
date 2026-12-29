@@ -29,6 +29,9 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --release --locked
       - run: cargo build --release --locked
+      # The other profile inlines differently and stops at an overflow.
+      - run: cargo test --locked
+      - run: cargo build --locked
 
   lint:
     name: Format and lints

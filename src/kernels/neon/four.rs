@@ -305,6 +305,9 @@ macro_rules! weights {
 ///
 /// Single loads, each just before it is needed, are a little faster on an Apple M1 than pairs at the top. A block has no loop
 /// inside for the same reason.
+///
+/// The eight steps of a block are written out here and not repeated by the assembler's `.rept`: the compiler counts the lines of
+/// `asm!` to know how far its own jumps have to reach, and does not see that `.rept` makes more of them.
 macro_rules! tile {
     ($name:ident, $rows:literal, $($masked:literal $whole:literal $x:literal $x_at:literal $at:literal $scale:literal),*) => {
         #[target_feature(enable = "neon,dotprod")]
@@ -318,6 +321,26 @@ macro_rules! tile {
                     )*)
                 };
             }
+            /// 16 inputs times their weights, for all rows.
+            macro_rules! sixteen {
+                () => {
+                    concat!(
+                        weights!(),
+                        $(
+                            "ldr q", $x, ", [{q}, #", $x_at, "]\n",
+                            "sdot v", $masked, ".4s, v24.16b, v", $x, ".4b[0]\n",
+                            "sdot v", $whole, ".4s, v25.16b, v", $x, ".4b[0]\n",
+                        )*
+                        weights!(),
+                        step!(1),
+                        weights!(),
+                        step!(2),
+                        weights!(),
+                        step!(3),
+                        "add {q}, {q}, {q_bytes}"
+                    )
+                };
+            }
             // SAFETY: the caller hands over a whole panel and a whole tile, with room for its masked weights, totals and results.
             unsafe {
                 std::arch::asm!(
@@ -326,21 +349,14 @@ macro_rules! tile {
                     $(concat!("ldp q", $masked, ", q", $whole, ", [{starts}, #", $at, "]"),)*
                     "add {starts}, {starts}, {starts_bytes}",
                     "add {w}, {w}, #16",
-                    ".rept 8",
-                    weights!(),
-                    $(concat!(
-                        "ldr q", $x, ", [{q}, #", $x_at, "]\n",
-                        "sdot v", $masked, ".4s, v24.16b, v", $x, ".4b[0]\n",
-                        "sdot v", $whole, ".4s, v25.16b, v", $x, ".4b[0]",
-                    ),)*
-                    weights!(),
-                    step!(1),
-                    weights!(),
-                    step!(2),
-                    weights!(),
-                    step!(3),
-                    "add {q}, {q}, {q_bytes}",
-                    ".endr",
+                    sixteen!(),
+                    sixteen!(),
+                    sixteen!(),
+                    sixteen!(),
+                    sixteen!(),
+                    sixteen!(),
+                    sixteen!(),
+                    sixteen!(),
                     "ldp q24, q25, [{factors}]",
                     "ldp q28, q29, [{scales}]",
                     "add {scales}, {scales}, {scales_bytes}",

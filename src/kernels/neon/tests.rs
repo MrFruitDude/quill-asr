@@ -477,6 +477,10 @@ fn neon_exp_and_log() {
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// Clock rate right now, from a chain of additions that each wait for the last: one cycle each on every ARM core.
+///
+/// Never inlined: the compiler does not see that `.rept` repeats a line. With many copies of this in the long benchmark below, a
+/// jump of its own did not reach any more, and the tests did not compile without `--release`.
+#[inline(never)]
 fn cycles_per_second() -> f64 {
     let rounds = 200_000u64;
     let start = Instant::now();
@@ -523,7 +527,8 @@ fn swap_now() -> (f64, u64) {
 }
 
 /// Best of nine runs of about 30 ms each, with the clock measured beside each run. When the machine swapped meanwhile, the
-/// whole measurement is taken again, up to four times, and the line says if it never got a quiet moment.
+/// whole measurement is taken again, up to four times, and the line says if it never got a quiet moment. Out of line like the clock.
+#[inline(never)]
 fn report(name: &str, work: f64, limit: f64, mut f: impl FnMut()) {
     f();
     let start = Instant::now();
