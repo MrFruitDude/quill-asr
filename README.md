@@ -12,13 +12,12 @@ Quill is an independent project. It is not made or endorsed by Cohere.
 
 Our own measurements, one thread, 4-bit weights.
 
-| 25 s recording | Benchmark of commit 3e5132a | | Since then, side by side |
-|---|---:|---:|---:|
-| | Speed, times real time | Peak memory, model included | Processor time |
-| Intel i5-8400 (AVX2, 2017) | 16.3 | 253 MB | 16% less |
-| Apple M1 | 23.9 | 250 MB | 15% less |
+| 25 s recording | Speed, times real time | Peak memory, model included |
+|---|---:|---:|
+| Intel i5-8400 (AVX2, 2017) | 20.4 | 249 MB |
+| Apple M1, commit 3e5132a | 23.9 | 250 MB |
 
-Speed is seconds of audio per second of processor time. Only 11 to 14 MB of the memory belongs to one process. The rest is the weights file, which several processes share. The current version has not been through the whole benchmark yet.
+Speed is seconds of audio per second of processor time, the best of three rounds. Only 11 to 14 MB of the memory belongs to one process. The rest is the weights file, which several processes share. On the M1 the current version takes 15% less processor time than 3e5132a, compared side by side; its own benchmark there is still to come.
 
 **Servers.** 36 s of speech on GitHub's virtual machines, one thread, 4-bit weights. These are other recordings and machines than above, so compare only within this table. The program picks the instructions by itself.
 
@@ -33,9 +32,18 @@ Speed is seconds of audio per second of processor time. Only 11 to 14 MB of the 
 
 A weights file is packed for one kind of instructions. If it was packed for another one, the program says so.
 
-**Accuracy.** On 1,090 public clips that nobody had used before (two hours of meetings, calls, speeches and read sentences in English, French and Spanish) word error is 4.78% with 4-bit weights and 4.87% with the original at full precision. The difference is within chance (-0.24 to +0.05 points). This was one run with commit 3e5132a on an Apple M1. Later versions wrote the same words on all 496 of our practice clips.
+**Accuracy.** Two tests on public clips that nobody had used before, in English, French and Spanish, one run each on an Apple M1. Word error in %:
 
-**Live calls.** On the same new clips, with a short pause around each one, the final texts have 5.23% word error. The original has 5.20% on the same sound; pauses make it worse too. A call that also shows early words took about 20% of an i5-8400 core with commit 3e5132a, half of that without early words. Since then the version with early words takes about a quarter less processor time there, measured faster than the speed of speech. At the speed of speech such a call takes about 7% of a core on Granite Rapids, 11% on Emerald Rapids and 12% on Zen 4. A word first appears after 1.2 s in the middle.
+| | Clips | Original, full precision | 4-bit weights | Difference in points (95% range) |
+|---|---:|---:|---:|---:|
+| First test: meetings, calls, speeches, read sentences | 1,090 | 4.87 | 4.78 | -0.09 (-0.24 to +0.06) |
+| Second test: more than half of the words from meetings, partly with one microphone on the table | 1,482 | 7.00 | 7.17 | +0.17 (+0.01 to +0.35) |
+| **Both, almost four hours** | 2,572 | 5.94 | 5.98 | **+0.04 (-0.07 to +0.16)** |
+| Only the meetings in both | 1,469 | 7.98 | 8.16 | +0.18 (-0.06 to +0.43) |
+
+So 4 bits cost little in all, and probably a little more in meetings. The current version was not run on these clips. It wrote the same words as the tested ones on all other recordings we compared.
+
+**Live calls.** On the same clips with a short pause around each one, the final texts have 6.56% word error, the original 6.46% on the same sound (+0.10, -0.05 to +0.25). Pauses make the original worse too. While somebody speaks, a call takes 15.6% of an i5-8400 core with early words and 8.0% without. On servers a call with early words takes about 7% of a core on Granite Rapids, 11% on Emerald Rapids and 12% on Zen 4. A word first appears after about 1.2 s in the middle.
 
 ## Try it
 
