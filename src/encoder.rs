@@ -1257,7 +1257,15 @@ pub(crate) mod tests {
                 .run(&mel[..heard * 8 * bands], first..heard, &mut x, &mut worker);
             for (i, held) in held.iter_mut().enumerate() {
                 let [mut q, mut k, mut v, mut g] = [0; 4].map(|_| vec![0.; n * d]);
-                encoder.before(i, &encoder.layers[i], first, &mut x, [&mut q, &mut k, &mut v], &rotary, &mut worker);
+                encoder.before(
+                    i,
+                    &encoder.layers[i],
+                    first,
+                    &mut x,
+                    [&mut q, &mut k, &mut v],
+                    &rotary,
+                    &mut worker,
+                );
                 let join = |old: &[f32], new: &[f32]| [old, new].concat();
                 let (all_k, all_v) = (join(&held[0], &k), join(&held[1], &v));
                 encoder.attend(i, &mut q, &all_k, &all_v, None, &mut worker);

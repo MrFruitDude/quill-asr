@@ -601,10 +601,16 @@ mod tests {
                             assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()));
                             let write = |session: &mut Session, ahead| {
                                 let guesses = Guesses::new([vec![5; 20]], ahead);
-                                session.answer(want.clone(), PROMPT.to_vec(), guesses, 50, &NEVER).unwrap()
+                                session
+                                    .answer(want.clone(), PROMPT.to_vec(), guesses, 50, &NEVER)
+                                    .unwrap()
                             };
                             for ahead in [0, 7] {
-                                assert_eq!(write(&mut plain, ahead), write(&mut small, ahead), "{format:?}, {limit}");
+                                assert_eq!(
+                                    write(&mut plain, ahead),
+                                    write(&mut small, ahead),
+                                    "{format:?}, {limit}"
+                                );
                             }
                         }
                     }

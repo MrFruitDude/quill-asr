@@ -469,12 +469,12 @@ fn pieces_of_a_matrix_give_the_same_bits() {
                         let piece = piece.over(piece.bytes(), &copy);
                         let mut got = vec![0.0; n * range.len()];
                         matmul(&piece, &x, n, None, &mut got, &mut s);
-                        let part: Vec<f32> = want
-                            .chunks(rows)
-                            .flat_map(|y| &y[range.clone()])
-                            .copied()
-                            .collect();
-                        same_bits(&got, &part, &format!("{} {format:?} {rows} x {cols}, rows {range:?}", b.name));
+                        let part: Vec<f32> = want.chunks(rows).flat_map(|y| &y[range.clone()]).copied().collect();
+                        same_bits(
+                            &got,
+                            &part,
+                            &format!("{} {format:?} {rows} x {cols}, rows {range:?}", b.name),
+                        );
                         let (mut a, mut b) = (vec![0.0; cols], vec![0.0; cols]);
                         p.row(range.end - 1, &mut a);
                         piece.row(range.len() - 1, &mut b);
@@ -491,14 +491,24 @@ fn pieces_of_a_matrix_give_the_same_bits() {
 #[test]
 fn parts_of_a_file_come_as_they_are() {
     let path = std::env::temp_dir().join(format!("quill-test-{}-disk", std::process::id()));
-    let all: Vec<u8> = (0..70_001u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let all: Vec<u8> = (0..70_001u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
     std::fs::write(&path, &all).unwrap();
     let file = std::fs::File::open(&path).unwrap();
     let (map, mut disk) = (Bytes::map(&file).unwrap(), Disk::new(&file).unwrap());
     // Another file takes the name. The first one stays what is read.
     std::fs::remove_file(&path).unwrap();
     let mut buffer = Vec::new();
-    for place in [0..1, 0..70_001, 4096..8192, 64..65, 69_999..70_001, 8191..8193, 5000..5000] {
+    for place in [
+        0..1,
+        0..70_001,
+        4096..8192,
+        64..65,
+        69_999..70_001,
+        8191..8193,
+        5000..5000,
+    ] {
         disk.in_place = false;
         let (copy, left) = disk.bring(&map.part(place.clone()).unwrap(), buffer);
         assert!(copy.as_slice() == &all[place.clone()] && left.is_none(), "{place:?}");
