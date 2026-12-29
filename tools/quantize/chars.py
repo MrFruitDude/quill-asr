@@ -1,6 +1,6 @@
 """Characters changed against fp32, and character error against the human text, per language: chars.py OUT.jsonl META.jsonl
 
-For the languages that bench's word error does not cover. Case, punctuation and spaces do not count.
+For languages without a good word error. Case, punctuation and spaces do not count.
 """
 import collections
 import json

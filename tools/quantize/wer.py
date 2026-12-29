@@ -1,6 +1,6 @@
 """Word error per source with paired intervals and error kinds: wer.py SCORE.py SET OUT.jsonl
 
-Normalizer and alignment are those of bench's score.py, which is loaded from SCORE.py. OUT.jsonl comes from run.py.
+Normalizer and alignment are those of a separate score.py, which is loaded from SCORE.py. OUT.jsonl comes from run.py.
 """
 import json
 import sys

@@ -1,4 +1,4 @@
-"""Our fp32 texts against those of `reference`: compare_ref.py OUT.jsonl practice_texts.jsonl. Also prints run.py's summaries."""
+"""Our fp32 texts against those of the original model: compare_ref.py OUT.jsonl practice_texts.jsonl. Also prints run.py's summaries."""
 import json
 import sys
 

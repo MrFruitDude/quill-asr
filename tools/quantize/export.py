@@ -1,4 +1,4 @@
-"""Turn run.py's output into one text file per mix, for bench/tools/score.py: export.py OUT.jsonl DIR"""
+"""Turn run.py's output into one text file per mix, for a separate scoring script: export.py OUT.jsonl DIR"""
 import json
 import os
 import re

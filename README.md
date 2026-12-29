@@ -10,12 +10,12 @@ Quill is an independent project. It is not made or endorsed by Cohere.
 
 ## Where it stands
 
-Our own measurements from 28 December 2026, one thread, 4-bit weights. A separate benchmark has not confirmed all of them yet.
+Our own measurements from 28 December 2026, one thread, 4-bit weights. The Apple row comes from a benchmark of the whole program. The Intel row is the program's own timing on a busy machine and still has to be confirmed that way.
 
 | 25 s recording | Speed, times real time | Peak memory, model included |
 |---|---:|---:|
 | Intel i5-8400 (AVX2, 2017) | 16.3 | 241 MB |
-| Apple M1 | 22.5 | 253 MB |
+| Apple M1 | 23.5 | 250 MB |
 
 Speed is seconds of audio per second of processor time. Only about 20 MB of the memory belongs to one process. The rest is the weights file, which several processes share.
 
@@ -25,7 +25,7 @@ Speed is seconds of audio per second of processor time. Only about 20 MB of the 
 
 ## Try it
 
-You need Rust 1.90 or newer and about 1.5 GB of disk space for the model and the packed file.
+You need Rust 1.98 or newer and about 1.5 GB of disk space for the model and the packed file.
 
 ```sh
 git clone https://github.com/MrFruitDude/quill-asr && cd quill-asr

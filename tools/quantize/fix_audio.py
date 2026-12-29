@@ -1,6 +1,6 @@
 """Replace the en, fr and es FLEURS clips of the splits `calib` and `lang`: fix_audio.py DATA_DIR
 
-The `practice` set of `bench` takes the first sentences of the same dev archives, so the first download overlapped it.
+Our own test set takes the first sentences of the same dev archives, so the first download overlapped it.
 This skips the first 60 sentences of each archive (practice uses about 30) and takes later ones.
 """
 import csv

@@ -2,7 +2,7 @@
 
 PLAN is a json list of mixes: {"name", "act": [bits, block] or null, "rules": [[regex, [bits, block, search]], ...]}.
 The first rule that matches a matrix wins; no match = f32. Work is saved after every 20 reference clips and after
-every mix (one minute or so); finished parts are skipped on the next start. Between them turn.py looks at the queue.
+every mix (one minute or so); finished parts are skipped on the next start. Between them turn.py checks the limits.
 
 For every clip the fp32 model's own greedy tokens are forced on the decoder. If the best token is the same at every
 step, greedy decoding would give the same text, so only clips with a flip are decoded again.
@@ -36,7 +36,7 @@ def load_clips(meta, splits):
         m = json.loads(line)
         if splits and m["split"] not in splits:
             continue
-        if "id" in m:  # a manifest of bench
+        if "id" in m:  # a manifest of the test set
             m.update(name=m["id"], lang=m["language"])
         x, sr = sf.read(f"{root}/{m['file']}" if "file" in m else f"{root}/wav/{m['name']}.wav", dtype="float32")
         assert sr == 16000 and x.ndim == 1

@@ -1,4 +1,4 @@
-"""Prompt ids and detokenization, after reference/SPEC.md sections 6 and 8. No tokenizer library needed."""
+"""Prompt ids and detokenization. No tokenizer library needed."""
 import json
 
 LANG = dict(ar=28, de=76, el=77, en=62, es=169, fr=69, it=97, ja=98, ko=110, nl=60, pl=148, pt=149, vi=194, zh=50)
