@@ -35,6 +35,8 @@ pub mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx2_blocks;
 #[cfg(target_arch = "x86_64")]
+mod avx512;
+#[cfg(target_arch = "x86_64")]
 pub mod vnni;
 
 #[cfg(target_arch = "aarch64")]
@@ -209,11 +211,15 @@ pub fn available() -> Vec<&'static Backend> {
     let mut v: Vec<&'static Backend> = Vec::new();
     #[cfg(target_arch = "x86_64")]
     {
+        // Behind AVX2, a backend is tested but never chosen on its own.
+        let first = vnni::avx512_is_faster();
+        if first {
+            v.push(&vnni::AVX512);
+        }
         if avx2::supported() {
             v.push(&avx2::BACKEND);
         }
-        // Behind AVX2, so that they are tested but never chosen on their own: nobody has measured their speed.
-        if vnni::avx512_supported() {
+        if vnni::avx512_supported() && !first {
             v.push(&vnni::AVX512);
         }
         if vnni::avx_supported() {
@@ -232,19 +238,41 @@ pub fn available() -> Vec<&'static Backend> {
     v
 }
 
+static BEST: OnceLock<&'static Backend> = OnceLock::new();
+
 /// The backend used by the free functions. `QUILL_KERNELS=scalar` (or another name) overrides the choice.
 pub fn best() -> &'static Backend {
-    static BEST: OnceLock<&'static Backend> = OnceLock::new();
-    BEST.get_or_init(|| {
-        let all = available();
-        if let Ok(name) = std::env::var("QUILL_KERNELS") {
-            if let Some(b) = all.iter().find(|b| b.name == name) {
-                return b;
-            }
-            eprintln!("QUILL_KERNELS={name} is not available here, using {}", all[0].name);
+    BEST.get_or_init(|| choose(None))
+}
+
+/// Weights that are packed already decide: takes the best backend of this CPU that reads `layout`, unless one is in use or
+/// named in `QUILL_KERNELS`. False if the backend now in use cannot read it.
+pub fn best_for(layout: &str) -> bool {
+    BEST.get_or_init(|| choose(Some(layout))).layout == layout
+}
+
+fn choose(layout: Option<&str>) -> &'static Backend {
+    let all = available();
+    if let Ok(name) = std::env::var("QUILL_KERNELS") {
+        if let Some(b) = all.iter().find(|b| b.name == name) {
+            return b;
         }
-        all[0]
-    })
+        eprintln!("QUILL_KERNELS={name} is not available here, using {}", all[0].name);
+    }
+    // The last one is `scalar`, far too slow to be somebody's wish.
+    let fast = &all[..all.len() - 1];
+    match layout.and_then(|l| fast.iter().find(|b| b.layout == l)) {
+        Some(b) => {
+            if b.layout != all[0].layout {
+                eprintln!(
+                    "the weights are packed for {}. This CPU is faster with {}: pack them again here",
+                    b.name, all[0].name
+                );
+            }
+            b
+        }
+        None => all[0],
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------

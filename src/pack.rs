@@ -45,8 +45,8 @@ impl ModelFile {
         let index = bytes.get(16..end).ok_or("the file is cut short")?;
         let index: Value = serde_json::from_slice(index)?;
         let portable = index["layout"] == "portable";
-        if !portable && index["layout"] != Packed::layout() {
-            let made = index["layout"].as_str().unwrap_or("unknown");
+        let made = index["layout"].as_str().unwrap_or("unknown");
+        if !portable && !kernels::best_for(made) {
             let want = Packed::layout();
             return Err(format!("this file is laid out for {made}, but this CPU needs {want}. Pack it again").into());
         }
