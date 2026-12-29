@@ -6,6 +6,7 @@ Nothing printed here contains a transcript. Exit code: 0 all passed and nothing 
 differs, 2 something could not be built or run.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -396,6 +397,35 @@ def script(ready):
         fail(1, f"the script ended with {code}")
 
 
+BLOOD = "0.0.26"
+BLOOD_ARCHIVES = {
+    ("Linux", "x86_64"): ("linux-x86_64", "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"),
+    ("Linux", "aarch64"): ("linux-arm64", "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"),
+    ("Darwin", "arm64"): ("macos-arm64", "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"),
+}
+
+
+def blood():
+    """The Blood compiler (MIT, github.com/anomalyco/blood) for scripts: `$BLOOD`, and on the PATH."""
+    target, digest = BLOOD_ARCHIVES[(platform.system(), platform.machine())]
+    folder = work / "blood"
+    folder.mkdir()
+    name = f"blood-{BLOOD}-{target}.tar.gz"
+    for file in ("SHA256SUMS.txt", name):
+        url = f"https://github.com/anomalyco/blood/releases/download/v{BLOOD}/{file}"
+        subprocess.run(["curl", "-L", "--fail", "--silent", "--show-error", "--retry", "5", "-o", str(folder / file), url],
+                       check=True)
+    listed = [line.split()[0] for line in (folder / "SHA256SUMS.txt").read_text().splitlines() if line.endswith(name)]
+    found = hashlib.sha256((folder / name).read_bytes()).hexdigest()
+    if listed != [found] or found != digest:
+        raise RuntimeError(f"{name}: sha256 {found}, listed {listed}, expected {digest}")
+    subprocess.run(["tar", "-xzf", str(folder / name), "-C", str(folder)], check=True)
+    program = next(p for p in sorted(folder.glob("*/blood")) if p.is_file())
+    os.environ["BLOOD"] = str(program)
+    os.environ["PATH"] = f"{program.parent}{os.pathsep}{os.environ['PATH']}"
+    say(f"Blood {BLOOD} ({target}), sha256 checked")
+
+
 def guarded(step, *args):
     try:
         step(*args)
@@ -405,6 +435,8 @@ def guarded(step, *args):
 
 say(f"base commit {base_commit[:7]}, steps: {', '.join(steps)}")
 cpu()
+if request.get("blood"):
+    guarded(blood)
 ready = []
 if not request.get("build", True):
     guarded(script, [])
