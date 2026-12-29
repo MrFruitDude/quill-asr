@@ -12,10 +12,14 @@
 //! - **Early words.** They come from steps through all layers ([`Call::early`]). After a pause in a long turn the upper half
 //!   and the text start afresh. What was said before then comes from a pass over the turn so far, like a final text.
 //!
+//! Each of these texts is close to the one before it, so the decoder gets the last ones as guesses ([`crate::guess`]). That makes it
+//! faster and changes nothing else.
+//!
 //! A [`Call`] holds only what one conversation has to remember. The working memory is in a [`Session`], which any number of
 //! calls on the same thread can share. The rules and numbers are those of the simulator that the measurements were made with.
 use crate::audio::RATE;
 use crate::encoder::{self, MELS, Past};
+use crate::guess::Guesses;
 use crate::mel::{self, Level};
 use crate::{Model, NEVER, Request, Result, Session, chunk, tokenizer};
 use std::ops::Range;
@@ -118,6 +122,9 @@ pub struct Call<'a> {
     parts: Vec<String>,
     /// The text of everything up to a pause that still lasts.
     ready: Option<Vec<u32>>,
+    /// The last text of everything up to some pause, and whether it knows more than the last early words. Only good for guesses.
+    passed: Vec<u32>,
+    newer: bool,
     pub alarms: Alarms,
     /// What to do after the last alarm.
     next: Pass,
@@ -134,7 +141,7 @@ pub struct Call<'a> {
     /// Frames that the last step saw.
     seen: usize,
     /// The text from before that.
-    said: String,
+    said: Vec<u32>,
     /// A pause that was long enough to start afresh in is over, and nobody had the time.
     missed: Option<Fresh>,
     /// What the last pass wrote, and how much of it is settled.
@@ -207,6 +214,8 @@ enum Pass {
 pub struct Job {
     work: Work,
     prompt: Vec<u32>,
+    /// Texts that should be close.
+    likely: [Vec<u32>; 2],
     heard: usize,
     /// For every frame, how many frames with speech come after it.
     after: Vec<u16>,
@@ -260,7 +269,8 @@ impl Job {
         let partly = matches!(self.work, Work::Upper(_));
         // One token more than allowed is enough to know.
         let most = if partly { self.most + 1 } else { usize::MAX };
-        let (tokens, farthest) = session.answer(&[&encoded], self.prompt.clone(), most, stop)?;
+        let guesses = Guesses::new(self.likely, session.guesses);
+        let (tokens, farthest) = session.answer(&[&encoded], self.prompt.clone(), guesses, most, stop)?;
         done.tokens = strip(tokens, self.prompt.len(), model.config.end_token);
         let unheard = self.after.get(farthest).copied().unwrap_or(0);
         if partly && done.tokens.len() > self.most {
@@ -318,6 +328,8 @@ impl<'a> Call<'a> {
             flat: true,
             parts: Vec::new(),
             ready: None,
+            passed: Vec::new(),
+            newer: false,
             alarms: Alarms::default(),
             next: Pass::Full,
             lower: Past::new(size, 0..lower),
@@ -327,7 +339,7 @@ impl<'a> Call<'a> {
             encoded: Vec::new(),
             open: Vec::new(),
             seen: 0,
-            said: String::new(),
+            said: Vec::new(),
             missed: None,
             tokens: Vec::new(),
             settled: 0,
@@ -450,11 +462,21 @@ impl<'a> Call<'a> {
         Some(Job {
             work,
             prompt: self.prompt.clone(),
+            likely: self.likely(),
             heard: self.heard,
             after: self.pauses.speech_after(count),
             most: MOST + MOST * self.pauses.speech(count) / 100,
             expected: self.steps.trim && pass != Pass::Uncut && cut && self.all.heard,
         })
+    }
+
+    /// What the turn so far says, as far as anybody knows, the newest text first.
+    fn likely(&self) -> [Vec<u32>; 2] {
+        let mut both = [self.passed.clone(), [&self.said[..], &self.tokens].concat()];
+        if !self.newer {
+            both.reverse();
+        }
+        both
     }
 
     /// Where the final text ends. Without the quiet that is with the last speech. If there was none, whoever spoke was too soft for us.
@@ -505,6 +527,7 @@ impl<'a> Call<'a> {
     /// Keeps a finished job in case the turn ends in this pause. If the speaker has gone on, it is dropped. Returns false if the
     /// text is wrong and a [`Call::next_job`] should take its place. That happens twice at most.
     pub fn keep(&mut self, done: Done) -> bool {
+        (self.passed, self.newer) = (done.tokens.clone(), true);
         if let Some(alarm) = done.alarm {
             self.alarmed(alarm);
             return false;
@@ -524,10 +547,10 @@ impl<'a> Call<'a> {
     pub fn cut(&mut self, session: &mut Session) {
         let from = chunk::EARLIEST - self.start;
         let end = chunk::EARLIEST + chunk::quietest(&self.samples[from..from + chunk::LONGEST - chunk::EARLIEST]);
-        let text = self.pass(self.energy_until(end), false, session);
+        let tokens = self.pass(self.energy_until(end), false, session);
         let rest = self.samples.split_off(end - self.start);
         self.clear();
-        self.parts.push(text);
+        self.parts.push(self.model.tokenizer.decode(&tokens));
         // The recording goes on in the middle of speech, so there is nothing to wait for.
         self.hear(&rest);
     }
@@ -538,26 +561,27 @@ impl<'a> Call<'a> {
             self.cut(session);
         }
         let last = match self.ready.take() {
-            Some(tokens) => self.model.tokenizer.decode(&tokens),
+            Some(tokens) => tokens,
             None => self.pass(self.energy_until(self.end()), true, session),
         };
         self.clear();
         self.onset = self.steps.onset();
         let mut parts = std::mem::take(&mut self.parts);
-        parts.push(last);
+        parts.push(self.model.tokenizer.decode(&last));
         tokenizer::join(&parts, self.spaced)
     }
 
     /// The text of these rows of energy, at once and in every way it takes. `last` if the turn ends with them.
-    fn pass(&mut self, mut energy: Vec<f32>, last: bool, session: &mut Session) -> String {
+    fn pass(&mut self, mut energy: Vec<f32>, last: bool, session: &mut Session) -> Vec<u32> {
         let mut pass = self.first();
         loop {
             let done = self
                 .job_for(energy.clone(), pass, session, &NEVER)
                 .and_then(|job| job.run(session, &NEVER));
-            let Some(done) = done else { return String::new() };
+            let Some(done) = done else { return Vec::new() };
+            (self.passed, self.newer) = (done.tokens.clone(), true);
             let Some(alarm) = done.alarm else {
-                return self.model.tokenizer.decode(&done.tokens);
+                return done.tokens;
             };
             self.alarmed(alarm);
             pass = self.next;
@@ -577,6 +601,7 @@ impl<'a> Call<'a> {
         (self.lead, self.quiet) = (Vec::new(), 0);
         self.flat = true;
         self.ready = None;
+        self.passed.clear();
         self.lower.restart(0);
         self.middle = Vec::new();
         self.said.clear();
@@ -715,7 +740,7 @@ impl<'a> Call<'a> {
                 speaking,
             } = self.fresh();
             self.said = match tokens {
-                Some(tokens) => self.model.tokenizer.decode(&tokens),
+                Some(tokens) => tokens,
                 None => {
                     let rows = frame * MELS * self.model.config.mels;
                     self.pass(self.energy[..rows].to_vec(), false, session)
@@ -761,7 +786,7 @@ impl<'a> Call<'a> {
         if !whole.starts_with(&settled) {
             settled.clear();
         }
-        let mut parts = [&self.parts[..], &[self.said.clone(), settled]].concat();
+        let mut parts = [&self.parts[..], &[decode(&self.said), settled]].concat();
         let settled = tokenizer::join(&parts, self.spaced);
         *parts.last_mut()? = whole;
         let text = tokenizer::join(&parts, self.spaced);
@@ -778,7 +803,10 @@ impl<'a> Call<'a> {
         // One token more than anybody can say is enough to know.
         let most = MOST + MOST * self.speech() / 100;
         let new = (most + 1).saturating_sub(self.settled);
-        let (tokens, _) = session.answer(&[&self.encoded, &self.open], tokens, new, &NEVER)?;
+        let mut guesses = Guesses::new(self.likely(), session.guesses);
+        guesses.see(&self.said);
+        guesses.see(&self.tokens[..self.settled]);
+        let (tokens, _) = session.answer(&[&self.encoded, &self.open], tokens, guesses, new, &NEVER)?;
         let tokens = strip(tokens, self.prompt.len(), self.model.config.end_token);
         if tokens.len() > most {
             // It goes round in circles. The last text is better.
@@ -786,7 +814,7 @@ impl<'a> Call<'a> {
         }
         let starts = |token| self.spaced == Some(false) || self.model.tokenizer.starts_word(token);
         self.settled = agreed(&self.tokens, &tokens, self.settled, starts);
-        self.tokens = tokens;
+        (self.tokens, self.newer) = (tokens, false);
         Some(())
     }
 

@@ -18,7 +18,7 @@
 //! Everything inside a block of inputs is integer, as the module text asks, so results equal `scalar`'s.
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
-use super::{Backend, Format, Packed, Quantized, Scratch, X_BLOCK, w_group};
+use super::{Backend, Format, Packed, Quantized, Scratch, X_BLOCK, last_rows, w_group};
 use std::arch::aarch64::*;
 use std::arch::is_aarch64_feature_detected;
 use std::sync::OnceLock;
@@ -1347,10 +1347,9 @@ fn attention_as(
             panels_f32(values, m, head, t, scores, t, None, q, q_stride);
         }
         row += m;
-        if row == n
-            && let Some(seen) = &mut seen
-        {
-            add_scaled(seen, &scores[(m - 1) * t..], 1.);
+        if let Some(seen) = &mut seen {
+            let (to, from) = last_rows(seen.len(), scores.len(), (n - row) * t);
+            add_scaled(&mut seen[to], &scores[from], 1.);
         }
     }
     buffers.scores = scores;

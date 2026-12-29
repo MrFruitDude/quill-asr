@@ -27,6 +27,7 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --pause 0.4       live: seconds a pause has to last before the final text is prepared
   --whole           live: take the final text from a full pass over the turn
   --trim            live: leave out the quiet before the first sound of a turn and after its last speech (a trial)
+  --guesses 7       live: check up to so many tokens of the text so far in one step. 0 is slower and gives the same texts
   --steps 24,12,24,100  live, in frames of 80 ms: how many become final at once, how many are heard after them, how often
                     early words come in between, and how far they go back before they start afresh in a pause
   --profile         print the CPU time of every part
@@ -42,6 +43,7 @@ struct Options {
     wait: bool,
     steady: bool,
     steps: Steps,
+    guesses: Option<usize>,
     profile: bool,
     trace: Option<PathBuf>,
     pack: Option<PathBuf>,
@@ -61,6 +63,7 @@ fn options() -> Result<Options> {
         wait: false,
         steady: false,
         steps: Steps::default(),
+        guesses: None,
         profile: false,
         trace: None,
         pack: None,
@@ -101,6 +104,7 @@ fn options() -> Result<Options> {
                 };
             }
             "--pause" => o.steps.pause = (value()?.parse::<f64>()? * 100.).round() as usize,
+            "--guesses" => o.guesses = Some(value()?.parse()?),
             "--steps" => {
                 let numbers = value()?;
                 let numbers: Vec<usize> = numbers
@@ -155,6 +159,7 @@ fn run() -> Result<()> {
         return Err("--share is only for finished clips".into());
     }
     session.share = o.share;
+    session.guesses = o.guesses.unwrap_or(session.guesses);
     if o.live && o.clips.is_empty() {
         serve::serve(&model, &mut session, &o.request, o.steps, o.steady)?;
     }
@@ -203,6 +208,8 @@ fn run() -> Result<()> {
             eprintln!("  {:<20} {spent:8.3} s {share:5.1} %", format!("{part:?}"));
         }
         eprintln!("  {:<20} {all:8.3} s, {:.2} times real time", "all", seconds / all);
+        let [steps, tokens] = session.workers[0].steps;
+        eprintln!("  the decoder wrote {tokens} tokens in {steps} steps");
         let [left, rows] = session.workers[0].rows;
         if rows > 0 {
             eprintln!("  feed-forward rows left: {:.1} %", 100. * left as f64 / rows as f64);
