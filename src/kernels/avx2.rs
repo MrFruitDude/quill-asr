@@ -1201,10 +1201,19 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
 // f32 products
 // ---------------------------------------------------------------------------------------------------------------------------
 
-/// c += a * w for `R` rows and 16 outputs over `k` inputs; `first` starts from zero.
+/// c += a * w for `R` rows and 16 outputs over `k` inputs; `first` starts from zero. `bias` is added at the very end.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn f32_rows<const R: usize>(a: *const f32, a_stride: usize, w: *const f32, k: usize, c: Out, first: bool) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn f32_rows<const R: usize>(
+    a: *const f32,
+    a_stride: usize,
+    w: *const f32,
+    k: usize,
+    c: Out,
+    first: bool,
+    bias: Option<&[f32; NR_F]>,
+) {
     // SAFETY: the callers provide k inputs for each row, k x 16 weights, and 16 values per row of c.
     unsafe {
         let mut t = [[_mm256_setzero_ps(); 2]; R];
@@ -1225,6 +1234,12 @@ unsafe fn f32_rows<const R: usize>(a: *const f32, a_stride: usize, w: *const f32
                 t[1] = _mm256_fmadd_ps(x, w1, t[1]);
             }
         }
+        if let Some(bias) = bias {
+            let bias = [_mm256_loadu_ps(bias.as_ptr()), _mm256_loadu_ps(bias.as_ptr().add(8))];
+            for t in t.iter_mut() {
+                *t = [_mm256_add_ps(t[0], bias[0]), _mm256_add_ps(t[1], bias[1])];
+            }
+        }
         for (i, t) in t.iter().enumerate() {
             _mm256_storeu_ps(c.t.add(i * c.stride), t[0]);
             _mm256_storeu_ps(c.t.add(i * c.stride + 8), t[1]);
@@ -1234,7 +1249,17 @@ unsafe fn f32_rows<const R: usize>(a: *const f32, a_stride: usize, w: *const f32
 
 /// All `m` rows for one panel of 16 outputs.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn f32_panel(m: usize, a: *const f32, a_stride: usize, w: *const f32, k: usize, c: Out, first: bool) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn f32_panel(
+    m: usize,
+    a: *const f32,
+    a_stride: usize,
+    w: *const f32,
+    k: usize,
+    c: Out,
+    first: bool,
+    bias: Option<&[f32; NR_F]>,
+) {
     let mut i = 0;
     while i < m {
         // SAFETY: rows i.. up to m exist in a and c.
@@ -1247,13 +1272,13 @@ unsafe fn f32_panel(m: usize, a: *const f32, a_stride: usize, w: *const f32, k: 
                 },
             );
             i += match m - i {
-                1 => (f32_rows::<1>(a, a_stride, w, k, c, first), 1).1,
-                2 => (f32_rows::<2>(a, a_stride, w, k, c, first), 2).1,
-                3 => (f32_rows::<3>(a, a_stride, w, k, c, first), 3).1,
-                4 => (f32_rows::<4>(a, a_stride, w, k, c, first), 4).1,
-                5 => (f32_rows::<5>(a, a_stride, w, k, c, first), 5).1,
-                7 | 8 => (f32_rows::<4>(a, a_stride, w, k, c, first), 4).1,
-                _ => (f32_rows::<6>(a, a_stride, w, k, c, first), 6).1,
+                1 => (f32_rows::<1>(a, a_stride, w, k, c, first, bias), 1).1,
+                2 => (f32_rows::<2>(a, a_stride, w, k, c, first, bias), 2).1,
+                3 => (f32_rows::<3>(a, a_stride, w, k, c, first, bias), 3).1,
+                4 => (f32_rows::<4>(a, a_stride, w, k, c, first, bias), 4).1,
+                5 => (f32_rows::<5>(a, a_stride, w, k, c, first, bias), 5).1,
+                7 | 8 => (f32_rows::<4>(a, a_stride, w, k, c, first, bias), 4).1,
+                _ => (f32_rows::<6>(a, a_stride, w, k, c, first, bias), 6).1,
             };
         }
     }
@@ -1278,19 +1303,23 @@ unsafe fn matmul_f32(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &
                 Out { t: part, stride: NR_F }
             };
             let panel = data.add(p * NR_F * cols);
+            let mut b = [0.0f32; NR_F];
+            if let Some(bias) = bias {
+                b[..outs].copy_from_slice(&bias[p * NR_F..][..outs]);
+            }
             let mut j = 0;
             loop {
                 let k = (cols - j).min(KC_F);
-                f32_panel(n, x.as_ptr().add(j), cols, panel.add(j * NR_F), k, c, j == 0);
+                let end = (j + k == cols).then_some(&b);
+                f32_panel(n, x.as_ptr().add(j), cols, panel.add(j * NR_F), k, c, j == 0, end);
                 j += k;
                 if j >= cols {
                     break;
                 }
             }
-            for i in 0..n {
-                for o in 0..outs {
-                    *to.t.add(i * to.stride + o) =
-                        *c.t.add(i * c.stride + o) + bias.map_or(0.0, |b| *b.get_unchecked(p * NR_F + o));
+            if outs < NR_F {
+                for i in 0..n {
+                    std::ptr::copy_nonoverlapping(c.t.add(i * c.stride), to.t.add(i * to.stride), outs);
                 }
             }
         }
@@ -1404,7 +1433,16 @@ unsafe fn gemm(
                         std::ptr::copy_nonoverlapping(from, to, width);
                     }
                 }
-                f32_panel(m, a.as_ptr().wrapping_add(l0), a_stride, packed, depth, out, l0 == 0);
+                f32_panel(
+                    m,
+                    a.as_ptr().wrapping_add(l0),
+                    a_stride,
+                    packed,
+                    depth,
+                    out,
+                    l0 == 0,
+                    None,
+                );
                 l0 += depth;
                 if l0 >= k {
                     break;
@@ -1584,7 +1622,7 @@ unsafe fn through_panels(
             };
             for j in (0..k).step_by(KC_F) {
                 let w = w.add(p * size + j * NR_F);
-                f32_panel(m, a.add(j), a_stride, w, (k - j).min(KC_F), c, j == 0);
+                f32_panel(m, a.add(j), a_stride, w, (k - j).min(KC_F), c, j == 0, None);
             }
         }
     }
