@@ -88,10 +88,10 @@ fn products(b: &Bench, backend: &'static Backend) {
         (4096, 768, &[32]),
     ];
     let decoder: [(usize, usize, &[usize]); 4] = [
-        (1024, 6144, &[1, 6]),
-        (3072, 1024, &[1]),
-        (1024, 1024, &[1]),
-        (1024, 16384, &[1, 2, 4]),
+        (1024, 6144, &[1, 2, 3, 4, 6]),
+        (3072, 1024, &[1, 2, 4, 6]),
+        (1024, 1024, &[1, 2, 4, 6]),
+        (1024, 16384, &[1, 2, 3, 4, 6]),
     ];
     for (cols, rows, ns) in encoder.into_iter().chain(decoder) {
         for format in [Format::F32, Format::Q8, Format::Q4] {
