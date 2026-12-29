@@ -1201,6 +1201,89 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
 // f32 products
 // ---------------------------------------------------------------------------------------------------------------------------
 
+macro_rules! f32_cell {
+    ($x:literal, $at:literal, $a:literal, $b:literal) => {
+        concat!(
+            concat!("vbroadcastss ymm14, dword ptr [", $x, " + ", $at, "]\n"),
+            concat!("vfmadd231ps ", $a, ", ymm14, ymm12\n"),
+            concat!("vfmadd231ps ", $b, ", ymm14, ymm13\n"),
+        )
+    };
+}
+
+macro_rules! f32_step {
+    ($at:literal, $w:literal) => {
+        concat!(
+            concat!("vmovups ymm12, ymmword ptr [{w} + ", $w, "]\n"),
+            concat!("vmovups ymm13, ymmword ptr [{w} + ", $w, " + 32]\n"),
+            f32_cell!("{x0}", $at, "ymm0", "ymm1"),
+            f32_cell!("{x0} + {s}", $at, "ymm2", "ymm3"),
+            f32_cell!("{x0} + 2*{s}", $at, "ymm4", "ymm5"),
+            f32_cell!("{x3}", $at, "ymm6", "ymm7"),
+            f32_cell!("{x3} + {s}", $at, "ymm8", "ymm9"),
+            f32_cell!("{x3} + 2*{s}", $at, "ymm10", "ymm11"),
+        )
+    };
+}
+
+/// t += a * w for 6 rows and 16 outputs over 2 * `pairs` inputs, at least one pair.
+///
+/// In assembly because the compiler walks from row to row with additions. Those 6 operations per input make 29, more than the CPU
+/// takes in while it multiplies. Here it is 22, and the two multipliers are the limit.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn f32_pairs_6(a: *const f32, a_stride: usize, w: *const f32, pairs: usize, t: &mut [[__m256; 2]; 6]) {
+    debug_assert!(pairs > 0);
+    let [[t0, t1], [t2, t3], [t4, t5], [t6, t7], [t8, t9], [t10, t11]] = t;
+    // SAFETY: reads 2 * pairs values at each of 6 rows of a, and 32 * pairs at w. Registers and flags are declared, the stack is
+    // not used.
+    unsafe {
+        asm!(
+            "2:",
+            f32_step!("0", "0"),
+            f32_step!("4", "64"),
+            "add {x0}, 8",
+            "add {x3}, 8",
+            "add {w}, 128",
+            "dec {pairs}",
+            "jnz 2b",
+            x0 = inout(reg) a => _,
+            x3 = inout(reg) a.wrapping_add(3 * a_stride) => _,
+            s = in(reg) a_stride * 4,
+            w = inout(reg) w => _,
+            pairs = inout(reg) pairs => _,
+            inout("ymm0") *t0, inout("ymm1") *t1, inout("ymm2") *t2, inout("ymm3") *t3,
+            inout("ymm4") *t4, inout("ymm5") *t5, inout("ymm6") *t6, inout("ymm7") *t7,
+            inout("ymm8") *t8, inout("ymm9") *t9, inout("ymm10") *t10, inout("ymm11") *t11,
+            out("ymm12") _, out("ymm13") _, out("ymm14") _,
+            options(nostack, readonly)
+        );
+    }
+}
+
+/// The same for `R` rows and `k` inputs, in assembly where it can be.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn f32_steps<const R: usize>(a: *const f32, a_stride: usize, w: *const f32, k: usize, t: &mut [[__m256; 2]; R]) {
+    let mut done = 0;
+    // SAFETY: the callers provide k inputs for each row and k x 16 weights.
+    unsafe {
+        if let (Ok(t), 2..) = (<&mut [[__m256; 2]; 6]>::try_from(t.as_mut_slice()), k) {
+            f32_pairs_6(a, a_stride, w, k / 2, t);
+            done = k / 2 * 2;
+        }
+        for j in done..k {
+            let w0 = _mm256_loadu_ps(w.add(j * NR_F));
+            let w1 = _mm256_loadu_ps(w.add(j * NR_F + 8));
+            for (i, t) in t.iter_mut().enumerate() {
+                let x = _mm256_broadcast_ss(&*a.add(i * a_stride + j));
+                t[0] = _mm256_fmadd_ps(x, w0, t[0]);
+                t[1] = _mm256_fmadd_ps(x, w1, t[1]);
+            }
+        }
+    }
+}
+
 /// c += a * w for `R` rows and 16 outputs over `k` inputs; `first` starts from zero. `bias` is added at the very end.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
@@ -1225,15 +1308,7 @@ unsafe fn f32_rows<const R: usize>(
                 ];
             }
         }
-        for j in 0..k {
-            let w0 = _mm256_loadu_ps(w.add(j * NR_F));
-            let w1 = _mm256_loadu_ps(w.add(j * NR_F + 8));
-            for (i, t) in t.iter_mut().enumerate() {
-                let x = _mm256_broadcast_ss(&*a.add(i * a_stride + j));
-                t[0] = _mm256_fmadd_ps(x, w0, t[0]);
-                t[1] = _mm256_fmadd_ps(x, w1, t[1]);
-            }
-        }
+        f32_steps(a, a_stride, w, k, &mut t);
         if let Some(bias) = bias {
             let bias = [_mm256_loadu_ps(bias.as_ptr()), _mm256_loadu_ps(bias.as_ptr().add(8))];
             for t in t.iter_mut() {
