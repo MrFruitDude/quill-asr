@@ -757,6 +757,75 @@ fn attention_with_nearly_all_weight_on_few_frames() {
     }
 }
 
+/// The wider x86 backends promise the bits of AVX2, not only its accuracy: then a program gives the same text on all of them.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn wider_backends_give_the_bits_of_avx2() {
+    if !avx2::supported() {
+        return;
+    }
+    let mut rng = Rng(15);
+    let mut s = Scratch::new();
+    let old = &avx2::BACKEND;
+    for b in available()
+        .into_iter()
+        .filter(|b| b.name.starts_with("avx") && b.name != old.name)
+    {
+        for case in 0..300 {
+            let n = if case < 70 { case } else { rng.below(3000) };
+            let mut x = rng.normals(n, [0.1, 1.0, 10.0, 100.0][case % 4]);
+            for (v, special) in
+                x.iter_mut()
+                    .zip([0.0, -0.0, 88.0, -87.0, -104.0, 200.0, 1e-30, 1e-41, f32::NEG_INFINITY])
+            {
+                if case % 5 == 0 {
+                    *v = special;
+                }
+            }
+            let up = rng.normals(n, 1.0);
+            let mut both = |f: &dyn Fn(&Backend, &mut Vec<f32>, &mut Scratch), what: &str| {
+                let (mut a, mut w) = (x.clone(), x.clone());
+                f(b, &mut a, &mut s);
+                f(old, &mut w, &mut s);
+                same_bits(&a, &w, &format!("{} {what} n={n}, against avx2", b.name));
+            };
+            both(&|b, x, _| (b.silu)(x), "silu");
+            both(&|b, x, _| b.swiglu(&x.clone(), &up, x), "swiglu");
+            both(&|b, x, _| b.glu(&up, &x.clone(), x), "glu");
+            both(&|b, x, _| (b.exp)(x), "exp");
+            both(&|b, x, _| b.add_scaled(x, &up, 0.37), "add_scaled");
+            if n > 0 {
+                both(&|b, x, _| b.softmax_rows(x, n), "softmax");
+                both(&|b, x, _| b.rms_norm(&x.clone(), &up, 2.44e-10, x), "rms_norm");
+            }
+        }
+        for case in 0..80 {
+            let (t, head, n) = match case {
+                0 => (438, 96, 32),
+                1 => (317, 128, 1),
+                _ => (1 + rng.below(200), 1 + rng.below(130), 1 + rng.below(40)),
+            };
+            let k = rng.normals(t * head, [0.2, 4.0][case % 2]);
+            let v = rng.normals(t * head, 1.0);
+            let start = rng.normals(n * head, 1.0);
+            let mut run = |b: &Backend| {
+                let mut packed = vec![f32::NAN; (b.attention_len)(t, head)];
+                b.attention_pack(&k, head, &v, head, t, head, &mut packed);
+                let (mut q, mut seen) = (start.clone(), vec![1.0; t]);
+                b.attention(&packed, t, head, &mut q, head, n, Some(&mut seen), &mut s);
+                q.extend(seen);
+                q
+            };
+            let (a, w) = (run(b), run(old));
+            same_bits(
+                &a,
+                &w,
+                &format!("{} attention t={t} head={head} n={n}, against avx2", b.name),
+            );
+        }
+    }
+}
+
 /// Shows which backends this CPU can run, so that a green result says what it covers. Written past the capture of the test
 /// runner on purpose: it hides what passing tests print.
 #[test]
@@ -787,6 +856,11 @@ fn show_what_this_cpu_can_run() {
 /// Kernels whose speed nobody has measured must not become the default by accident.
 #[test]
 #[cfg(target_arch = "x86_64")]
-fn the_default_is_avx2() {
-    assert_eq!(available()[0].name, "avx2");
+fn the_default_is_one_that_was_measured() {
+    let want = if vnni::avx512_is_faster() {
+        "avx512-vnni"
+    } else {
+        "avx2"
+    };
+    assert_eq!(available()[0].name, want);
 }

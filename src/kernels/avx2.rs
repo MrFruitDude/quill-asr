@@ -1893,7 +1893,7 @@ unsafe fn add_scaled(y: &mut [f32], x: &[f32], a: f32) {
 /// Sum of 8 lanes.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn sum8(v: __m256) -> f32 {
+pub(super) fn sum8(v: __m256) -> f32 {
     let v = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     let v = _mm_add_ps(v, _mm_movehl_ps(v, v));
     _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 1)))
@@ -1902,7 +1902,7 @@ fn sum8(v: __m256) -> f32 {
 /// The largest value of a row.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn largest(row: &[f32]) -> f32 {
+pub(super) fn largest(row: &[f32]) -> f32 {
     let mut top = _mm256_set1_ps(f32::NEG_INFINITY);
     let (whole, rest) = row.as_chunks::<8>();
     for v in whole {
