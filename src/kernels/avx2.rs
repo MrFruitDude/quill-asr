@@ -60,6 +60,7 @@ pub(super) const TABLE: Backend = Backend {
     rms_norm: |x, w, eps, y| unsafe { rms_norm(x, w, eps, y) },
     add_scaled: |y, x, a| unsafe { add_scaled(y, x, a) },
     rotate: |x, c, s| unsafe { rotate(x, c, s) },
+    joins: avx2_blocks::joins,
     feed_forward: Some(|w, x, n, bias, y, s| unsafe { avx2_blocks::feed_forward(w, x, n, bias, y, s) }),
     exp: |x| unsafe { exp(x) },
     log: |x| unsafe { log(x) },

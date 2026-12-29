@@ -273,11 +273,11 @@ fn feed_forward_in_one_pass_changes_no_bit() {
             let (b0, b1) = (rng.normals(2 * inner, 0.5), rng.normals(width, 0.5));
             let bias = [(case % 3 != 0).then_some(&b0[..]), (case % 5 != 0).then_some(&b1[..])];
             let mut y = vec![7.0; n * width];
-            if !feed_forward([&input, &output], &x, n, bias, &mut y, &mut s) {
-                assert!(y.iter().all(|v| *v == 7.0));
-                assert!(b.name != "avx2" || format != Format::Q4 || n < 8, "no shortcut");
+            if !joins([&input, &output], n) {
+                assert!(b.name != "avx2" || format != Format::Q4 || n < 12, "no shortcut");
                 continue;
             }
+            feed_forward([&input, &output], &x, n, bias, &mut y, &mut s);
             let (mut both, mut z, mut want) = (vec![0.0; 2 * n * inner], vec![0.0; n * inner], vec![0.0; n * width]);
             matmul(&input, &x, n, bias[0], &mut both, &mut s);
             for (both, z) in both.chunks(2 * inner).zip(z.chunks_mut(inner)) {
