@@ -1,0 +1,37 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [
+  "tests",
+  "lint",
+  "tokens",
+  "live",
+  "speed",
+  "kernels"
+ ],
+ "copies": 2,
+ "rounds": 20,
+ "kernel_filter": "Q4 1024->",
+ "base": "v1",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {
+    "QUILL_KERNELS": "avx2"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_KERNELS": "avx2"
+   },
+   "patch": "p2.patch"
+  }
+ ]
+}
