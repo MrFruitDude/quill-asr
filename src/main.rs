@@ -26,6 +26,7 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --early 1.92      live: early words every 0.96 or 1.92 s of speech, or off
   --pause 0.4       live: seconds a pause has to last before the final text is prepared
   --whole           live: take the final text from a full pass over the turn
+  --trim            live: leave out the quiet before the first sound of a turn and after its last speech (a trial)
   --steps 24,12,24,100  live, in frames of 80 ms: how many become final at once, how many are heard after them, how often
                     early words come in between, and how far they go back before they start afresh in a pause
   --profile         print the CPU time of every part
@@ -90,6 +91,7 @@ fn options() -> Result<Options> {
             "--wait" => o.wait = true,
             "--steady" => o.steady = true,
             "--whole" => o.steps.whole = true,
+            "--trim" => o.steps.trim = true,
             "--early" => {
                 (o.steps.words, o.steps.peek) = match value()?.as_str() {
                     "off" => (false, 0),
@@ -174,7 +176,7 @@ fn run() -> Result<()> {
         if o.json {
             let line = serde_json::json!({
                 "file": path, "text": clip.text, "seconds": clip.seconds, "tokens": clip.tokens, "alarms": clip.alarms.all(),
-                "unheard": clip.alarms.unheard, "too_much": clip.alarms.too_much,
+                "unheard": clip.alarms.unheard, "too_much": clip.alarms.too_much, "empty": clip.alarms.empty,
             });
             println!("{line}");
         } else {
@@ -265,11 +267,11 @@ fn live(
 /// Prepares the final text in a pause.
 fn prepare(call: &mut Call, session: &mut Session) {
     let never = AtomicBool::new(false);
-    let done = call.job(session, &never).and_then(|job| job.run(session, &never));
-    if done.is_some_and(|done| !call.keep(done))
-        && let Some(done) = call.whole_job(session).and_then(|job| job.run(session, &never))
+    let mut done = call.job(session, &never).and_then(|job| job.run(session, &never));
+    while let Some(now) = done
+        && !call.keep(now)
     {
-        call.keep(done);
+        done = call.next_job(session).and_then(|job| job.run(session, &never));
     }
 }
 

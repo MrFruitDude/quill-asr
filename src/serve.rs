@@ -4,7 +4,7 @@
 //! (16-bit samples, 16 kHz, mono), 1 the end of a turn, 2 the end of a call. Output: one line of JSON per event, `ready` once
 //! the model is loaded, `partial` with the whole text of the turn so far, and `final` exactly once per turn.
 use quill::audio::RATE;
-use quill::live::{Alarms, Call, Pauses, Steps};
+use quill::live::{Alarms, Call, Ear, Steps};
 use quill::{Model, Request, Result, Session};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -36,7 +36,7 @@ struct Line<'a> {
 pub fn serve(model: &Model, session: &mut Session, request: &Request, steps: Steps, steady: bool) -> Result<()> {
     say(&json!({"ready": true}))?;
     let (sender, events) = channel();
-    let reader = std::thread::spawn(move || read(&sender, steps.pause));
+    let reader = std::thread::spawn(move || read(&sender, steps));
     let mut lines: BTreeMap<u32, Line> = BTreeMap::new();
     // The call that last had its turn with early words.
     let mut last = 0u32;
@@ -136,7 +136,7 @@ fn handle<'a>(
             line.alarms = line.call.alarms;
             say(
                 &json!({"call": id, "turn": line.turn, "kind": "final", "text": text, "alarms": alarms.all(),
-                "unheard": alarms.unheard, "too_much": alarms.too_much}),
+                "unheard": alarms.unheard, "too_much": alarms.too_much, "empty": alarms.empty}),
             )?;
             line.turn += 1;
             line.paused = false;
@@ -157,14 +157,14 @@ fn prepare(line: &mut Line, session: &mut Session) {
         true => Arc::default(),
         false => line.resumed.clone(),
     };
-    let done = line
+    let mut done = line
         .call
         .job(session, &resumed)
         .and_then(|job| job.run(session, &resumed));
-    if done.is_some_and(|done| !line.call.keep(done))
-        && let Some(done) = line.call.whole_job(session).and_then(|job| job.run(session, &resumed))
+    while let Some(now) = done
+        && !line.call.keep(now)
     {
-        line.call.keep(done);
+        done = line.call.next_job(session).and_then(|job| job.run(session, &resumed));
     }
 }
 
@@ -176,9 +176,9 @@ fn say(line: &serde_json::Value) -> Result<()> {
 
 /// Reads frames until the input ends. It also listens for speech after a pause, so that work which has become useless stops at
 /// once, even while its packets still wait.
-fn read(events: &Sender<(u32, Event)>, pause: usize) -> Result<()> {
+fn read(events: &Sender<(u32, Event)>, steps: Steps) -> Result<()> {
     let mut input = std::io::stdin().lock();
-    let mut calls: BTreeMap<u32, (Pauses, Arc<AtomicBool>)> = BTreeMap::new();
+    let mut calls: BTreeMap<u32, (Ear, Arc<AtomicBool>)> = BTreeMap::new();
     let mut head = [0; 12];
     loop {
         match input.read_exact(&mut head) {
@@ -198,9 +198,9 @@ fn read(events: &Sender<(u32, Event)>, pause: usize) -> Result<()> {
                     .iter()
                     .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.)
                     .collect();
-                let fresh = || (Pauses::new(pause), Arc::default());
-                let (pauses, flag) = calls.entry(id).or_insert_with(fresh);
-                if pauses.resumed(&samples) {
+                let fresh = || (Ear::new(&steps), Arc::default());
+                let (ear, flag) = calls.entry(id).or_insert_with(fresh);
+                if ear.resumed(&samples) {
                     // Whoever still works for the pause before this keeps the old flag, and everything later gets a new one.
                     flag.store(true, Ordering::Relaxed);
                     *flag = Arc::default();

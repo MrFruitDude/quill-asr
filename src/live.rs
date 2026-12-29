@@ -6,7 +6,9 @@
 //! - **The final text.** The lower half of the layers can work that way without harm. The upper half needs the whole turn. So
 //!   its input is kept for every final frame, and when the speaker pauses, the upper half runs over the whole turn
 //!   ([`Call::job`]). That can start before anybody knows that the turn is over. If the text ends although there is speech
-//!   that it never looked at, it is thrown away, and a full pass over the turn replaces it ([`Call::whole_job`]).
+//!   that it never looked at, it is thrown away, and a full pass over the turn replaces it ([`Call::next_job`]).
+//! - **Quiet at the edges**, only with [`Steps::trim`]. A turn begins with its first sound, and the final text ends with the last
+//!   speech. If that gives no text although somebody spoke, a full pass over everything follows.
 //! - **Early words.** They come from steps through all layers ([`Call::early`]). After a pause in a long turn the upper half
 //!   and the text start afresh. What was said before then comes from a pass over the turn so far, like a final text.
 //!
@@ -36,6 +38,14 @@ pub struct Steps {
     pub whole: bool,
     /// A pause has to last this many steps of 10 ms before the final text is prepared. Shorter ones are mostly within a sentence.
     pub pause: usize,
+    /// Leave out the quiet before the first sound of a turn and after its last speech.
+    pub trim: bool,
+}
+
+impl Steps {
+    fn onset(&self) -> Option<Onset> {
+        self.trim.then(Onset::default)
+    }
 }
 
 impl Default for Steps {
@@ -48,6 +58,7 @@ impl Default for Steps {
             stretch: 100,
             whole: false,
             pause: 40,
+            trim: false,
         }
     }
 }
@@ -60,6 +71,11 @@ const UNHEARD: u16 = 15;
 const MOST: usize = 10;
 /// A look is worth its price if at least this share of the new sound is speech.
 const NEWS: f32 = 0.15;
+/// A turn begins with the first step of 10 ms that is this many dB above the quietest so far. The model takes the level of a turn
+/// from all of it, so quiet around the speech does harm. Too early costs nothing, too late costs a word.
+const SOUND: f64 = 4.;
+/// Steps of quiet before the turn that are kept, in case the text comes out empty without them.
+const LEAD: usize = 200;
 /// Early words start afresh after this many quiet steps of 10 ms.
 const REST: usize = 50;
 /// If nobody pauses until they go back twice as far as they should, they do so at the quietest of this many last frames.
@@ -81,6 +97,13 @@ pub struct Call<'a> {
     spaced: Option<bool>,
     steps: Steps,
 
+    /// Listens for the first sound of a turn, if the quiet before it is left out. Until then there is no turn.
+    onset: Option<Onset>,
+    /// The quiet before the turn, `quiet` samples of it, and then the first samples of the turn.
+    lead: Vec<f32>,
+    quiet: usize,
+    /// Listens to everything, the quiet before the turn included.
+    all: Pauses,
     /// Sound from sample `start` of the turn on: only what is still needed.
     samples: Vec<f32>,
     start: usize,
@@ -96,6 +119,8 @@ pub struct Call<'a> {
     /// The text of everything up to a pause that still lasts.
     ready: Option<Vec<u32>>,
     pub alarms: Alarms,
+    /// What to do after the last alarm.
+    next: Pass,
 
     lower: Past,
     /// What the lower half gave for every final frame.
@@ -133,6 +158,8 @@ pub struct Alarms {
     pub unheard: usize,
     /// It said more than anybody can say in that time.
     pub too_much: usize,
+    /// There was no text although somebody spoke, so the quiet at the edges was heard too. This is not one of [`Alarms::all`].
+    pub empty: usize,
 }
 
 impl Alarms {
@@ -140,6 +167,7 @@ impl Alarms {
         match alarm {
             Alarm::Unheard => self.unheard += 1,
             Alarm::TooMuch => self.too_much += 1,
+            Alarm::Empty => self.empty += 1,
         }
     }
 
@@ -148,6 +176,7 @@ impl Alarms {
         Alarms {
             unheard: self.unheard - before.unheard,
             too_much: self.too_much - before.too_much,
+            empty: self.empty - before.empty,
         }
     }
 
@@ -160,6 +189,18 @@ impl Alarms {
 enum Alarm {
     Unheard,
     TooMuch,
+    Empty,
+}
+
+/// Ways to a final text. Each is the answer to an alarm of the ones before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    /// The lower half is there already.
+    Upper,
+    /// Everything, as for a finished clip.
+    Full,
+    /// The same, with the quiet at the edges.
+    Uncut,
 }
 
 /// The work for a final text, separate from the call, so that another thread can do it while the call goes on listening.
@@ -171,6 +212,8 @@ pub struct Job {
     after: Vec<u16>,
     /// More tokens than this cannot be right.
     most: usize,
+    /// Somebody spoke, so there should be a text, and there is still another way to it.
+    expected: bool,
 }
 
 enum Work {
@@ -224,6 +267,8 @@ impl Job {
             done.alarm = Some(Alarm::TooMuch);
         } else if partly && unheard >= UNHEARD {
             done.alarm = Some(Alarm::Unheard);
+        } else if self.expected && model.tokenizer.decode(&done.tokens).is_empty() {
+            done.alarm = Some(Alarm::Empty);
         }
         Some(done)
     }
@@ -261,6 +306,10 @@ impl<'a> Call<'a> {
             prompt: model.prompt(request)?,
             spaced: request.spaced(),
             steps,
+            onset: steps.onset(),
+            lead: Vec::new(),
+            quiet: 0,
+            all: Pauses::new(steps.pause),
             samples: Vec::new(),
             start: 0,
             heard: 0,
@@ -270,6 +319,7 @@ impl<'a> Call<'a> {
             parts: Vec::new(),
             ready: None,
             alarms: Alarms::default(),
+            next: Pass::Full,
             lower: Past::new(size, 0..lower),
             middle: Vec::new(),
             upper: Past::new(size, lower..size.layers),
@@ -287,6 +337,24 @@ impl<'a> Call<'a> {
     /// Takes in new sound (16,000 samples per second, -1 to 1). This is cheap. Returns true if the speaker has just paused:
     /// a good moment for a [`Call::job`].
     pub fn push(&mut self, samples: &[f32]) -> bool {
+        self.all.resumed(samples);
+        let Some(onset) = &mut self.onset else {
+            return self.hear(samples);
+        };
+        let Some((quiet, mut lead)) = onset.push(samples) else {
+            return false;
+        };
+        let turn = lead.split_off(quiet);
+        (self.onset, self.lead, self.quiet) = (None, lead, quiet);
+        self.hear(&turn)
+    }
+
+    /// Sound of the turn itself.
+    fn hear(&mut self, samples: &[f32]) -> bool {
+        if self.quiet > 0 {
+            let missing = (self.quiet + EDGE).saturating_sub(self.lead.len());
+            self.lead.extend(samples.iter().take(missing));
+        }
         self.samples.extend_from_slice(samples);
         self.heard += samples.len();
         let bands = self.model.config.mels;
@@ -299,15 +367,6 @@ impl<'a> Call<'a> {
             self.flat = self.flat && !rows[done * bands..].chunks_exact(bands).any(changed);
             self.energy = rows;
         }
-        // Up to 30 s only the edge of the next frame is needed. After that the turn may have to be cut, anywhere, and the last
-        // frame before a cut is computed again.
-        let next = (whole * mel::HOP).min(chunk::EARLIEST - mel::HOP);
-        let needed = next.saturating_sub(mel::REACH + 1);
-        if needed > self.start {
-            self.samples.drain(..needed - self.start);
-            self.start = needed;
-        }
-
         let mut paused = false;
         for &x in samples {
             match self.pauses.next(x) {
@@ -326,6 +385,17 @@ impl<'a> Call<'a> {
                 }
                 None => {}
             }
+        }
+        // Up to 30 s only the edge of the next frame is needed, and the last frames before the end of the speech: they are computed
+        // again as if the sound ended there. After that the turn may have to be cut, anywhere, and the last frame before a cut is
+        // computed again.
+        let next = (whole * mel::HOP).min(chunk::EARLIEST - mel::HOP);
+        let needed = next
+            .saturating_sub(mel::REACH + 1)
+            .min(self.end().saturating_sub(2 * mel::REACH + mel::HOP));
+        if needed > self.start {
+            self.samples.drain(..needed - self.start);
+            self.start = needed;
         }
         paused
     }
@@ -357,13 +427,14 @@ impl<'a> Call<'a> {
     }
 
     /// The work for a text of what these rows of energy hold, from the start of the turn on.
-    fn job_for(&mut self, energy: Vec<f32>, whole: bool, session: &mut Session, stop: &AtomicBool) -> Option<Job> {
+    fn job_for(&mut self, energy: Vec<f32>, pass: Pass, session: &mut Session, stop: &AtomicBool) -> Option<Job> {
         let count = energy.len() / self.model.config.mels;
+        let cut = self.quiet > 0 || count < mel::frames(self.heard);
         let (t, width) = (encoder::frames(count), self.model.encoder.size.width);
         // The deviation of a single frame does not exist, and that of digital silence is zero: the features would be noise.
         let work = if count < 2 || self.flat {
             Work::Nothing
-        } else if whole {
+        } else if pass != Pass::Upper {
             Work::Whole(energy)
         } else {
             let known = t.min(self.lower.frames());
@@ -382,25 +453,60 @@ impl<'a> Call<'a> {
             heard: self.heard,
             after: self.pauses.speech_after(count),
             most: MOST + MOST * self.pauses.speech(count) / 100,
+            expected: self.steps.trim && pass != Pass::Uncut && cut && self.all.heard,
         })
+    }
+
+    /// Where the final text ends. Without the quiet that is with the last speech. If there was none, whoever spoke was too soft for us.
+    fn end(&self) -> usize {
+        match self.steps.trim && self.pauses.heard {
+            true => (self.pauses.loud.len() - self.pauses.quiet) * Pauses::STEP,
+            false => self.heard,
+        }
+    }
+
+    /// The first way to a final text.
+    fn first(&self) -> Pass {
+        if self.steps.whole { Pass::Full } else { Pass::Upper }
     }
 
     /// Everything for the final text of the turn so far. This runs the lower half for the frames that are still open, 3 s at
     /// most. The rest is in the job. Give its result back with [`Call::keep`]. Returns nothing if `stop` was set.
     pub fn job(&mut self, session: &mut Session, stop: &AtomicBool) -> Option<Job> {
-        self.job_for(self.energy_until(self.heard), self.steps.whole, session, stop)
+        self.job_for(self.energy_until(self.end()), self.first(), session, stop)
     }
 
-    /// The same as a full pass, as for a finished clip.
-    pub fn whole_job(&mut self, session: &mut Session) -> Option<Job> {
-        self.job_for(self.energy_until(self.heard), true, session, &NEVER)
+    /// The next way to the final text, after [`Call::keep`] has returned false.
+    pub fn next_job(&mut self, session: &mut Session) -> Option<Job> {
+        let energy = match self.next {
+            Pass::Uncut => self.uncut(self.energy_until(self.heard)),
+            _ => self.energy_until(self.end()),
+        };
+        self.job_for(energy, self.next, session, &NEVER)
+    }
+
+    /// Puts the quiet before the turn in front of the energy of its frames, unless that is more than one pass can take.
+    fn uncut(&self, energy: Vec<f32>) -> Vec<f32> {
+        if self.quiet + energy.len() / self.model.config.mels * mel::HOP > chunk::LONGEST {
+            return energy;
+        }
+        with_quiet(&self.model.mel, self.model.config.mels, &self.lead, self.quiet, energy)
+    }
+
+    /// Notes an alarm and what has to follow.
+    fn alarmed(&mut self, alarm: Alarm) {
+        self.alarms.count(alarm);
+        self.next = match alarm {
+            Alarm::Unheard | Alarm::TooMuch => Pass::Full,
+            Alarm::Empty => Pass::Uncut,
+        };
     }
 
     /// Keeps a finished job in case the turn ends in this pause. If the speaker has gone on, it is dropped. Returns false if the
-    /// text is wrong and a [`Call::whole_job`] should take its place.
+    /// text is wrong and a [`Call::next_job`] should take its place. That happens twice at most.
     pub fn keep(&mut self, done: Done) -> bool {
         if let Some(alarm) = done.alarm {
-            self.alarms.count(alarm);
+            self.alarmed(alarm);
             return false;
         }
         if self.pauses.quiet_since(self.heard - done.heard) {
@@ -418,11 +524,12 @@ impl<'a> Call<'a> {
     pub fn cut(&mut self, session: &mut Session) {
         let from = chunk::EARLIEST - self.start;
         let end = chunk::EARLIEST + chunk::quietest(&self.samples[from..from + chunk::LONGEST - chunk::EARLIEST]);
-        let text = self.pass(self.energy_until(end), session);
+        let text = self.pass(self.energy_until(end), false, session);
         let rest = self.samples.split_off(end - self.start);
         self.clear();
         self.parts.push(text);
-        self.push(&rest);
+        // The recording goes on in the middle of speech, so there is nothing to wait for.
+        self.hear(&rest);
     }
 
     /// The turn is over: its final text. The call is ready for the next turn.
@@ -432,26 +539,32 @@ impl<'a> Call<'a> {
         }
         let last = match self.ready.take() {
             Some(tokens) => self.model.tokenizer.decode(&tokens),
-            None => self.pass(self.energy_until(self.heard), session),
+            None => self.pass(self.energy_until(self.end()), true, session),
         };
         self.clear();
+        self.onset = self.steps.onset();
         let mut parts = std::mem::take(&mut self.parts);
         parts.push(last);
         tokenizer::join(&parts, self.spaced)
     }
 
-    fn pass(&mut self, energy: Vec<f32>, session: &mut Session) -> String {
-        let whole = self.steps.whole;
-        let mut run = |whole, session: &mut Session| {
-            self.job_for(energy.clone(), whole, session, &NEVER)?
-                .run(session, &NEVER)
-        };
-        let mut done = run(whole, session);
-        if let Some(alarm) = done.as_ref().and_then(|d| d.alarm) {
-            done = run(true, session);
-            self.alarms.count(alarm);
+    /// The text of these rows of energy, at once and in every way it takes. `last` if the turn ends with them.
+    fn pass(&mut self, mut energy: Vec<f32>, last: bool, session: &mut Session) -> String {
+        let mut pass = self.first();
+        loop {
+            let done = self
+                .job_for(energy.clone(), pass, session, &NEVER)
+                .and_then(|job| job.run(session, &NEVER));
+            let Some(done) = done else { return String::new() };
+            let Some(alarm) = done.alarm else {
+                return self.model.tokenizer.decode(&done.tokens);
+            };
+            self.alarmed(alarm);
+            pass = self.next;
+            if pass == Pass::Uncut {
+                energy = self.uncut(if last { self.energy_until(self.heard) } else { energy });
+            }
         }
-        done.map_or(String::new(), |d| self.model.tokenizer.decode(&d.tokens))
     }
 
     /// Forgets the sound, but not the texts of parts that are done.
@@ -460,6 +573,8 @@ impl<'a> Call<'a> {
         (self.start, self.heard, self.seen) = (0, 0, 0);
         self.energy = Vec::new();
         self.pauses = Pauses::new(self.steps.pause);
+        self.all = Pauses::new(self.steps.pause);
+        (self.lead, self.quiet) = (Vec::new(), 0);
         self.flat = true;
         self.ready = None;
         self.lower.restart(0);
@@ -603,7 +718,7 @@ impl<'a> Call<'a> {
                 Some(tokens) => self.model.tokenizer.decode(&tokens),
                 None => {
                     let rows = frame * MELS * self.model.config.mels;
-                    self.pass(self.energy[..rows].to_vec(), session)
+                    self.pass(self.energy[..rows].to_vec(), false, session)
                 }
             };
             self.refresh(frame);
@@ -677,7 +792,14 @@ impl<'a> Call<'a> {
 
     /// Bytes this call holds on to.
     pub fn memory(&self) -> usize {
-        let floats = [&self.samples, &self.energy, &self.middle, &self.encoded, &self.open];
+        let floats = [
+            &self.samples,
+            &self.lead,
+            &self.energy,
+            &self.middle,
+            &self.encoded,
+            &self.open,
+        ];
         let floats: usize = floats.iter().map(|v| v.capacity()).sum();
         4 * floats + self.lower.memory() + self.upper.memory()
     }
@@ -696,6 +818,23 @@ fn agreed(old: &[u32], new: &[u32], least: usize, starts_word: impl Fn(u32) -> b
     (least..=same).rev().find(whole).unwrap_or(least)
 }
 
+/// This many samples of the turn reach into its first two frames, and into those only: without the quiet before it they differ.
+const EDGE: usize = mel::HOP + mel::REACH;
+
+/// The energy of a turn with the quiet before it. `lead` holds `quiet` samples of that, whole steps, and [`EDGE`] of the turn.
+fn with_quiet(mel: &mel::Mel, bands: usize, lead: &[f32], quiet: usize, energy: Vec<f32>) -> Vec<f32> {
+    if quiet == 0 || lead.len() < quiet + EDGE || energy.len() < 2 * bands {
+        return energy;
+    }
+    let mut lead = lead.to_vec();
+    mel::emphasize(&mut lead, None);
+    let count = quiet / mel::HOP + 2;
+    let mut rows = vec![0.; count * bands];
+    mel.log_energy(&lead, 0, 0..count, &mut rows);
+    rows.extend_from_slice(&energy[2 * bands..]);
+    rows
+}
+
 /// Only the tokens after the prompt, without the end.
 fn strip(mut tokens: Vec<u32>, prompt: usize, end: u32) -> Vec<u32> {
     if tokens.last() == Some(&end) {
@@ -704,13 +843,99 @@ fn strip(mut tokens: Vec<u32>, prompt: usize, end: u32) -> Vec<u32> {
     tokens.split_off(prompt)
 }
 
-/// Tells speech from pauses by the energy of every 10 ms, against a slowly falling level of speech and a slowly rising one of
-/// noise.
-pub struct Pauses {
+/// Waits for the first sound of a turn.
+#[derive(Default)]
+struct Onset {
+    /// Sound that no step has used yet, and up to [`LEAD`] steps before it.
+    samples: Vec<f32>,
+    /// Steps of 10 ms in `samples` that are measured.
+    steps: usize,
+    level: Level10,
+    floor: Option<f64>,
+}
+
+impl Onset {
+    /// Once something was heard: all samples it still has, and how many of them came before that.
+    fn push(&mut self, samples: &[f32]) -> Option<(usize, Vec<f32>)> {
+        self.samples.extend_from_slice(samples);
+        while self.samples.len() >= (self.steps + 1) * Pauses::STEP {
+            let step = &self.samples[self.steps * Pauses::STEP..][..Pauses::STEP];
+            let level = step.iter().find_map(|&x| self.level.next(x))?;
+            let floor = self.floor.map_or(level, |f| f.min(level));
+            self.floor = Some(floor);
+            if level > floor + SOUND {
+                self.forget();
+                return Some((self.steps * Pauses::STEP, std::mem::take(&mut self.samples)));
+            }
+            self.steps += 1;
+        }
+        self.forget();
+        None
+    }
+
+    /// Drops what lies too far back.
+    fn forget(&mut self) {
+        let old = self.steps.saturating_sub(LEAD);
+        self.samples.drain(..old * Pauses::STEP);
+        self.steps -= old;
+    }
+}
+
+/// Tells when somebody goes on after a pause, as a [`Call`] does, but without one.
+pub struct Ear {
+    onset: Option<Onset>,
+    pauses: Pauses,
+}
+
+impl Ear {
+    /// For one turn.
+    pub fn new(steps: &Steps) -> Ear {
+        Ear {
+            onset: steps.onset(),
+            pauses: Pauses::new(steps.pause),
+        }
+    }
+
+    /// Takes in new sound. Returns true if somebody began to speak again.
+    pub fn resumed(&mut self, samples: &[f32]) -> bool {
+        let Some(onset) = &mut self.onset else {
+            return self.pauses.resumed(samples);
+        };
+        let Some((quiet, sound)) = onset.push(samples) else {
+            return false;
+        };
+        self.onset = None;
+        self.pauses.resumed(&sound[quiet..])
+    }
+}
+
+/// The energy of every step of 10 ms in dB, as the mean of this step and the two before it.
+#[derive(Default)]
+struct Level10 {
     sum: f64,
     count: usize,
-    /// The levels of the last two steps, the newest first.
     last: Option<[f64; 2]>,
+}
+
+impl Level10 {
+    fn next(&mut self, x: f32) -> Option<f64> {
+        self.sum += f64::from(x) * f64::from(x);
+        self.count += 1;
+        if self.count < Pauses::STEP {
+            return None;
+        }
+        let level = 10. * (self.sum / Pauses::STEP as f64 + 1e-9).log10();
+        (self.sum, self.count) = (0., 0);
+        let [one, two] = self.last.unwrap_or([level; 2]);
+        self.last = Some([level, one]);
+        Some((level + one + two) / 3.)
+    }
+}
+
+/// Tells speech from pauses by the energy of every 10 ms, against a slowly falling level of speech and a slowly rising one of
+/// noise.
+struct Pauses {
+    level: Level10,
     peak: f64,
     floor: Option<f64>,
     /// Quiet steps of 10 ms in a row, and how many of them make a pause.
@@ -733,12 +958,10 @@ enum Change {
 impl Pauses {
     const STEP: usize = RATE / 100;
 
-    pub fn new(least: usize) -> Pauses {
+    fn new(least: usize) -> Pauses {
         Pauses {
             least,
-            sum: 0.,
-            count: 0,
-            last: None,
+            level: Level10::default(),
             peak: -90.,
             floor: None,
             quiet: 0,
@@ -749,17 +972,7 @@ impl Pauses {
     }
 
     fn next(&mut self, x: f32) -> Option<Change> {
-        self.sum += f64::from(x) * f64::from(x);
-        self.count += 1;
-        if self.count < Pauses::STEP {
-            return None;
-        }
-        let level = 10. * (self.sum / Pauses::STEP as f64 + 1e-9).log10();
-        (self.sum, self.count) = (0., 0);
-        let [one, two] = self.last.unwrap_or([level; 2]);
-        self.last = Some([level, one]);
-        let smooth = (level + one + two) / 3.;
-
+        let smooth = self.level.next(x)?;
         self.peak = smooth.max(self.peak - 0.03);
         let floor = self.floor.map_or(smooth, |f| smooth.min(f + 0.02));
         self.floor = Some(floor);
@@ -783,8 +996,8 @@ impl Pauses {
     }
 
     /// Takes in new sound. Returns true if somebody began to speak again.
-    pub fn resumed(&mut self, samples: &[f32]) -> bool {
-        // Only the calls themselves need to know every step.
+    fn resumed(&mut self, samples: &[f32]) -> bool {
+        // Only a call needs to know every step.
         self.loud.clear();
         let mut resumed = false;
         for &x in samples {
@@ -877,6 +1090,73 @@ mod tests {
         // What is settled stays settled.
         assert_eq!(agreed(&[2, 4, 5], &[2, 4, 5], 2, starts), 2);
         assert_eq!(agreed(&[], &[2, 4], 0, starts), 0);
+    }
+
+    /// Pushes sound in packets. Returns how many samples came before the first sound, and that everything after them was kept.
+    fn onset(sound: &[f32], packet: usize) -> usize {
+        let mut onset = Onset::default();
+        for (i, part) in sound.chunks(packet).enumerate() {
+            if let Some((quiet, kept)) = onset.push(part) {
+                let end = (i * packet + packet).min(sound.len());
+                assert_eq!(kept, sound[end - kept.len()..end]);
+                assert!(quiet <= LEAD * Pauses::STEP);
+                return end - kept.len() + quiet;
+            }
+            assert!(onset.samples.len() < (LEAD + 1) * Pauses::STEP);
+        }
+        panic!("nothing heard");
+    }
+
+    #[test]
+    fn a_turn_begins_with_its_first_sound() {
+        let mut seed = 3;
+        let sound = [noise(3., 0.0005, &mut seed), noise(1., 0.05, &mut seed)].concat();
+        // The size of the packets makes no difference.
+        for packet in [37, 1600, sound.len()] {
+            assert_eq!(onset(&sound, packet), 3 * RATE);
+        }
+    }
+
+    #[test]
+    fn a_word_that_starts_at_the_end_of_a_packet_is_whole() {
+        const PACKET: usize = RATE / 10;
+        let mut seed = 5;
+        for early in [1, 2, 8, 16, 48, 80, 159, 160, 161, 320] {
+            let (mut sound, start) = (noise(1.5, 0.0005, &mut seed), 5 * PACKET - early);
+            let word = noise(0.3, 0.2, &mut seed);
+            sound[start..start + word.len()].copy_from_slice(&word);
+            let at = onset(&sound, PACKET);
+            // Less than half a millisecond may be missing, and not more than one step is too much.
+            assert!(
+                at < start + 8 && at + Pauses::STEP > start,
+                "{early} samples: at {at}, not {start}"
+            );
+            assert_eq!(at, onset(&sound, sound.len()));
+        }
+    }
+
+    #[test]
+    fn the_quiet_before_a_turn_comes_back() {
+        let bands = 128;
+        let mel = mel::Mel::new(bands);
+        let mut seed = 7;
+        let sound = [noise(0.5, 0.0005, &mut seed), noise(1., 0.05, &mut seed)].concat();
+        let energy = |sound: &[f32]| {
+            let mut sound = sound.to_vec();
+            mel::emphasize(&mut sound, None);
+            let count = mel::frames(sound.len());
+            let mut rows = vec![0.; count * bands];
+            mel.log_energy(&sound, 0, 0..count, &mut rows);
+            rows
+        };
+        let quiet = 50 * Pauses::STEP;
+        let turn = energy(&sound[quiet..]);
+        let all = energy(&sound);
+        assert!(with_quiet(&mel, bands, &sound[..quiet + EDGE], quiet, turn.clone()) == all);
+        assert!(turn[..2 * bands] != all[50 * bands..52 * bands] && turn[2 * bands..] == all[52 * bands..]);
+        // Too little of the turn, or no quiet at all: nothing to put in front.
+        assert!(with_quiet(&mel, bands, &sound[..quiet], quiet, turn.clone()) == turn);
+        assert!(with_quiet(&mel, bands, &[], 0, turn.clone()) == turn);
     }
 
     #[test]

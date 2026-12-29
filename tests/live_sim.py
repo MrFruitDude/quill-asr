@@ -1,4 +1,4 @@
-"""live_sim.py QUILL MODEL_FOLDER SIM_FOLDER LANGUAGE CLIP.wav ... [--quiet BEFORE AFTER] [--four PACKED FIT_FOLDER]
+"""live_sim.py QUILL MODEL_FOLDER SIM_FOLDER LANGUAGE CLIP.wav ... [--quiet BEFORE AFTER] [--four PACKED FIT_FOLDER] [--trim]
 
 Plays clips through live mode and through a simulator in PyTorch, both at full precision with the 8-bit cache. The design was
 measured with the simulator. It is not in this repository: SIM_FOLDER holds its nano.py and sim.py. Compares what the lower half
@@ -7,6 +7,8 @@ gave for every frame, what the upper half made of it, and the text.
 Inputs are then rounded to 8 bits, where the smallest difference can decide between two steps. So the simulator also runs with
 its input changed by about a millionth, three times: quill may be twice as far off as that, and say what one of these runs says.
 --quiet puts that many seconds of very quiet noise around each clip, as a real turn has it.
+--trim: a turn begins with its first sound and ends with the last speech, and a clip without any text is run again with the quiet. The
+simulator follows the same steps.
 
 Needs torch, numpy, safetensors and tokenizers, and about 4 GB of memory in two processes, one after the other:
   uv run --no-project --with torch --with numpy --with safetensors --with 'tokenizers<1' python3 -I live_sim.py ...
@@ -28,6 +30,9 @@ if "--quiet" in args:
     i = args.index("--quiet")
     quiet = float(args[i + 1]), float(args[i + 2])
     del args[i : i + 3]
+trim = "--trim" in args
+if trim:
+    args.remove("--trim")
 packed = fit = None
 if "--four" in args:
     i = args.index("--four")
@@ -63,7 +68,7 @@ def ours(clip, folder):
     weights = [packed] if packed else [model, "--bits", "32"]
     command = [quill, "--model", *weights, "--language", language, "--json", "--trace", trace]
     # The final text after the last sample, so that both sides see the same frames.
-    command += ["--live", "--wait", "--early", "off", clip]
+    command += ["--live", "--wait", "--early", "off", *["--trim"] * trim, clip]
     # The simulator does not know the half precision that attention uses on ARM.
     exact = {**os.environ, "QUILL_ATTENTION": "f32"}
     line = subprocess.run(command, stdout=subprocess.PIPE, check=True, text=True, env=exact).stdout.splitlines()[-1]
@@ -89,8 +94,8 @@ with tempfile.TemporaryDirectory() as folder:
 
     import nano
     import torch
-    from nano import Nano, read_wav
-    from sim import RunningNorm, Sim, frames_of, live_plan
+    from nano import Nano, read_wav, rope
+    from sim import RunningNorm, Sim, State, frames_of, live_plan, quiet_steps, trim_start
 
     torch.set_grad_enabled(False)
     M = Nano(model, "cpu")
@@ -102,11 +107,31 @@ with tempfile.TemporaryDirectory() as folder:
     split = S.n_enc // 2
     bad = 0
 
-    def simulate(raw, plan, T):
-        low, _ = S.live(raw, RunningNorm(raw), plan, split, 125, lambda z: 0, lambda *a: None)
+    def write(top):
+        ids, _ = S.greedy(top, [top.shape[1]], [M.prompt(language)], [500])
+        return M.text(ids[0])
+
+    def simulate(raw, final, blocks):
+        """raw: mel of the turn as it came in, final: of the turn up to its last speech. Blocks become final as they come in, even
+        if they reach into the quiet behind the speech. The last step ends where the speech does."""
+        T = frames_of(len(final))
+        steps = [(c, 8 * z, raw) for c, z in blocks]
+        if not blocks or blocks[-1][0] < T:
+            steps.append((T, len(final), final))
+        state, low, done = State(S.n_enc), [], 0
+        for end, rows, mel in steps:
+            before = min(2, done)
+            mean, deviation = RunningNorm(mel).at(rows)
+            part = (mel[8 * (done - before) : rows] - mean) / (deviation + 1e-5)
+            x = S.subsample(part[None], [len(part)])[:, before:]
+            n = x.shape[1]
+            for i in range(split):
+                x = S.layer(i, x, S.valid([n]), rope(done, n, 96, S.dev), state, end - done, 125)
+            low.append(x[:, : end - done])
+            done = end
+        low = torch.cat(low, 1)[:, :T]
         top = S.final(S.layers(low, [T], start=split))
-        ids, _ = S.greedy(top, [T], [M.prompt(language)], [500])
-        return low[0].numpy(), top[0].numpy(), M.text(ids[0])
+        return low[0].numpy(), top[0].numpy(), write(top)
 
     def apart(want, have):
         return np.linalg.norm(want - have) / np.linalg.norm(want)
@@ -114,19 +139,32 @@ with tempfile.TemporaryDirectory() as folder:
     torch.manual_seed(5)
     for clip, (middle, encoded, line) in zip(clips, got):
         x = read_wav(clip)
-        raw = M.mel_raw(x)
-        T = frames_of(len(raw))
-        plan = live_plan(x, T)
-        plan = [p for q, p in enumerate(plan) if p[0] > (plan[q - 1][0] if q else 0)]
-        low, top, text = simulate(raw, plan, T)
+        turn = trim_start(x, 0) if trim else x
+        loud = np.flatnonzero(~quiet_steps(turn))
+        end = (int(loud[-1]) + 1) * 160 if trim and len(loud) else len(turn)
+        raw, final = M.mel_raw(turn), M.mel_raw(turn[:end])
+        # A block is there once the windows of all its rows are.
+        blocks = [(c, z) for c, z in live_plan(turn, frames_of(len(raw))) if c < z and 8 * z <= (len(turn) - 40) // 160]
+        blocks = [b for q, b in enumerate(blocks) if b[0] > (blocks[q - 1][0] if q else 0)]
+        low, top, text = simulate(raw, final, blocks)
         limits, texts = [0.001, 0.005], {text}
         if fit:
-            shift = [simulate(raw * (1 + 1e-6 * torch.randn_like(raw)), plan, T) for _ in range(3)]
+            shifts = [1 + 1e-6 * torch.randn_like(raw) for _ in range(3)]
+            shift = [simulate(raw * s, final * s[: len(final)], blocks) for s in shifts]
             limits = [2 * max(apart(want, s[i]) for s in shift) for i, want in enumerate((low, top))]
             texts |= {s[2] for s in shift}
-        print(f"{os.path.basename(clip)}: {T} frames, blocks end at {[c for c, _ in plan]}")
+        cut = (len(x) - len(turn)) / 16000, (len(turn) - end) / 16000
+        print(f"{os.path.basename(clip)}: {len(low)} frames without {cut[0]:.2f} s before and {cut[1]:.2f} s after, blocks end at {[c for c, _ in blocks]}")
         halves = [("lower half", low, middle, limits[0]), ("upper half", top, encoded, limits[1])]
-        alarm = line.get("alarms")
+        alarm = line.get("alarms") or line.get("empty")
+        if trim and text == "" and end < len(x) and (~quiet_steps(x)).any():
+            whole, frames = S.whole([M.mel_raw(x)])
+            text = write(S.final(S.layers(whole, frames)))
+            bad += not line.get("empty")
+            print("  no text without the quiet, so once more with it")
+        elif line.get("empty"):
+            bad += 1
+            print("  only quill found no text without the quiet   <-- off")
         for name, want, have, most in halves[: 1 if alarm else 2]:
             if want.shape != have.shape:
                 print(f"  {name}: {have.shape[0]} frames, not {want.shape[0]}")
@@ -139,7 +177,7 @@ with tempfile.TemporaryDirectory() as folder:
             bad += off
             print(f"  {name}: relative error {whole:.2e}, at most {most:.2e} allowed, worst frame {error.max():.2e} at {error.argmax()}{'   <-- off' if off else ''}")
         if alarm:
-            print(f"  an alarm: a full pass gave the text\n    simulator {text}\n    quill     {line['text']}")
+            print(f"  a full pass gave the text\n    simulator {text}\n    quill     {line['text']}")
             continue
         same = text == line["text"]
         bad += line["text"] not in texts
