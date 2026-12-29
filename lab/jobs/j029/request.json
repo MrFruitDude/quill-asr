@@ -1,0 +1,33 @@
+{
+ "arch": [
+  "arm"
+ ],
+ "steps": [
+  "tests",
+  "lint",
+  "tokens",
+  "live",
+  "speed",
+  "kernels"
+ ],
+ "copies": 1,
+ "kernel_filter": "Q4,attention,gemm 1x",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {},
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_KERNELS": "neon"
+   },
+   "patch": "p1.patch"
+  }
+ ]
+}
