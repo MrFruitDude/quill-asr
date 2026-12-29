@@ -89,13 +89,112 @@ impl FeedForward {
         let (both, y) = space.split_at_mut(2 * n * inner);
         kernels::rms_norm(x, self.norm.as_f32(), eps, h);
         self.input.run(h, both, scratch);
+        self.activate(both, y);
+        self.output.run(y, h, scratch);
+        kernels::add_scaled(x, h, 1.);
+    }
+
+    /// silu(gate) * up
+    fn activate(&self, both: &[f32], y: &mut [f32]) {
+        let inner = self.output.weight.cols();
         for (both, y) in both.chunks_exact(2 * inner).zip(y.chunks_exact_mut(inner)) {
             let (gate, up) = both.split_at(inner);
             kernels::swiglu(gate, up, y);
         }
-        self.output.run(y, h, scratch);
-        kernels::add_scaled(x, h, 1.);
     }
+
+    /// The same as [`FeedForward::add`] for all frames of a clip, but similar neighbours share one row: a frame joins the group
+    /// that began up to 3 frames before it if the cosine between their normed rows is at least `least`. The group's mean goes
+    /// through the matrices, and all its frames get the result. `h` and `y` are working space as large as `x`.
+    /// Returns the number of groups.
+    fn add_shared(
+        &self,
+        x: &mut [f32],
+        [h, y]: [&mut [f32]; 2],
+        least: f32,
+        eps: f32,
+        workers: &mut [Worker],
+    ) -> usize {
+        let (width, inner) = (self.output.weight.rows(), self.output.weight.cols());
+        let frames = x.len() / width;
+        let all = &*x;
+        share(workers, frames, width, [&mut *h], |w, range, [h]| {
+            kernels::rms_norm(&all[range.start * width..range.end * width], self.norm.as_f32(), eps, h);
+            w.lap(Part::FeedForward);
+        });
+        workers[0].start();
+        let groups = join_similar(h, width, least);
+        let count = groups.last().map_or(0, |g| g + 1);
+        workers[0].lap(Part::FeedForward);
+        let means = &h[..count * width];
+        share(workers, count, width, [&mut y[..count * width]], |w, range, [y]| {
+            for (b, [y]) in rows(range, width, [y]) {
+                let (both, z) = room(&mut w.space, 3 * b.len() * inner).split_at_mut(2 * b.len() * inner);
+                self.input
+                    .run(&means[b.start * width..b.end * width], both, &mut w.scratch);
+                self.activate(both, z);
+                self.output.run(z, y, &mut w.scratch);
+            }
+            w.lap(Part::FeedForward);
+        });
+        workers[0].start();
+        for (x, g) in x.chunks_exact_mut(width).zip(groups) {
+            kernels::add_scaled(x, &y[g * width..][..width], 1.);
+        }
+        workers[0].lap(Part::FeedForward);
+        workers[0].rows[0] += count;
+        workers[0].rows[1] += frames;
+        count
+    }
+}
+
+/// Most frames that share one row.
+const GROUP: usize = 4;
+
+/// Joins similar neighbours of the rows `h`: puts the means of the groups at the start of `h`, and returns the group of every row.
+fn join_similar(h: &mut [f32], width: usize, least: f32) -> Vec<usize> {
+    let frames = h.len() / width;
+    let row = |t: usize| t * width..(t + 1) * width;
+    let mut groups = Vec::with_capacity(frames);
+    // The first frame of the group, its length as a vector, and how many groups there are with this one.
+    let (mut first, mut length, mut count) = (0, 0., 0);
+    for t in 0..frames {
+        let size = dot(&h[row(t)], &h[row(t)]).sqrt();
+        let joins = count > 0 && t - first < GROUP && dot(&h[row(t)], &h[row(first)]) >= least * size * length;
+        if !joins {
+            (first, length, count) = (t, size, count + 1);
+        }
+        groups.push(count - 1);
+    }
+    // A mean never lands on a row that is still needed, because there are never more groups than rows so far.
+    let mut t = 0;
+    for g in 0..count {
+        let size = groups[t..].iter().take_while(|&&x| x == g).count();
+        h.copy_within(row(t), g * width);
+        let (means, rest) = h.split_at_mut((g + 1) * width);
+        let mean = &mut means[g * width..];
+        for other in t + 1..t + size {
+            let at = (other - g - 1) * width;
+            kernels::add_scaled(mean, &rest[at..at + width], 1.);
+        }
+        if size > 1 {
+            mean.iter_mut().for_each(|m| *m /= size as f32);
+        }
+        t += size;
+    }
+    groups
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let (a, b) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let mut sums = [0f32; 8];
+    for (a, b) in a.0.iter().zip(b.0) {
+        for i in 0..8 {
+            sums[i] += a[i] * b[i];
+        }
+    }
+    let rest: f32 = a.1.iter().zip(b.1).map(|(a, b)| a * b).sum();
+    sums.iter().sum::<f32>() + rest
 }
 
 /// Cosines and sines of the rotary position, one row of half a head per position.
@@ -302,6 +401,8 @@ impl Encoder {
     /// With a `past`, the features start at encoder frame [`Past::first`], and the result is only for the frames after the
     /// final ones. The first `keep` of these become final too. With `keep` 0 nothing changes.
     ///
+    /// With `share_least`, similar neighbours share their feed-forward ([`FeedForward::add_shared`]). Only for finished clips.
+    ///
     /// Returns false if `stop` was set before the end. A step that makes frames final always runs to its end, because half a
     /// step would leave the past half changed.
     #[allow(clippy::too_many_arguments)]
@@ -309,6 +410,7 @@ impl Encoder {
         &self,
         input: Input,
         layers: Range<usize>,
+        share_least: Option<f32>,
         mut past: Option<(&mut Past, usize)>,
         rotary: &mut Rotary,
         space: &mut [f32],
@@ -342,10 +444,25 @@ impl Encoder {
                     if let Input::Mel(mel) = input {
                         self.subsampling.run(mel, b.start + skip..b.end + skip, x, worker);
                     }
-                    self.before(layers.start, b.start + start, x, [q, k, v], rotary, worker);
+                    if share_least.is_none() {
+                        self.before(layers.start, b.start + start, x, [q, k, v], rotary, worker);
+                    }
                 }
             },
         );
+        // Groups may reach across blocks, so all frames go through one step before any goes on.
+        let ask = |i: usize, x: &mut [f32], [q, k, v]: [&mut [f32]; 3], workers: &mut [Worker]| {
+            share(workers, t, width, [x, q, k, v], |worker, range, [x, q, k, v]| {
+                for (b, [x, q, k, v]) in rows(range, width, [x, q, k, v]) {
+                    self.ask(i, b.start + start, x, [q, k, v], rotary, worker);
+                }
+            });
+        };
+        if let Some(least) = share_least {
+            let layer = &self.layers[layers.start];
+            layer.ff1.add_shared(x, [&mut *k, &mut *v], least, self.eps, workers);
+            ask(layers.start, &mut *x, [&mut *q, &mut *k, &mut *v], workers);
+        }
         for i in layers.clone() {
             let looking = past.as_ref().is_none_or(|(_, keep)| *keep == 0);
             if looking && stop.load(Ordering::Relaxed) {
@@ -380,6 +497,10 @@ impl Encoder {
                 [&mut *x, &mut *q, &mut *k, &mut *v],
                 |worker, range, [x, q, k, v]| {
                     for (b, [x, q, k, v]) in rows(range, width, [x, q, k, v]) {
+                        if share_least.is_some() {
+                            self.convolve(i, b, x, g_all, before, worker);
+                            continue;
+                        }
                         self.finish(i, b.clone(), x, g_all, before, worker);
                         if i + 1 < layers.end {
                             self.before(i + 1, b.start + start, x, [q, k, v], rotary, worker);
@@ -391,6 +512,20 @@ impl Encoder {
                     }
                 },
             );
+            if let Some(least) = share_least {
+                self.layers[i]
+                    .ff2
+                    .add_shared(x, [&mut *k, &mut *v], least, self.eps, workers);
+                if i + 1 < layers.end {
+                    self.layers[i + 1]
+                        .ff1
+                        .add_shared(x, [&mut *k, &mut *v], least, self.eps, workers);
+                    ask(i + 1, &mut *x, [&mut *q, &mut *k, &mut *v], workers);
+                } else if i + 1 == self.layers.len() {
+                    kernels::rms_norm(x, self.norm.as_f32(), self.eps, q);
+                    x.copy_from_slice(q);
+                }
+            }
             if let Some((past, keep)) = &mut past {
                 past.keep_conv(i, &g[..*keep * width]);
             }
@@ -407,9 +542,14 @@ impl Encoder {
 
     /// `start` is the position of the first row of `x`.
     fn before(&self, i: usize, start: usize, x: &mut [f32], qkv: [&mut [f32]; 3], rotary: &Rotary, w: &mut Worker) {
-        let (width, layer, eps) = (self.size.width, &self.layers[i], self.eps);
-        layer.ff1.add(x, eps, &mut w.space, &mut w.scratch);
+        self.layers[i].ff1.add(x, self.eps, &mut w.space, &mut w.scratch);
         w.lap(Part::FeedForward);
+        self.ask(i, start, x, qkv, rotary, w);
+    }
+
+    /// Queries, keys and values.
+    fn ask(&self, i: usize, start: usize, x: &[f32], qkv: [&mut [f32]; 3], rotary: &Rotary, w: &mut Worker) {
+        let (width, layer, eps) = (self.size.width, &self.layers[i], self.eps);
         if let Some(trace) = &mut w.trace {
             trace.put(&format!("enc.{i}.after_ff1"), width, start, x);
         }
@@ -486,8 +626,17 @@ impl Encoder {
         }
     }
 
-    /// `before` are the rows that came before `g`, if there were any.
     fn finish(&self, i: usize, b: Range<usize>, x: &mut [f32], g: &[f32], before: Option<&[f32]>, w: &mut Worker) {
+        self.convolve(i, b.clone(), x, g, before, w);
+        self.layers[i].ff2.add(x, self.eps, &mut w.space, &mut w.scratch);
+        w.lap(Part::FeedForward);
+        if let Some(trace) = &mut w.trace {
+            trace.put(&format!("enc.{i}.out"), self.size.width, b.start, x);
+        }
+    }
+
+    /// `before` are the rows that came before `g`, if there were any.
+    fn convolve(&self, i: usize, b: Range<usize>, x: &mut [f32], g: &[f32], before: Option<&[f32]>, w: &mut Worker) {
         let (width, layer) = (self.size.width, &self.layers[i]);
         let space = room(&mut w.space, 2 * x.len() + width);
         let (outside, space) = space.split_at_mut(width);
@@ -513,11 +662,6 @@ impl Encoder {
             trace.put(&format!("enc.{i}.after_conv"), width, b.start, x);
         }
         w.lap(Part::Convolution);
-        layer.ff2.add(x, self.eps, &mut w.space, &mut w.scratch);
-        w.lap(Part::FeedForward);
-        if let Some(trace) = &mut w.trace {
-            trace.put(&format!("enc.{i}.out"), width, b.start, x);
-        }
     }
 }
 
@@ -789,6 +933,7 @@ mod tests {
             encoder.run(
                 Input::Mel(part),
                 0..3,
+                None,
                 Some((&mut past, keep)),
                 &mut rotary,
                 &mut space,
@@ -816,6 +961,7 @@ mod tests {
             Input::Mel(&mel),
             0..3,
             None,
+            None,
             &mut rotary,
             &mut space,
             &mut workers,
@@ -828,6 +974,7 @@ mod tests {
             Input::Mel(&mel),
             0..1,
             None,
+            None,
             &mut rotary,
             &mut space,
             &mut workers,
@@ -836,6 +983,7 @@ mod tests {
         assert!(encoder.run(
             Input::Ready(90),
             1..3,
+            None,
             None,
             &mut rotary,
             &mut space,
@@ -932,6 +1080,101 @@ mod tests {
                     assert!(close(&y, want, most / 250.), "{to} {n} {j}: {y:?}, not {want:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_threshold_out_of_reach_changes_no_bit() {
+        let encoder = Encoder::load(&Random::new()).unwrap();
+        let mel = Random::numbers("mel", (90 * 8 - 3) * 16);
+        let run = |least: Option<f32>, threads: usize| {
+            let (mut rotary, mut space) = (Rotary::new(&encoder.size), vec![f32::NAN; encoder.space(90)]);
+            let mut workers: Vec<Worker> = (0..threads).map(|_| Worker::default()).collect();
+            let never = AtomicBool::new(false);
+            assert!(encoder.run(
+                Input::Mel(&mel),
+                0..3,
+                least,
+                None,
+                &mut rotary,
+                &mut space,
+                &mut workers,
+                &never
+            ));
+            space.truncate(90 * 16);
+            (space, workers[0].rows)
+        };
+        let (plain, rows) = run(None, 1);
+        assert_eq!(rows, [0, 0]);
+        for threads in [1, 3] {
+            let (same, rows) = run(Some(1.5), threads);
+            assert_eq!(rows, [6 * 90, 6 * 90]);
+            assert!(plain.iter().zip(&same).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        // Within reach it does change something, in the same way with any number of threads.
+        let (one, rows) = run(Some(0.3), 1);
+        assert!(rows[0] < rows[1] && !close(&one, &plain, 1e-3));
+        assert!(run(Some(0.3), 3) == (one, rows));
+    }
+
+    /// The rule written down frame by frame, one row at a time through the matrices.
+    #[test]
+    fn sharing_follows_the_rule() {
+        let source = Random::new();
+        let size = &source.config().encoder;
+        let ff = FeedForward::load(&source, "enc.0.ff1", size, true).unwrap();
+        let (d, frames, least, eps) = (size.width, 75, 0.8f32, 1e-9);
+        // Neighbours that are alike, less and less towards the end.
+        let fresh = Random::numbers("frames", frames * d);
+        let mut x = fresh.clone();
+        for t in 1..frames {
+            let new = t as f32 / frames as f32;
+            for i in 0..d {
+                x[t * d + i] = (1. - new) * x[(t - 1) * d + i] + new * fresh[t * d + i];
+            }
+        }
+        let mut worker = Worker::default();
+        let mut h = vec![0.; x.len()];
+        kernels::rms_norm(&x, ff.norm.as_f32(), eps, &mut h);
+        let row = |t: usize| &h[t * d..(t + 1) * d];
+        let cosine = |a: &[f32], b: &[f32]| {
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| f64::from(a * b)).sum::<f64>();
+            dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+        };
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for t in 0..frames {
+            match groups.last_mut() {
+                Some(g) if t - g[0] < 4 && cosine(row(t), row(g[0])) >= f64::from(least) => g.push(t),
+                _ => groups.push(vec![t]),
+            }
+        }
+        let mut want = x.clone();
+        for g in &groups {
+            let mean: Vec<f32> = (0..d)
+                .map(|i| g.iter().map(|&t| row(t)[i]).sum::<f32>() / g.len() as f32)
+                .collect();
+            let (mut both, mut y, mut out) = (vec![0.; 2 * size.inner], vec![0.; size.inner], vec![0.; d]);
+            ff.input.run(&mean, &mut both, &mut worker.scratch);
+            for i in 0..size.inner {
+                let gate = both[i];
+                y[i] = gate / (1. + (-gate).exp()) * both[size.inner + i];
+            }
+            ff.output.run(&y, &mut out, &mut worker.scratch);
+            for &t in g {
+                (0..d).for_each(|i| want[t * d + i] += out[i]);
+            }
+        }
+        // All sizes of groups occur, so the test means something.
+        for n in 1..=4 {
+            assert!(groups.iter().any(|g| g.len() == n), "no group of {n}: {groups:?}");
+        }
+        for threads in [1, 3] {
+            let mut got = x.clone();
+            let (mut a, mut b) = (vec![f32::NAN; x.len()], vec![f32::NAN; x.len()]);
+            let mut workers: Vec<Worker> = (0..threads).map(|_| Worker::default()).collect();
+            let count = ff.add_shared(&mut got, [&mut a, &mut b], least, eps, &mut workers);
+            assert_eq!(count, groups.len());
+            assert!(close(&got, &want, 1e-5));
         }
     }
 }

@@ -139,6 +139,8 @@ const TOGETHER: usize = 4;
 pub struct Session<'a> {
     model: &'a Model,
     pub workers: Vec<Worker>,
+    /// Finished clips: neighbouring frames at least this similar (cosine) share their feed-forward in the encoder.
+    pub share: Option<f32>,
     rotary: encoder::Rotary,
     /// One for a short clip, up to [`TOGETHER`] for a long one.
     pieces: Vec<Piece>,
@@ -190,6 +192,7 @@ impl<'a> Session<'a> {
         Session {
             model,
             workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
+            share: None,
             rotary: encoder::Rotary::new(&model.config.encoder),
             pieces: Vec::new(),
             logits: Vec::new(),
@@ -254,7 +257,9 @@ impl<'a> Session<'a> {
         }
         let (input, layers) = (Input::Mel(features), 0..model.encoder.size.layers);
         let rotary = &mut self.rotary;
-        model.encoder.run(input, layers, None, rotary, work, workers, &NEVER);
+        model
+            .encoder
+            .run(input, layers, self.share, None, rotary, work, workers, &NEVER);
 
         let t = encoder::frames(frames);
         let (encoded, memory) = arena.split_at_mut(t * width);
@@ -286,7 +291,7 @@ impl<'a> Session<'a> {
         let input = Input::Mel(features);
         let whole = model
             .encoder
-            .run(input, layers, past, &mut self.rotary, work, workers, stop);
+            .run(input, layers, None, past, &mut self.rotary, work, workers, stop);
         if whole {
             Some(&work[..new * model.config.encoder.width])
         } else {
@@ -310,7 +315,7 @@ impl<'a> Session<'a> {
         let (rotary, workers) = (&mut self.rotary, &mut self.workers);
         let whole = model
             .encoder
-            .run(Input::Ready(t), layers, past, rotary, arena, workers, stop);
+            .run(Input::Ready(t), layers, None, past, rotary, arena, workers, stop);
         if whole { Some(&arena[..x.len()]) } else { None }
     }
 

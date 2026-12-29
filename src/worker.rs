@@ -44,6 +44,8 @@ pub struct Worker {
     pub space: Vec<f32>,
     pub profile: Option<Profile>,
     pub trace: Option<Trace>,
+    /// Rows that went through the feed-forward when frames share them, and rows there were.
+    pub rows: [usize; 2],
 }
 
 impl Worker {

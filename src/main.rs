@@ -17,6 +17,7 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --verbatim        write down everything again (default)
   --threads 1       threads for the encoder
   --bits 32         32, 8 or 4 bits per weight, for a folder
+  --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
   --json            one line of JSON per clip
   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
                     Without clips: serve calls over standard input and output (src/serve.rs)
@@ -33,6 +34,7 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
 struct Options {
     model: PathBuf,
     threads: usize,
+    share: Option<f32>,
     format: Format,
     json: bool,
     live: bool,
@@ -51,6 +53,7 @@ fn options() -> Result<Options> {
     let mut o = Options {
         model: PathBuf::new(),
         threads: 1,
+        share: None,
         format: Format::F32,
         json: false,
         live: false,
@@ -81,6 +84,7 @@ fn options() -> Result<Options> {
                     other => return Err(format!("{other} bits are not supported").into()),
                 }
             }
+            "--share" => o.share = Some(value()?.parse()?),
             "--json" => o.json = true,
             "--live" => o.live = true,
             "--wait" => o.wait = true,
@@ -145,6 +149,10 @@ fn run() -> Result<()> {
     if o.trace.is_some() {
         session.workers[0].trace = Some(Trace::default());
     }
+    if o.live && o.share.is_some() {
+        return Err("--share is only for finished clips".into());
+    }
+    session.share = o.share;
     if o.live && o.clips.is_empty() {
         serve::serve(&model, &mut session, &o.request, o.steps, o.steady)?;
     }
@@ -193,6 +201,10 @@ fn run() -> Result<()> {
             eprintln!("  {:<20} {spent:8.3} s {share:5.1} %", format!("{part:?}"));
         }
         eprintln!("  {:<20} {all:8.3} s, {:.2} times real time", "all", seconds / all);
+        let [left, rows] = session.workers[0].rows;
+        if rows > 0 {
+            eprintln!("  feed-forward rows left: {:.1} %", 100. * left as f64 / rows as f64);
+        }
     }
     if failed {
         Err("some clips failed".into())
