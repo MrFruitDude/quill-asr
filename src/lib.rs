@@ -148,6 +148,8 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 const TOGETHER: usize = 4;
 /// What a process takes besides weights, sound and text: its code, small buffers and what the system keeps about it.
 const OWN: usize = 4 << 20;
+/// What a thread of the encoder needs to work in, at most.
+const THREAD: usize = 2 << 20;
 /// For 35 s of speech this many tokens are enough, nearly always.
 const USUAL: usize = 128;
 /// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.
@@ -272,6 +274,9 @@ impl<'a> Session<'a> {
     /// Encoder layers are then read from the disk for every piece of sound, one ahead of the arithmetic, and forgotten again. If the
     /// decoder does not fit either, a part of it is read again for every token, so the time depends on the disk. The model has to be
     /// a file made by [`Model::pack`]. What another process holds in the system's cache is used from there.
+    ///
+    /// Much less than 40 MiB is not possible with this model: the attention matrices of the decoder and two layers of the encoder
+    /// are always in memory.
     pub fn limit_memory(&mut self, bytes: usize) -> Result<()> {
         let disk = self.model.disk.clone();
         let disk = disk.ok_or("a limit for the memory needs a file made with --pack")?;
@@ -290,6 +295,20 @@ impl<'a> Session<'a> {
         let piece = 4 * decoder.space(longest) + Cache::bytes(USUAL, &decoder.size);
         let left = limit.bytes.saturating_sub(OWN + decoder.weights());
         (left / piece).clamp(1, TOGETHER)
+    }
+
+    /// Before the encoder writes piece `i` into `space` values: gives back what this piece and those after it took for the last
+    /// text, and decides whether there is room to read ahead.
+    fn clear_room(&mut self, i: usize, space: usize) {
+        let Some(limit) = &mut self.limit else { return };
+        for piece in self.pieces.iter_mut().skip(i) {
+            (piece.arena, piece.cache) = (Vec::new(), Cache::new(&self.model.config.decoder));
+        }
+        self.logits = Vec::new();
+        let others = self.pieces.iter().map(|p| 4 * p.arena.len() + p.cache.memory());
+        let used = OWN + self.workers.len() * THREAD + 4 * space + others.sum::<usize>();
+        let three = used + 3 * self.model.encoder.layer() <= limit.bytes;
+        limit.shelf.layers = if three { 3 } else { 2 };
     }
 
     /// Leaves as much of the decoder on the disk as sound and text do not leave room for.
@@ -337,15 +356,20 @@ impl<'a> Session<'a> {
 
     /// Encodes at most 35 s from sample `at` on, as piece `i`. Returns how many samples that were.
     fn listen(&mut self, i: usize, wav: &mut Wav, at: usize, prompt: &[u32]) -> Result<usize> {
-        let (model, workers) = (self.model, &mut self.workers);
+        let model = self.model;
         let (mels, width) = (model.config.mels, model.config.encoder.width);
-        let piece = Piece::fresh(&mut self.pieces, i, model);
-        piece.tokens = prompt.to_vec();
-
         let mut taken = (wav.len - at).min(chunk::LONGEST);
         let longest = mel::frames(taken);
         let t = encoder::frames(longest);
-        let size = model.encoder.space(t, longest).max(model.decoder.space(t)).max(taken);
+        let mut size = model.encoder.space(t, longest).max(taken);
+        self.clear_room(i, size);
+        // One block for both, unless every page counts.
+        if self.limit.is_none() {
+            size = size.max(model.decoder.space(t));
+        }
+        let workers = &mut self.workers;
+        let piece = Piece::fresh(&mut self.pieces, i, model);
+        piece.tokens = prompt.to_vec();
         let arena = fresh(&mut piece.arena, size);
 
         workers[0].start();
@@ -379,8 +403,11 @@ impl<'a> Session<'a> {
         // The encoder needed three to four times as much working space as the decoder does. A live call goes back and forth between
         // the two all the time, so there it stays.
         workers.iter_mut().for_each(|w| w.space = Vec::new());
+        if self.limit.is_some() {
+            piece.arena = Vec::new();
+        }
         let size = model.decoder.space(t);
-        model.decoder.begin(&encoded, &mut arena[..size], workers);
+        model.decoder.begin(&encoded, fresh(&mut piece.arena, size), workers);
         (piece.memory, piece.frames, piece.done) = (size, t, false);
         Ok(taken)
     }
@@ -394,10 +421,12 @@ impl<'a> Session<'a> {
         past: Option<(&mut Past, usize)>,
         stop: &AtomicBool,
     ) -> Option<&[f32]> {
-        let (model, workers) = (self.model, &mut self.workers);
-        let piece = Piece::fresh(&mut self.pieces, 0, model);
+        let model = self.model;
         let skip = past.as_ref().map_or(0, |(p, _)| p.frames() - p.first());
         let new = encoder::frames(count) - skip;
+        self.clear_room(0, model.encoder.space(new, count));
+        let workers = &mut self.workers;
+        let piece = Piece::fresh(&mut self.pieces, 0, model);
         let arena = fresh(&mut piece.arena, model.encoder.space(new, count));
         workers[0].start();
         fill(&mut arena[model.encoder.features(new)..][..count * model.config.mels]);
@@ -423,8 +452,9 @@ impl<'a> Session<'a> {
         stop: &AtomicBool,
     ) -> Option<&[f32]> {
         let model = self.model;
-        let piece = Piece::fresh(&mut self.pieces, 0, model);
         let t = x.len() / model.config.encoder.width;
+        self.clear_room(0, model.encoder.space(t, 0));
+        let piece = Piece::fresh(&mut self.pieces, 0, model);
         let arena = fresh(&mut piece.arena, model.encoder.space(t, 0));
         arena[..x.len()].copy_from_slice(x);
         let (rotary, workers) = (&mut self.rotary, &mut self.workers);

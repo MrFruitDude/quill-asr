@@ -53,10 +53,6 @@ enum Ready<'a> {
     Copy(Box<Layer>, Bytes),
 }
 
-/// Layers from the disk that exist at once: a block of frames goes through the end of one and the start of the next, and
-/// meanwhile a third one is read.
-const LAYERS: usize = 3;
-
 pub struct FeedForward {
     norm: Bytes,
     /// Gate and up in one matrix.
@@ -454,6 +450,11 @@ impl Encoder {
         self.features(t) + (t * self.size.width).max(count * self.subsampling.bands)
     }
 
+    /// Bytes of weights in one layer.
+    pub fn layer(&self) -> usize {
+        self.layers[0].whole().len()
+    }
+
     /// Where in that space the features have to be. Once the first layer has begun nobody needs them, and their place is used
     /// for something else.
     pub fn features(&self, t: usize) -> usize {
@@ -510,7 +511,8 @@ impl Encoder {
 
         if let Some(shelf) = &mut shelf {
             let order = self.layers[layers.clone()].iter().map(Layer::whole).collect();
-            shelf.start(order, false, LAYERS);
+            let buffers = shelf.layers;
+            shelf.start(order, false, buffers);
         }
         let mut now = self.layers[layers.start].ready(&mut shelf);
 

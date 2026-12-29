@@ -27,6 +27,8 @@ pub struct Shelf {
     spare: Vec<Vec<Page>>,
     /// Matrices that are not, or not completely, in memory.
     matrices: Vec<Matrix>,
+    /// How many encoder layers may exist at the same time: two are in use, and a third one can be read meanwhile.
+    pub layers: usize,
     /// For a few rows, and for the results of several rows of inputs.
     page: Vec<Page>,
     part: Vec<f32>,
@@ -68,6 +70,7 @@ impl Shelf {
             taken: 0,
             spare: Vec::new(),
             matrices: Vec::new(),
+            layers: 3,
             page: Vec::new(),
             part: Vec::new(),
         }
