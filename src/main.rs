@@ -18,8 +18,8 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --threads 1       threads for the encoder
   --bits 32         32, 8 or 4 bits per weight, for a folder
   --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
-  --memory 64       run in about so many MiB, the weights included: they are read from the disk whenever they are needed, and what
-                    fits stays. The same texts, more time below about 50 (25 s of sound) and with a slow disk. For a file from --pack
+  --memory 64       run in about so many MiB, at least 32, weights included: they are read from the disk when they are needed, and
+                    what fits stays. The same texts. Below about 55 (long recordings: 90) it takes more time. Needs a file from --pack
   --json            one line of JSON per clip
   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
                     Without clips: serve calls over standard input and output (src/serve.rs)

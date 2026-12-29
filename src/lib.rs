@@ -275,8 +275,8 @@ impl<'a> Session<'a> {
     /// decoder does not fit either, a part of it is read again for every token, so the time depends on the disk. The model has to be
     /// a file made by [`Model::pack`]. What another process holds in the system's cache is used from there.
     ///
-    /// Much less than 40 MiB is not possible with this model: the attention matrices of the decoder and two layers of the encoder
-    /// are always in memory.
+    /// About 32 MiB is the least for this model: two layers of the encoder are always in memory, later the attention matrices of the
+    /// decoder. With less it takes what it needs.
     pub fn limit_memory(&mut self, bytes: usize) -> Result<()> {
         let disk = self.model.disk.clone();
         let disk = disk.ok_or("a limit for the memory needs a file made with --pack")?;

@@ -76,7 +76,7 @@ Useful options:
 | `--language en` | one of `ar de el en es fr it ja ko nl pl pt vi zh`, or `auto` |
 | `--clean` | leaves out hesitations and repetitions |
 | `--threads 4` | faster, at the price of more processor time in total |
-| `--memory 64` | runs in about 64 MiB, weights included, with the same words. They are read from the disk again for every recording. With less than it takes to hold the decoder, a part is read again for every word |
+| `--memory 64` | runs in about 64 MiB, weights included, with the same words. They are read from the disk again for every recording. Below about 55 a part is read again for every word, so the disk decides how long it takes. At least 32 |
 | `--json`, `--profile` | details per recording, processor time per part |
 | `--live` | plays recordings as live calls. Without recordings it serves calls over standard input and output, see [src/serve.rs](src/serve.rs) |
 
