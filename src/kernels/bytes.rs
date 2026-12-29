@@ -25,7 +25,7 @@ enum Owner {
 struct Line([u8; 64]);
 
 /// For a program, not a library: from now on every block of 64 KB or more goes straight back to the system when it is freed.
-/// The allocator of Linux (glibc) would raise that limit to the largest block it has seen, and keep the holes: 7 MB for a long
+/// The allocator of Linux (glibc) would raise that limit to the largest block it has seen, and keep the holes: 5 MB for a long
 /// recording, and nearly everything that live calls give back between two turns.
 pub fn return_large_blocks() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
