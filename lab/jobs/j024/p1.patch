@@ -1,0 +1,710 @@
+diff --git a/src/kernels/avx2.rs b/src/kernels/avx2.rs
+index 6e2c23c..70c0489 100644
+--- a/src/kernels/avx2.rs
++++ b/src/kernels/avx2.rs
+@@ -115,7 +115,7 @@ macro_rules! map8 {
+ }
+ 
+ /// Outputs per panel in the quantized formats.
+-const NR: usize = 24;
++pub(super) const NR: usize = 24;
+ /// Outputs per panel for f32.
+ const NR_F: usize = 16;
+ /// Inputs that are added up in 16 bits before they are widened, at most. Independent of the scales' groups.
+@@ -139,17 +139,17 @@ const GEMM_DIRECT_ROWS: usize = 2;
+ // ---------------------------------------------------------------------------------------------------------------------------
+ 
+ /// Byte offsets inside one panel.
+-struct PanelLayout {
++pub(super) struct PanelLayout {
+     groups: usize,
+-    chunks: usize,
+-    blocks: usize,
++    pub(super) chunks: usize,
++    pub(super) blocks: usize,
+     start_values: usize,
+-    base: usize,
+-    weights: usize,
+-    size: usize,
++    pub(super) base: usize,
++    pub(super) weights: usize,
++    pub(super) size: usize,
+ }
+ 
+-fn panel_layout(cols: usize, format: Format) -> PanelLayout {
++pub(super) fn panel_layout(cols: usize, format: Format) -> PanelLayout {
+     let groups = cols.div_ceil(w_group(format));
+     let chunks = cols.div_ceil(CHUNK);
+     let blocks = cols.div_ceil(X_BLOCK);
+diff --git a/src/kernels/lanes.rs b/src/kernels/lanes.rs
+new file mode 100644
+index 0000000..5c11f9e
+--- /dev/null
++++ b/src/kernels/lanes.rs
+@@ -0,0 +1,571 @@
++//! Another way through the 4-bit products on AVX2: a vector holds 8 rows of inputs instead of 8 outputs.
++//!
++//! The arithmetic is the same (`vpmaddubsw`, then `vpaddw`), and on AVX2 nothing does more than 16 multiply-adds per operation.
++//! What can go is everything around it. With the rows side by side,
++//!
++//! * the weights are the unsigned operand (`w + 8`, as they are stored), so unpacking needs no subtraction and no sums of weights,
++//! * what `w + 8` adds too much, 8 times the sum of the inputs, is the same for all outputs. It is worked out once per call,
++//! * all 128 inputs of a group are added up in 16 bits before they are widened once. The sums may wrap on the way; only the
++//!   result has to fit. `|sum of q * w| <= 8 * sum of |q|`, so a block fits whenever `|q|` sums to at most 4095 over the 64 inputs
++//!   of each half of a lane. Nearly every block does (the mean would have to be half of the largest). For the others two halves
++//!   are widened on their own: 32 * 127 * 8 always fits.
++//!
++//! For 32 inputs, 24 outputs and 4 rows that is 249 instead of 274 fused operations, below the 4 per cycle that held the older
++//! kernel back. The layout in memory is the one of `avx2.rs`; both read the same files.
++
++use super::avx2::{self, Ahead, CHUNK, NR, PanelLayout};
++use super::*;
++use std::arch::asm;
++use std::arch::x86_64::*;
++
++/// Everything as in `avx2`, except for 4-bit products of enough rows.
++pub static BACKEND: Backend = Backend {
++    name: "avx2-lanes",
++    matmul: |w, x, n, bias, y, s| {
++        if w.format() == Format::Q4 && worth_it(n) {
++            // SAFETY: this backend is only handed out when `avx2::supported()` is true; `kernels::matmul` checked all sizes.
++            unsafe { matmul::<false>(w, x, n, bias, y, s) }
++        } else {
++            (avx2::TABLE.matmul)(w, x, n, bias, y, s)
++        }
++    },
++    ..avx2::TABLE
++};
++
++/// The same, and the next inputs are fetched early.
++pub static FETCH: Backend = Backend {
++    name: "avx2-lanes-fetch",
++    matmul: |w, x, n, bias, y, s| {
++        if w.format() == Format::Q4 && worth_it(n) {
++            // SAFETY: as above.
++            unsafe { matmul::<true>(w, x, n, bias, y, s) }
++        } else {
++            (avx2::TABLE.matmul)(w, x, n, bias, y, s)
++        }
++    },
++    ..avx2::TABLE
++};
++
++/// Rows in one vector. Missing ones are filled up with zeros.
++const LANES: usize = 8;
++/// Most vectors of rows in one call of a kernel.
++const MOST: usize = 4;
++/// Bytes of one block of one panel once every weight is a byte.
++const BLOCK_BYTES: usize = X_BLOCK * NR;
++const CHUNKS_PER_BLOCK: usize = X_BLOCK / CHUNK;
++/// Start values per block and vector of rows: first half, second half, both.
++const STARTS: usize = 3;
++/// Largest sum of 64 `|q|` whose products with weights of at most 8 surely fit 16 bits.
++const CALM: i16 = 4095;
++
++// One scale per block and output.
++const _: () = assert!(w_group(Format::Q4) == X_BLOCK);
++
++/// Empty lanes cost as much as full ones.
++fn worth_it(n: usize) -> bool {
++    n >= 6 && n * 4 >= n.next_multiple_of(LANES) * 3
++}
++
++macro_rules! from_register {
++    ($x:literal, $sum:literal) => {
++        concat!(
++            "vpmaddubsw ymm15, ymm14, ",
++            $x,
++            "\nvpaddw ",
++            $sum,
++            ", ymm15, ",
++            $sum,
++            "\n"
++        )
++    };
++}
++
++macro_rules! from_memory {
++    ($at:literal, $step:literal, $sum:literal) => {
++        concat!(
++            "vpmaddubsw ymm15, ymm14, ymmword ptr [{x} + ",
++            $at,
++            "*",
++            $step,
++            "]\nvpaddw ",
++            $sum,
++            ", ymm15, ",
++            $sum,
++            "\n"
++        )
++    };
++}
++
++macro_rules! weights_of {
++    ($step:literal, $output:literal) => {
++        concat!(
++            "vpbroadcastd ymm14, dword ptr [{w} + 96*",
++            $step,
++            " + 4*",
++            $output,
++            "]\n"
++        )
++    };
++}
++
++macro_rules! output_4 {
++    ($step:literal, $output:literal, $a:literal, $b:literal, $c:literal, $d:literal) => {
++        concat!(
++            weights_of!($step, $output),
++            from_register!("ymm12", $a),
++            from_register!("ymm13", $b),
++            from_memory!("64 + 128", $step, $c),
++            from_memory!("96 + 128", $step, $d),
++        )
++    };
++}
++
++macro_rules! output_3 {
++    ($step:literal, $output:literal, $a:literal, $b:literal, $c:literal) => {
++        concat!(
++            weights_of!($step, $output),
++            from_register!("ymm12", $a),
++            from_register!("ymm13", $b),
++            from_memory!("64 + 96", $step, $c),
++        )
++    };
++}
++
++macro_rules! output_2 {
++    ($step:literal, $output:literal, $a:literal, $b:literal) => {
++        concat!(
++            weights_of!($step, $output),
++            from_register!("ymm12", $a),
++            from_register!("ymm13", $b),
++        )
++    };
++}
++
++macro_rules! output_1 {
++    ($step:literal, $output:literal, $a:literal) => {
++        concat!(weights_of!($step, $output), from_register!("ymm12", $a))
++    };
++}
++
++macro_rules! step_4 {
++    ($step:literal) => {
++        concat!(
++            "vmovdqa ymm12, ymmword ptr [{x} + 128*",
++            $step,
++            "]\nvmovdqa ymm13, ymmword ptr [{x} + 32 + 128*",
++            $step,
++            "]\n",
++            output_4!($step, "0", "ymm0", "ymm1", "ymm2", "ymm3"),
++            output_4!($step, "1", "ymm4", "ymm5", "ymm6", "ymm7"),
++            output_4!($step, "2", "ymm8", "ymm9", "ymm10", "ymm11"),
++        )
++    };
++}
++
++macro_rules! step_3 {
++    ($step:literal) => {
++        concat!(
++            "vmovdqa ymm12, ymmword ptr [{x} + 96*",
++            $step,
++            "]\nvmovdqa ymm13, ymmword ptr [{x} + 32 + 96*",
++            $step,
++            "]\n",
++            output_3!($step, "0", "ymm0", "ymm1", "ymm2"),
++            output_3!($step, "1", "ymm3", "ymm4", "ymm5"),
++            output_3!($step, "2", "ymm6", "ymm7", "ymm8"),
++            output_3!($step, "3", "ymm9", "ymm10", "ymm11"),
++        )
++    };
++}
++
++macro_rules! step_2 {
++    ($step:literal) => {
++        concat!(
++            "vmovdqa ymm12, ymmword ptr [{x} + 64*",
++            $step,
++            "]\nvmovdqa ymm13, ymmword ptr [{x} + 32 + 64*",
++            $step,
++            "]\n",
++            output_2!($step, "0", "ymm0", "ymm1"),
++            output_2!($step, "1", "ymm2", "ymm3"),
++            output_2!($step, "2", "ymm4", "ymm5"),
++            output_2!($step, "3", "ymm6", "ymm7"),
++            output_2!($step, "4", "ymm8", "ymm9"),
++            output_2!($step, "5", "ymm10", "ymm11"),
++        )
++    };
++}
++
++macro_rules! step_1 {
++    ($step:literal) => {
++        concat!(
++            "vmovdqa ymm12, ymmword ptr [{x} + 32*",
++            $step,
++            "]\n",
++            output_1!($step, "0", "ymm0"),
++            output_1!($step, "1", "ymm1"),
++            output_1!($step, "2", "ymm2"),
++            output_1!($step, "3", "ymm3"),
++            output_1!($step, "4", "ymm4"),
++            output_1!($step, "5", "ymm5"),
++            output_1!($step, "6", "ymm6"),
++            output_1!($step, "7", "ymm7"),
++            output_1!($step, "8", "ymm8"),
++            output_1!($step, "9", "ymm9"),
++            output_1!($step, "10", "ymm10"),
++            output_1!($step, "11", "ymm11"),
++        )
++    };
++}
++
++/// `$vectors` vectors of rows for 12 / `$vectors` outputs over some chunks. The sums start from `start`, one vector per vector
++/// of rows, and come back in 16 bits: first all rows of the first output, then those of the second.
++///
++/// In assembly because twelve sums, two inputs, one weight and one product fill the 16 registers exactly.
++macro_rules! kernel {
++    ($name:ident, $vectors:literal, $step:ident, $($sum:literal $from:literal),*) => {
++        #[inline]
++        #[target_feature(enable = "avx2,fma")]
++        unsafe fn $name(x: *const i8, w: *const u8, start: *const __m256i, chunks: usize) -> [__m256i; 12] {
++            let mut s = [_mm256_setzero_si256(); 12];
++            let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11] = &mut s;
++            // SAFETY: reads chunks * 256 * $vectors bytes at x and $vectors * 32 at start (both on 32-byte boundaries), and
++            // 4 bytes for each of 12 / $vectors outputs at w + 96 * step for chunks * 8 steps. Registers and flags are
++            // declared, memory is only read, the stack is not used.
++            unsafe {
++                asm!(
++                    $(concat!("vmovdqa ", $sum, ", ymmword ptr [{start} + ", $from, "]"),)*
++                    "2:",
++                    $step!("0"),
++                    $step!("1"),
++                    $step!("2"),
++                    $step!("3"),
++                    $step!("4"),
++                    $step!("5"),
++                    $step!("6"),
++                    $step!("7"),
++                    concat!("add {x}, 256*", $vectors),
++                    "add {w}, 768",
++                    "dec {chunks}",
++                    "jnz 2b",
++                    x = inout(reg) x => _,
++                    w = inout(reg) w => _,
++                    start = in(reg) start,
++                    chunks = inout(reg) chunks => _,
++                    out("ymm0") *s0, out("ymm1") *s1, out("ymm2") *s2, out("ymm3") *s3, out("ymm4") *s4, out("ymm5") *s5,
++                    out("ymm6") *s6, out("ymm7") *s7, out("ymm8") *s8, out("ymm9") *s9, out("ymm10") *s10, out("ymm11") *s11,
++                    out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
++                    options(nostack, readonly)
++                );
++            }
++            s
++        }
++    };
++}
++
++kernel!(kernel_4x3, "4", step_4, "ymm0" "0", "ymm1" "32", "ymm2" "64", "ymm3" "96", "ymm4" "0", "ymm5" "32", "ymm6" "64",
++    "ymm7" "96", "ymm8" "0", "ymm9" "32", "ymm10" "64", "ymm11" "96");
++kernel!(kernel_3x4, "3", step_3, "ymm0" "0", "ymm1" "32", "ymm2" "64", "ymm3" "0", "ymm4" "32", "ymm5" "64", "ymm6" "0",
++    "ymm7" "32", "ymm8" "64", "ymm9" "0", "ymm10" "32", "ymm11" "64");
++kernel!(kernel_2x6, "2", step_2, "ymm0" "0", "ymm1" "32", "ymm2" "0", "ymm3" "32", "ymm4" "0", "ymm5" "32", "ymm6" "0",
++    "ymm7" "32", "ymm8" "0", "ymm9" "32", "ymm10" "0", "ymm11" "32");
++kernel!(kernel_1x12, "1", step_1, "ymm0" "0", "ymm1" "0", "ymm2" "0", "ymm3" "0", "ymm4" "0", "ymm5" "0", "ymm6" "0",
++    "ymm7" "0", "ymm8" "0", "ymm9" "0", "ymm10" "0", "ymm11" "0");
++
++/// Up to 32 rows of inputs, ready for the kernels. Everything is ordered by block first, then by vector of rows.
++#[derive(Clone, Copy)]
++struct Tile {
++    rows: usize,
++    /// Vectors of rows, 1 to [`MOST`].
++    vectors: usize,
++    /// Per step of 4 inputs: 32 bytes for each vector of rows.
++    x: *mut i8,
++    /// [`STARTS`] x `vectors` per block, -8 times the sums of the inputs.
++    start: *mut __m256i,
++    /// Scales, 8 per vector.
++    scales: *mut f32,
++    /// One per block: 1 if all 128 inputs can be added up in 16 bits.
++    calm: *mut u8,
++    /// Running f32 sums: per output, all rows.
++    t: *mut f32,
++}
++
++/// Rows become columns.
++#[inline]
++#[target_feature(enable = "avx2,fma")]
++fn transpose(v: [__m256; 8]) -> [__m256; 8] {
++    let pair = |a, b| (_mm256_unpacklo_ps(a, b), _mm256_unpackhi_ps(a, b));
++    let ((a0, a1), (a2, a3)) = (pair(v[0], v[1]), pair(v[2], v[3]));
++    let ((a4, a5), (a6, a7)) = (pair(v[4], v[5]), pair(v[6], v[7]));
++    let low = |a, b| _mm256_shuffle_ps::<0x44>(a, b);
++    let high = |a, b| _mm256_shuffle_ps::<0xee>(a, b);
++    let b = [
++        low(a0, a2),
++        high(a0, a2),
++        low(a1, a3),
++        high(a1, a3),
++        low(a4, a6),
++        high(a4, a6),
++        low(a5, a7),
++        high(a5, a7),
++    ];
++    std::array::from_fn(|i| {
++        if i < 4 {
++            _mm256_permute2f128_ps::<0x20>(b[i], b[i + 4])
++        } else {
++            _mm256_permute2f128_ps::<0x31>(b[i - 4], b[i])
++        }
++    })
++}
++
++/// Quantizes the rows of one tile and puts them side by side. `q` and `row_scales` are working memory for 8 rows.
++#[target_feature(enable = "avx2,fma")]
++unsafe fn prepare(x: &[f32], cols: usize, l: &PanelLayout, tile: Tile, q: *mut i8, row_scales: *mut f32) {
++    let (stride, vectors) = (l.chunks * CHUNK, tile.vectors);
++    // SAFETY: `matmul` sizes every buffer of the tile for `vectors` x 8 rows, `q` for 8 rows of whole chunks and
++    // `row_scales` for 8 rows of `blocks` values.
++    unsafe {
++        std::ptr::write_bytes(tile.calm, 1, l.blocks);
++        for v in 0..vectors {
++            for i in 0..LANES {
++                let (q, scales) = (q.add(i * stride), row_scales.add(i * l.blocks));
++                match x.get((v * LANES + i) * cols..(v * LANES + i + 1) * cols) {
++                    Some(row) => avx2::quantize_row(row, q, scales),
++                    None => {
++                        std::ptr::write_bytes(q, 0, stride);
++                        std::ptr::write_bytes(scales, 0, l.blocks);
++                    }
++                }
++                for b in 0..l.blocks {
++                    *tile.scales.add((b * vectors + v) * LANES + i) = *scales.add(b);
++                }
++            }
++            for g in 0..l.chunks {
++                let rows = std::array::from_fn(|i| _mm256_loadu_ps(q.add(i * stride + g * CHUNK).cast()));
++                for (step, v8) in transpose(rows).into_iter().enumerate() {
++                    let at = ((g * 8 + step) * vectors + v) * 32;
++                    _mm256_store_ps(tile.x.add(at).cast(), v8);
++                }
++            }
++            let ones = _mm256_set1_epi8(1);
++            for b in 0..l.blocks {
++                let steps = (l.chunks - b * CHUNKS_PER_BLOCK).min(CHUNKS_PER_BLOCK) * 8;
++                let (mut sums, mut sizes) = ([_mm256_setzero_si256(); 2], _mm256_setzero_si256());
++                for step in 0..steps {
++                    let at = ((b * X_BLOCK / 4 + step) * vectors + v) * 32;
++                    let q = _mm256_load_si256(tile.x.add(at).cast());
++                    let sum = &mut sums[step / 16];
++                    *sum = _mm256_add_epi16(*sum, _mm256_maddubs_epi16(ones, q));
++                    sizes = _mm256_add_epi16(sizes, _mm256_maddubs_epi16(ones, _mm256_abs_epi8(q)));
++                }
++                let start = tile.start.add(b * STARTS * vectors + v);
++                let [a, b2] = sums.map(|s| _mm256_sub_epi16(_mm256_setzero_si256(), _mm256_slli_epi16(s, 3)));
++                _mm256_store_si256(start, a);
++                _mm256_store_si256(start.add(vectors), b2);
++                _mm256_store_si256(start.add(2 * vectors), _mm256_add_epi16(a, b2));
++                let wild = _mm256_cmpgt_epi16(sizes, _mm256_set1_epi16(CALM));
++                if _mm256_movemask_epi8(wild) != 0 {
++                    *tile.calm.add(b) = 0;
++                }
++            }
++        }
++    }
++}
++
++/// Some chunks of one panel, a byte per weight, still 8 too large.
++#[inline]
++#[target_feature(enable = "avx2,fma")]
++unsafe fn unpack(nibbles: *const u8, chunks: usize, to: *mut u8) {
++    // SAFETY: the caller provides chunks * 384 bytes to read and twice as many to write, on a 32-byte boundary.
++    unsafe {
++        let low = _mm256_set1_epi8(0x0f);
++        for k in 0..chunks * 4 {
++            for v in 0..3 {
++                let both = _mm256_loadu_si256(nibbles.add(k * 96 + v * 32).cast());
++                let to = to.add(k * 192 + v * 32);
++                _mm256_store_si256(to.cast(), _mm256_and_si256(both, low));
++                _mm256_store_si256(to.add(96).cast(), _mm256_and_si256(_mm256_srli_epi16(both, 4), low));
++            }
++        }
++    }
++}
++
++/// One block of one panel for all rows of a tile.
++#[inline]
++#[target_feature(enable = "avx2,fma")]
++unsafe fn block<const V: usize>(
++    tile: Tile,
++    b: usize,
++    w: *const u8,
++    sw: *const i16,
++    chunks: usize,
++    ahead: &mut Ahead,
++    inputs: &mut Ahead,
++) {
++    // SAFETY: `matmul` hands over a tile with V vectors of rows, unpacked weights and scales of a whole panel.
++    unsafe {
++        let kernel = |x, w, start, chunks| match V {
++            1 => kernel_1x12(x, w, start, chunks),
++            2 => kernel_2x6(x, w, start, chunks),
++            3 => kernel_3x4(x, w, start, chunks),
++            _ => kernel_4x3(x, w, start, chunks),
++        };
++        let x = tile.x.add(b * X_BLOCK * V * LANES);
++        let start = tile.start.add(b * STARTS * V);
++        let scales = tile.scales.add(b * V * LANES);
++        let whole = *tile.calm.add(b) != 0 || chunks <= 2;
++        for o in (0..NR).step_by(12 / V) {
++            let w = w.add(o * 4);
++            let (sums, rest) = if whole {
++                (kernel(x, w, start.add(2 * V), chunks), None)
++            } else {
++                let half = CHUNKS_PER_BLOCK / 2;
++                let (x2, w2) = (x.add(half * CHUNK * V * LANES), w.add(half * CHUNK * NR));
++                let rest = kernel(x2, w2, start.add(V), chunks - half);
++                (kernel(x, w, start, half), Some(rest))
++            };
++            for k in 0..12 / V {
++                let scale = _mm256_set1_epi16(*sw.add(o + k));
++                for v in 0..V {
++                    let mut sum = _mm256_madd_epi16(sums[k * V + v], scale);
++                    if let Some(rest) = &rest {
++                        sum = _mm256_add_epi32(sum, _mm256_madd_epi16(rest[k * V + v], scale));
++                    }
++                    let t = tile.t.add(((o + k) * V + v) * LANES);
++                    let xs = _mm256_load_ps(scales.add(v * LANES));
++                    _mm256_store_ps(t, _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), xs, _mm256_load_ps(t)));
++                }
++            }
++            ahead.fetch();
++            inputs.fetch();
++        }
++    }
++}
++
++/// y = t * base + bias for `outs` outputs of one tile, back to one row after the other.
++#[target_feature(enable = "avx2,fma")]
++unsafe fn finish(tile: Tile, base: *const f32, bias: &[f32; NR], outs: usize, y: *mut f32, stride: usize) {
++    // SAFETY: `base` holds 24 values; y holds `outs` values for each of `rows` rows, `stride` apart.
++    unsafe {
++        for v in 0..tile.vectors {
++            for c in (0..outs).step_by(8) {
++                let columns = std::array::from_fn(|k| {
++                    let t = _mm256_load_ps(tile.t.add(((c + k) * tile.vectors + v) * LANES));
++                    _mm256_fmadd_ps(t, _mm256_broadcast_ss(&*base.add(c + k)), _mm256_set1_ps(bias[c + k]))
++                });
++                let rows = transpose(columns);
++                for (i, row) in rows.iter().enumerate().take(tile.rows - v * LANES) {
++                    let y = y.add((v * LANES + i) * stride + c);
++                    if c + 8 <= outs {
++                        _mm256_storeu_ps(y, *row);
++                    } else {
++                        let mut last = [0.0f32; 8];
++                        _mm256_storeu_ps(last.as_mut_ptr(), *row);
++                        std::ptr::copy_nonoverlapping(last.as_ptr(), y, outs - c);
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[target_feature(enable = "avx2,fma")]
++unsafe fn matmul<const FETCH: bool>(
++    w: &Packed,
++    x: &[f32],
++    n: usize,
++    bias: Option<&[f32]>,
++    y: &mut [f32],
++    s: &mut Scratch,
++) {
++    let (outputs, cols) = (w.rows(), w.cols());
++    if cols == 0 {
++        return (avx2::TABLE.matmul)(w, x, n, bias, y, s);
++    }
++    let l = avx2::panel_layout(cols, Format::Q4);
++    let stride = l.chunks * CHUNK;
++    let data = w.as_bytes();
++    let data_end = data.as_ptr_range().end;
++    let vectors = n.div_ceil(LANES);
++    let tiles = n.div_ceil(MOST * LANES);
++    // SAFETY: every buffer is reserved for all vectors of rows, with those that need a 32-byte boundary first; panels lie
++    // inside `data` by `byte_len`; y holds n x outputs values.
++    unsafe {
++        let side = s.x.reserve((vectors + 1) * LANES * stride).cast::<i8>();
++        let q = side.add(vectors * LANES * stride);
++        let starts =
++            s.xs.reserve(vectors * l.blocks * (STARTS * 32 + LANES * 4) + LANES * l.blocks * 4 + tiles * l.blocks)
++                .cast::<__m256i>();
++        let scales = starts.add(vectors * l.blocks * STARTS).cast::<f32>();
++        let row_scales = scales.add(vectors * l.blocks * LANES);
++        let calm = row_scales.add(LANES * l.blocks).cast::<u8>();
++        let t = s.acc.reserve(vectors * LANES * NR * 4).cast::<f32>();
++        let bytes = s.panel.reserve(BLOCK_BYTES);
++
++        // Only the last tile can have fewer vectors, so everything before it is full.
++        let tile = |k: usize| {
++            let before = k * MOST;
++            let rows = (n - before * LANES).min(MOST * LANES);
++            Tile {
++                rows,
++                vectors: rows.div_ceil(LANES),
++                x: side.add(before * LANES * stride),
++                start: starts.add(before * l.blocks * STARTS),
++                scales: scales.add(before * l.blocks * LANES),
++                calm: calm.add(k * l.blocks),
++                t: t.add(before * LANES * NR),
++            }
++        };
++        for k in 0..tiles {
++            let tile = tile(k);
++            let x = &x[k * MOST * LANES * cols..][..tile.rows * cols];
++            prepare(x, cols, &l, tile, q, row_scales);
++        }
++
++        for p in 0..outputs.div_ceil(NR) {
++            let panel = data.as_ptr().add(p * l.size);
++            let outs = (outputs - p * NR).min(NR);
++            let mut b24 = [0.0f32; NR];
++            if let Some(bias) = bias {
++                b24[..outs].copy_from_slice(&bias[p * NR..][..outs]);
++            }
++            std::ptr::write_bytes(t, 0, vectors * LANES * NR);
++            for b in 0..l.blocks {
++                let chunks = (l.chunks - b * CHUNKS_PER_BLOCK).min(CHUNKS_PER_BLOCK);
++                let nibbles = panel.add(l.weights + b * BLOCK_BYTES / 2);
++                unpack(nibbles, chunks, bytes);
++                // While this block is in use, fetch the next one.
++                let sw = panel.cast::<i16>().add(b * NR);
++                let calls = vectors * NR / 12;
++                let more = if b + 1 == l.blocks { l.weights } else { 0 };
++                let mut ahead = Ahead::new(
++                    nibbles.wrapping_add(chunks * CHUNK * NR / 2),
++                    BLOCK_BYTES / 2 + more,
++                    data_end,
++                    calls,
++                );
++                for k in 0..tiles {
++                    let tile = tile(k);
++                    let next = (b + 1) % l.blocks * X_BLOCK * tile.vectors * LANES;
++                    let mut inputs = Ahead::new(
++                        tile.x.add(next).cast(),
++                        if FETCH { X_BLOCK * tile.vectors * LANES } else { 0 },
++                        tile.x.add(stride * tile.vectors * LANES).cast(),
++                        NR / (12 / tile.vectors),
++                    );
++                    let (a, i) = (&mut ahead, &mut inputs);
++                    match tile.vectors {
++                        1 => block::<1>(tile, b, bytes, sw, chunks, a, i),
++                        2 => block::<2>(tile, b, bytes, sw, chunks, a, i),
++                        3 => block::<3>(tile, b, bytes, sw, chunks, a, i),
++                        _ => block::<4>(tile, b, bytes, sw, chunks, a, i),
++                    }
++                }
++            }
++            for k in 0..tiles {
++                let y = y.as_mut_ptr().add(k * MOST * LANES * outputs + p * NR);
++                finish(tile(k), panel.add(l.base).cast(), &b24, outs, y, outputs);
++            }
++        }
++    }
++}
+diff --git a/src/kernels/mod.rs b/src/kernels/mod.rs
+index 1a06c78..9604efe 100644
+--- a/src/kernels/mod.rs
++++ b/src/kernels/mod.rs
+@@ -33,6 +33,8 @@ pub use bytes::Bytes;
+ #[cfg(target_arch = "x86_64")]
+ pub mod avx2;
+ #[cfg(target_arch = "x86_64")]
++pub mod lanes;
++#[cfg(target_arch = "x86_64")]
+ pub mod vnni;
+ 
+ #[cfg(target_arch = "aarch64")]
+@@ -205,6 +207,9 @@ pub fn available() -> Vec<&'static Backend> {
+     {
+         if avx2::supported() {
+             v.push(&avx2::BACKEND);
++            // Behind it, so that they are tested but not chosen on their own.
++            v.push(&lanes::BACKEND);
++            v.push(&lanes::FETCH);
+         }
+         // Behind AVX2, so that they are tested but never chosen on their own: nobody has measured their speed.
+         if vnni::avx512_supported() {
+diff --git a/src/kernels/tests.rs b/src/kernels/tests.rs
+index 551f54d..3063167 100644
+--- a/src/kernels/tests.rs
++++ b/src/kernels/tests.rs
+@@ -135,7 +135,7 @@ fn matmul_survives_the_largest_integers() {
+     for b in others() {
+         for format in [Format::Q8, Format::Q4] {
+             for case in 0..60 {
+-                let (rows, cols, n) = (1 + rng.below(50), 1 + rng.below(400), 1 + rng.below(6));
++                let (rows, cols, n) = (1 + rng.below(50), 1 + rng.below(400), 1 + rng.below(40));
+                 let groups = cols.div_ceil(w_group(format));
+                 let mut q = Quantized {
+                     rows,
+@@ -179,6 +179,49 @@ fn matmul_survives_the_largest_integers() {
+     }
+ }
+ 
++/// Inputs whose sizes sum to 4094 up to 4098 over the 64 that share a 16-bit sum: with weights of -8, 4096 is the first
++/// that does not fit.
++#[test]
++fn matmul_at_the_edge_of_16_bits() {
++    let mut rng = Rng(12);
++    let mut s = Scratch::new();
++    for b in others() {
++        for (cols, n) in [(128, 32), (256, 24), (300, 13), (64, 8), (100, 32)] {
++            let rows = 30;
++            let groups = cols.div_ceil(w_group(Format::Q4));
++            let q = Quantized {
++                rows,
++                cols,
++                format: Format::Q4,
++                w: (0..rows * cols)
++                    .map(|i| if i / cols % 3 == 2 { 7 } else { -8 })
++                    .collect(),
++                sw: (0..rows * groups)
++                    .map(|i| if i % 2 == 0 { 16384 } else { -16384 })
++                    .collect(),
++                base: rng.normals(rows, 1e-6),
++            };
++            let p = Packed::from_integers_with(b, &q);
++            let r = Packed::from_integers_with(&scalar::BACKEND, &q);
++            for more in 0..5 {
++                // One of 127 keeps the scale at 1, so the inputs stay the integers they are.
++                let x: Vec<f32> = (0..n * cols)
++                    .map(|i| {
++                        let (row, c) = (i / cols, i % cols % X_BLOCK);
++                        let rest = 4094 + more - 127;
++                        let size = match c / 4 * 2 + c % 2 {
++                            0 => 127,
++                            k => rest / 63 + (k <= rest % 63) as usize,
++                        };
++                        if row % 2 == 0 { size as f32 } else { -(size as f32) }
++                    })
++                    .collect();
++                check_matmul(b, &p, &r, &x, n, None, &mut s);
++            }
++        }
++    }
++}
++
+ /// Random integers that use the whole allowed range, unlike what the quantizer produces from bell-shaped weights.
+ #[test]
+ fn matmul_with_wild_integers() {
+@@ -186,7 +229,7 @@ fn matmul_with_wild_integers() {
+     let mut s = Scratch::new();
+     for b in others() {
+         for case in 0..60 {
+-            let (rows, cols, n) = (1 + rng.below(60), 1 + rng.below(500), 1 + rng.below(9));
++            let (rows, cols, n) = (1 + rng.below(60), 1 + rng.below(500), 1 + rng.below(40));
+             let format = if case % 2 == 0 { Format::Q4 } else { Format::Q8 };
+             let groups = cols.div_ceil(w_group(format));
+             let (span, low, top) = if case % 2 == 0 {
