@@ -640,10 +640,10 @@ fn small_groups_of_4_bits_are_refused() {
     Packed::from_quantized(&[1; 256], &[1.0; 8], 1, 256, Format::Q4);
 }
 
-/// How far attention may be off for values around 1. On ARM it works in half precision where it can.
+/// How far attention may be off for values around 1. Both ARM backends work in half precision where they can.
 fn attention_limit(b: &Backend, head: usize) -> f64 {
     #[cfg(target_arch = "aarch64")]
-    if b.name == "neon" && super::neon::half_attention(head) {
+    if b.name.starts_with("neon") && super::neon::half_attention(head) {
         return 3e-2;
     }
     let _ = (b, head);

@@ -15,7 +15,7 @@ Our own measurements from 28 December 2026, one thread, 4-bit weights. The Apple
 | 25 s recording | Speed, times real time | Peak memory, model included |
 |---|---:|---:|
 | Intel i5-8400 (AVX2, 2017) | 16.3 | 241 MB |
-| Apple M1 | 23.5 | 250 MB |
+| Apple M1 | 23.9 | 250 MB |
 
 Speed is seconds of audio per second of processor time. Only about 20 MB of the memory belongs to one process. The rest is the weights file, which several processes share.
 
