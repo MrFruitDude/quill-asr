@@ -84,10 +84,16 @@ impl FeedForward {
     pub fn add(&self, x: &mut [f32], eps: f32, space: &mut Vec<f32>, scratch: &mut Scratch) {
         let (width, inner) = (self.output.weight.rows(), self.output.weight.cols());
         let n = x.len() / width;
-        let space = room(space, n * (width + 3 * inner));
-        let (h, space) = space.split_at_mut(n * width);
-        let (both, y) = space.split_at_mut(2 * n * inner);
+        let (h, y) = room(space, 2 * n * width).split_at_mut(n * width);
         kernels::rms_norm(x, self.norm.as_f32(), eps, h);
+        let both = [&self.input, &self.output];
+        let bias = both.map(|m| m.bias.as_ref().map(Bytes::as_f32));
+        if kernels::feed_forward(both.map(|m| &m.weight), h, n, bias, y, scratch) {
+            return kernels::add_scaled(x, y, 1.);
+        }
+        // Growing keeps `h`, which is at the start.
+        let (h, space) = room(space, n * (width + 3 * inner)).split_at_mut(n * width);
+        let (both, y) = space.split_at_mut(2 * n * inner);
         self.input.run(h, both, scratch);
         self.activate(both, y);
         self.output.run(y, h, scratch);

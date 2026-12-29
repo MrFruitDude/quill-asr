@@ -5,7 +5,8 @@
 //! `vpmaddubsw` multiplies 32 pairs of bytes but adds neighbours in 16 bits, and widening those sums to 32 bits every time costs
 //! as much as the multiplication. So the sums stay in 16 bits for as long as the weights allow:
 //!
-//! * Q4: a whole chunk (8 steps of 4 inputs) before widening, 17 ALU operations for 256 products.
+//! * Q4: a whole chunk (8 steps of 4 inputs) before widening, 17 ALU operations for 256 products. With 8 rows and more even
+//!   128 inputs, see `avx2_blocks.rs`.
 //! * Q8: two steps, thanks to the window rule in `mod.rs`, 5 ALU operations for 64 products.
 //!
 //! Three vector ports take these operations, so the ceilings are 45 and 38 multiply-adds per cycle, against 32 for the usual
@@ -59,6 +60,7 @@ pub(super) const TABLE: Backend = Backend {
     rms_norm: |x, w, eps, y| unsafe { rms_norm(x, w, eps, y) },
     add_scaled: |y, x, a| unsafe { add_scaled(y, x, a) },
     rotate: |x, c, s| unsafe { rotate(x, c, s) },
+    feed_forward: Some(|w, x, n, bias, y, s| unsafe { avx2_blocks::feed_forward(w, x, n, bias, y, s) }),
     exp: |x| unsafe { exp(x) },
     log: |x| unsafe { log(x) },
     // Every AVX2 CPU known has F16C, but it is a feature of its own.
@@ -115,18 +117,18 @@ macro_rules! map8 {
 }
 
 /// Outputs per panel in the quantized formats.
-const NR: usize = 24;
+pub(super) const NR: usize = 24;
 /// Outputs per panel for f32.
 const NR_F: usize = 16;
 /// Inputs that are added up in 16 bits before they are widened, at most. Independent of the scales' groups.
 pub(super) const CHUNK: usize = 32;
 /// Bytes of one chunk of one panel once every weight is a byte.
 const CHUNK_BYTES: usize = CHUNK * NR;
-const CHUNKS_PER_BLOCK: usize = X_BLOCK / CHUNK;
+pub(super) const CHUNKS_PER_BLOCK: usize = X_BLOCK / CHUNK;
 /// Most blocks of inputs in use at once. It sizes the buffers.
 const MOST_BLOCKS: usize = 18;
-/// From this many rows on Q4 weights are unpacked to bytes first. With fewer, unpacking costs more than it saves.
-const UNPACK_FROM: usize = 8;
+/// From this many rows on Q4 weights are unpacked to bytes first (`avx2_blocks.rs`). With fewer, that costs more than it saves.
+pub(super) const UNPACK_FROM: usize = 8;
 /// Most rows in one call of the nibble kernel.
 const NIBBLE_ROWS: usize = 6;
 /// f32 inputs handled before moving on to the next rows: 256 inputs x 16 outputs = 16 KB.
@@ -139,17 +141,17 @@ const GEMM_DIRECT_ROWS: usize = 2;
 // ---------------------------------------------------------------------------------------------------------------------------
 
 /// Byte offsets inside one panel.
-struct PanelLayout {
+pub(super) struct PanelLayout {
     groups: usize,
-    chunks: usize,
-    blocks: usize,
+    pub(super) chunks: usize,
+    pub(super) blocks: usize,
     start_values: usize,
-    base: usize,
-    weights: usize,
-    size: usize,
+    pub(super) base: usize,
+    pub(super) weights: usize,
+    pub(super) size: usize,
 }
 
-fn panel_layout(cols: usize, format: Format) -> PanelLayout {
+pub(super) fn panel_layout(cols: usize, format: Format) -> PanelLayout {
     let groups = cols.div_ceil(w_group(format));
     let chunks = cols.div_ceil(CHUNK);
     let blocks = cols.div_ceil(X_BLOCK);
@@ -266,66 +268,74 @@ fn unpack_row(w: &Packed, row: usize, out: &mut [f32]) {
 pub(super) unsafe fn quantize_row(x: &[f32], q: *mut i8, xs: *mut f32) {
     // SAFETY: the caller provides `cols` rounded up to whole chunks in `q` and one f32 per block in `xs`.
     unsafe {
+        for (b, block) in x.chunks(X_BLOCK).enumerate() {
+            *xs.add(b) = quantize_block(block, q.add(b * X_BLOCK));
+        }
+    }
+}
+
+/// Quantizes at most [`X_BLOCK`] values into whole chunks and returns their scale.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn quantize_block(block: &[f32], q: *mut i8) -> f32 {
+    // SAFETY: the caller provides the length of `block`, rounded up to whole chunks, in `q`.
+    unsafe {
         let abs = _mm256_set1_epi32(0x7fff_ffff);
         let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-        for (b, block) in x.chunks(X_BLOCK).enumerate() {
-            let mut last = [0.0f32; CHUNK];
-            let whole = block.len() / CHUNK;
-            let rest = &block[whole * CHUNK..];
-            last[..rest.len()].copy_from_slice(rest);
-            let chunks = block.len().div_ceil(CHUNK);
-            let chunk = |g: usize| {
-                if g < whole {
-                    block.as_ptr().add(g * CHUNK)
-                } else {
-                    last.as_ptr()
-                }
-            };
-            // Without their sign, floats order like integers, with infinity and then NaN on top.
-            let mut m = [_mm256_setzero_si256(); 4];
-            for g in 0..chunks {
-                let p = chunk(g);
-                for (i, m) in m.iter_mut().enumerate() {
-                    *m = _mm256_max_epi32(*m, _mm256_and_si256(abs, _mm256_loadu_si256(p.add(i * 8).cast())));
-                }
+        let mut last = [0.0f32; CHUNK];
+        let whole = block.len() / CHUNK;
+        let rest = &block[whole * CHUNK..];
+        last[..rest.len()].copy_from_slice(rest);
+        let chunks = block.len().div_ceil(CHUNK);
+        let chunk = |g: usize| {
+            if g < whole {
+                block.as_ptr().add(g * CHUNK)
+            } else {
+                last.as_ptr()
             }
-            let m = _mm256_max_epi32(_mm256_max_epi32(m[0], m[1]), _mm256_max_epi32(m[2], m[3]));
-            let m = _mm_max_epi32(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1));
-            let m = _mm_max_epi32(m, _mm_shuffle_epi32(m, 0b01_00_11_10));
-            let m = _mm_max_epi32(m, _mm_shuffle_epi32(m, 0b00_00_00_01));
-            let m = f32::from_bits(_mm_cvtsi128_si32(m) as u32);
-            let q = q.add(b * X_BLOCK);
-            if !m.is_finite() || m < 1e-30 {
-                std::ptr::write_bytes(q, 0, chunks * CHUNK);
-                *xs.add(b) = if m.is_finite() { 0.0 } else { f32::NAN };
-                continue;
-            }
-            *xs.add(b) = m / 127.0;
-            let inv = _mm256_set1_ps(127.0 / m);
-            for g in 0..chunks {
-                let p = chunk(g);
-                let v = |i: usize| _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(p.add(i * 8)), inv));
-                let (a, b) = (_mm256_packs_epi32(v(0), v(1)), _mm256_packs_epi32(v(2), v(3)));
-                let bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(a, b), order);
-                _mm256_storeu_si256(q.add(g * CHUNK).cast(), bytes);
+        };
+        // Without their sign, floats order like integers, with infinity and then NaN on top.
+        let mut m = [_mm256_setzero_si256(); 4];
+        for g in 0..chunks {
+            let p = chunk(g);
+            for (i, m) in m.iter_mut().enumerate() {
+                *m = _mm256_max_epi32(*m, _mm256_and_si256(abs, _mm256_loadu_si256(p.add(i * 8).cast())));
             }
         }
+        let m = _mm256_max_epi32(_mm256_max_epi32(m[0], m[1]), _mm256_max_epi32(m[2], m[3]));
+        let m = _mm_max_epi32(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1));
+        let m = _mm_max_epi32(m, _mm_shuffle_epi32(m, 0b01_00_11_10));
+        let m = _mm_max_epi32(m, _mm_shuffle_epi32(m, 0b00_00_00_01));
+        let m = f32::from_bits(_mm_cvtsi128_si32(m) as u32);
+        if !m.is_finite() || m < 1e-30 {
+            std::ptr::write_bytes(q, 0, chunks * CHUNK);
+            return if m.is_finite() { 0.0 } else { f32::NAN };
+        }
+        let inv = _mm256_set1_ps(127.0 / m);
+        for g in 0..chunks {
+            let p = chunk(g);
+            let v = |i: usize| _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(p.add(i * 8)), inv));
+            let (a, b) = (_mm256_packs_epi32(v(0), v(1)), _mm256_packs_epi32(v(2), v(3)));
+            let bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(a, b), order);
+            _mm256_storeu_si256(q.add(g * CHUNK).cast(), bytes);
+        }
+        m / 127.0
     }
 }
 
 /// Copies 8 i16 scales into 8 pairs, ready for `vpmaddwd`.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn pair_scales(sw: *const i16) -> __m256i {
+pub(super) unsafe fn pair_scales(sw: *const i16) -> __m256i {
     // SAFETY: the caller guarantees 8 readable values.
     let v = unsafe { _mm256_cvtepu16_epi32(_mm_loadu_si128(sw.cast())) };
     _mm256_or_si256(v, _mm256_slli_epi32(v, 16))
 }
 
-/// Paired scales for some chunks of one panel, starting at chunk `from`: three vectors per chunk.
+/// Paired scales for some chunks of one Q8 panel, starting at chunk `from`: three vectors per chunk.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn pair_all(panel: *const u8, format: Format, from: usize, chunks: usize, to: *mut __m256i) {
-    let per_scale = w_group(format) / CHUNK;
+unsafe fn pair_all(panel: *const u8, from: usize, chunks: usize, to: *mut __m256i) {
+    let per_scale = w_group(Format::Q8) / CHUNK;
     for i in 0..chunks * 3 {
         let at = (from + i / 3) / per_scale * NR + i % 3 * 8;
         // SAFETY: a panel starts with 24 scales per group, and the caller sizes `to` for `chunks` chunks.
@@ -334,48 +344,10 @@ unsafe fn pair_all(panel: *const u8, format: Format, from: usize, chunks: usize,
 }
 
 /// Weights as bytes for some chunks of one panel, with paired scales and start values.
-struct Prepared {
-    w: *const i8,
-    sw: *const i16,
-    start: *const i32,
-}
-
-/// Unpacks `chunks` chunks of nibbles to bytes, starting at a block boundary, and works out the start values.
-#[target_feature(enable = "avx2,fma")]
-unsafe fn unpack_q4(nibbles: *const u8, chunks: usize, w: *mut i8, sw: *const i16, start: *mut i32) {
-    // SAFETY: the caller sizes all buffers for `chunks` chunks.
-    unsafe {
-        let low = _mm256_set1_epi8(0x0f);
-        let eight = _mm256_set1_epi8(8);
-        let ones = _mm256_set1_epi8(1);
-        let start = start.cast::<__m256i>();
-        let mut sums = [_mm256_setzero_si256(); 3];
-        for g in 0..chunks {
-            for (v, sum) in sums.iter_mut().enumerate() {
-                // Eight weights of at most 8 in size fit a byte.
-                let mut bytes = _mm256_setzero_si256();
-                for k in 0..4 {
-                    let both = _mm256_loadu_si256(nibbles.add(g * CHUNK_BYTES / 2 + k * 96 + v * 32).cast());
-                    let a = _mm256_sub_epi8(_mm256_and_si256(both, low), eight);
-                    let b = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(both, 4), low), eight);
-                    let to = w.add(g * CHUNK_BYTES + k * 192 + v * 32).cast::<__m256i>();
-                    _mm256_store_si256(to, a);
-                    _mm256_store_si256(to.add(3), b);
-                    bytes = _mm256_add_epi8(bytes, _mm256_add_epi8(a, b));
-                }
-                let scales = _mm256_load_si256(sw.add(g * NR * 2 + v * 16).cast());
-                let pairs = _mm256_maddubs_epi16(ones, bytes);
-                *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, scales));
-            }
-            if (g + 1) % CHUNKS_PER_BLOCK == 0 || g + 1 == chunks {
-                for (v, sum) in sums.iter_mut().enumerate() {
-                    let negated = _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_slli_epi32(*sum, 7));
-                    _mm256_store_si256(start.add(g / CHUNKS_PER_BLOCK * 3 + v), negated);
-                    *sum = _mm256_setzero_si256();
-                }
-            }
-        }
-    }
+pub(super) struct Prepared {
+    pub(super) w: *const i8,
+    pub(super) sw: *const i16,
+    pub(super) start: *const i32,
 }
 
 macro_rules! q4_row {
@@ -727,13 +699,13 @@ struct Acc([i32; 4 * NR]);
 
 /// Where the running f32 sums of one panel live: `t + i * stride` for row i.
 #[derive(Clone, Copy)]
-struct Out {
-    t: *mut f32,
-    stride: usize,
+pub(super) struct Out {
+    pub(super) t: *mut f32,
+    pub(super) stride: usize,
 }
 
 impl Out {
-    fn row(self, i: usize) -> Out {
+    pub(super) fn row(self, i: usize) -> Out {
         Out {
             t: self.t.wrapping_add(i * self.stride),
             stride: self.stride,
@@ -742,7 +714,7 @@ impl Out {
 }
 
 /// `base` and bias of one panel (24 values each), applied together with the last store.
-type End = Option<(*const f32, *const f32)>;
+pub(super) type End = Option<(*const f32, *const f32)>;
 
 /// The f32 sums of `R` rows: from the last call, or zero.
 #[inline]
@@ -812,27 +784,25 @@ impl Ahead {
 }
 
 /// Blocks of inputs to handle before moving on to the next rows. Measured on an i5-8400 (32 KB first-level cache), not derived.
-/// For few rows it pays to leave most of the cache to the weights that are being fetched for later: 3 blocks of unpacked
-/// weights are 9 KB. Fetching the next inputs early as well brought no gain that could be repeated.
-fn blocks_at_once(format: Format, nibbles: bool, n: usize) -> usize {
+/// Fetching the next inputs early as well brought no gain that could be repeated.
+fn blocks_at_once(format: Format, n: usize) -> usize {
     match format {
         // So few rows mostly wait for weights from memory: nothing is worth keeping in the cache.
-        Format::Q4 if nibbles && n <= 4 => MOST_BLOCKS,
-        Format::Q4 if !nibbles && n < 64 => 3,
+        Format::Q4 if n <= 4 => MOST_BLOCKS,
         _ => 6,
     }
 }
 
 /// The quantized inputs: rows of whole chunks and one scale per block.
 #[derive(Clone, Copy)]
-struct Inputs {
-    q: *const u8,
-    stride: usize,
-    scales: *const f32,
-    blocks: usize,
+pub(super) struct Inputs {
+    pub(super) q: *const u8,
+    pub(super) stride: usize,
+    pub(super) scales: *const f32,
+    pub(super) blocks: usize,
     /// For the nibble kernel only: per chunk one i32 for each of `n` rows, see [`surplus_of`].
-    surplus: *const i32,
-    n: usize,
+    pub(super) surplus: *const i32,
+    pub(super) n: usize,
 }
 
 impl Inputs {
@@ -850,7 +820,7 @@ impl Inputs {
 /// `R` rows through all prepared blocks.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn rows<const R: usize, const WINDOW: usize>(
+pub(super) unsafe fn rows<const R: usize, const WINDOW: usize>(
     x: Inputs,
     p: &Prepared,
     chunks: usize,
@@ -1118,20 +1088,19 @@ fn next_rows(left: usize, most: usize) -> usize {
 
 #[target_feature(enable = "avx2,fma")]
 unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f32], s: &mut Scratch) {
+    let nibbles = w.format() == Format::Q4;
+    if nibbles && n >= UNPACK_FROM {
+        // SAFETY: the same promises.
+        return unsafe { avx2_blocks::matmul(w, x, n, bias, y, s) };
+    }
     let (outputs, cols) = (w.rows(), w.cols());
     let l = panel_layout(cols, w.format());
     let stride = l.chunks * CHUNK;
     let data = w.as_bytes();
     let data_end = data.as_ptr_range().end;
-    let q4 = w.format() == Format::Q4;
-    let nibbles = q4 && n < UNPACK_FROM;
-    let packed_bytes = if q4 { CHUNK_BYTES / 2 } else { CHUNK_BYTES };
-    let kc = blocks_at_once(w.format(), nibbles, n) * CHUNKS_PER_BLOCK;
-    let most_rows = match (q4, nibbles) {
-        (true, true) => NIBBLE_ROWS,
-        (true, false) => 4,
-        _ => 3,
-    };
+    let packed_bytes = if nibbles { CHUNK_BYTES / 2 } else { CHUNK_BYTES };
+    let kc = blocks_at_once(w.format(), n) * CHUNKS_PER_BLOCK;
+    let most_rows = if nibbles { NIBBLE_ROWS } else { 3 };
     // SAFETY: every buffer is reserved for the largest index used; panels lie inside `data` by `byte_len`; y holds
     // n x outputs values, and a panel that sticks out over the last output goes through `s.acc` instead.
     unsafe {
@@ -1159,14 +1128,8 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
             surplus,
             n,
         };
-        // Paired scales, start values and unpacked weights of the blocks in use.
-        let most = MOST_BLOCKS * CHUNKS_PER_BLOCK;
-        let paired = s
-            .panel
-            .reserve(most * NR * 4 + MOST_BLOCKS * NR * 4 + most * CHUNK_BYTES)
-            .cast::<i16>();
-        let start = paired.add(most * NR * 2).cast::<i32>();
-        let bytes = start.add(MOST_BLOCKS * NR).cast::<i8>();
+        // Paired scales of the blocks in use.
+        let paired = s.panel.reserve(kc * NR * 4).cast::<i16>();
         let spare = s.acc.reserve(n * NR * 4).cast::<f32>();
 
         for p in 0..outputs.div_ceil(NR) {
@@ -1187,17 +1150,13 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
                 let chunks = (l.chunks - g0).min(kc);
                 let b0 = g0 / CHUNKS_PER_BLOCK;
                 let packed = panel.add(l.weights + g0 * packed_bytes);
-                let mut ready = Prepared {
+                let ready = Prepared {
                     w: packed.cast(),
                     sw: paired,
                     start: panel.add(l.start_values).cast::<i32>().wrapping_add(b0 * NR),
                 };
                 if !nibbles {
-                    pair_all(panel, w.format(), g0, chunks, paired.cast());
-                    if q4 {
-                        unpack_q4(packed, chunks, bytes, paired, start);
-                        (ready.w, ready.start) = (bytes, start);
-                    }
+                    pair_all(panel, g0, chunks, paired.cast());
                 }
                 // While these weights are in use, fetch the ones that come next, spread evenly over the work.
                 let calls = n.div_ceil(most_rows) * chunks.div_ceil(CHUNKS_PER_BLOCK) * if nibbles { 3 } else { 1 };
@@ -1219,14 +1178,10 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
                             _ => nibble_rows::<6>(x, packed, sw, chunks, out, first, end, a),
                         }
                     } else {
-                        match (q4, r) {
-                            (true, 1) => rows::<1, 8>(x, &ready, chunks, out, first, end, a),
-                            (true, 2) => rows::<2, 8>(x, &ready, chunks, out, first, end, a),
-                            (true, 3) => rows::<3, 8>(x, &ready, chunks, out, first, end, a),
-                            (true, _) => rows::<4, 8>(x, &ready, chunks, out, first, end, a),
-                            (false, 1) => rows::<1, 2>(x, &ready, chunks, out, first, end, a),
-                            (false, 2) => rows::<2, 2>(x, &ready, chunks, out, first, end, a),
-                            (false, _) => rows::<3, 2>(x, &ready, chunks, out, first, end, a),
+                        match r {
+                            1 => rows::<1, 2>(x, &ready, chunks, out, first, end, a),
+                            2 => rows::<2, 2>(x, &ready, chunks, out, first, end, a),
+                            _ => rows::<3, 2>(x, &ready, chunks, out, first, end, a),
                         }
                     }
                     i += r;
@@ -1841,7 +1796,7 @@ fn log8(x: __m256) -> __m256 {
 /// x / (1 + e^-g), so silu for x = g.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn times_sigmoid(x: __m256, g: __m256) -> __m256 {
+pub(super) fn times_sigmoid(x: __m256, g: __m256) -> __m256 {
     let e = exp8(_mm256_xor_ps(g, _mm256_set1_ps(-0.0)));
     _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0), e))
 }

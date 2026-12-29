@@ -18,6 +18,7 @@ pub static BACKEND: Backend = Backend {
     weighted_sum_9,
     silu,
     swiglu,
+    feed_forward: None,
     glu,
     softmax_rows,
     rms_norm,

@@ -135,7 +135,7 @@ fn matmul_survives_the_largest_integers() {
     for b in others() {
         for format in [Format::Q8, Format::Q4] {
             for case in 0..60 {
-                let (rows, cols, n) = (1 + rng.below(50), 1 + rng.below(400), 1 + rng.below(6));
+                let (rows, cols, n) = (1 + rng.below(50), 1 + rng.below(400), 1 + rng.below(13));
                 let groups = cols.div_ceil(w_group(format));
                 let mut q = Quantized {
                     rows,
@@ -186,7 +186,7 @@ fn matmul_with_wild_integers() {
     let mut s = Scratch::new();
     for b in others() {
         for case in 0..60 {
-            let (rows, cols, n) = (1 + rng.below(60), 1 + rng.below(500), 1 + rng.below(9));
+            let (rows, cols, n) = (1 + rng.below(60), 1 + rng.below(500), 1 + rng.below(18));
             let format = if case % 2 == 0 { Format::Q4 } else { Format::Q8 };
             let groups = cols.div_ceil(w_group(format));
             let (span, low, top) = if case % 2 == 0 {
@@ -208,6 +208,83 @@ fn matmul_with_wild_integers() {
             let r = Packed::from_integers_with(&scalar::BACKEND, &q);
             let x = nasty_rows(&mut rng, n, cols);
             check_matmul(b, &p, &r, &x, n, None, &mut s);
+        }
+    }
+}
+
+/// Lanes of 64 weights whose sizes sum to 258, the most that 127 times stays inside 16 bits, and to one more or less. Every
+/// input is as large as possible and has the sign that makes the sum of one output largest.
+#[test]
+fn matmul_at_the_edge_of_16_bits() {
+    let mut rng = Rng(12);
+    let mut s = Scratch::new();
+    let (rows, cols, n) = (30, 256, 14);
+    for b in others() {
+        for total in [257, 258, 259, 300, 448] {
+            let mut q = Quantized {
+                rows,
+                cols,
+                format: Format::Q4,
+                w: vec![0; rows * cols],
+                sw: vec![Q4_SW_MAX as i16; rows * 2],
+                base: rng.normals(rows, 1.0),
+            };
+            for row in q.w.chunks_mut(cols) {
+                for (c, w) in row.iter_mut().enumerate() {
+                    // The 64 weights of a lane, numbered: some are one larger than the others.
+                    let i = c % 128 / 4 * 2 + c % 2;
+                    let size = (total / 64 + (i < total % 64) as usize) as i8;
+                    *w = if rng.below(2) == 0 { size } else { -size };
+                }
+            }
+            let x: Vec<f32> = (0..n)
+                .flat_map(|i| {
+                    let (row, sign) = (&q.w[i * 2 * cols..][..cols], if i % 2 == 0 { 1 } else { -1 });
+                    row.iter().map(move |w| (w.signum() * sign) as f32)
+                })
+                .collect();
+            let p = Packed::from_integers_with(b, &q);
+            let r = Packed::from_integers_with(&scalar::BACKEND, &q);
+            for _ in 0..2 {
+                check_matmul(b, &p, &r, &x, n, None, &mut s);
+            }
+        }
+    }
+}
+
+/// The shortcut for a whole feed-forward step against its three parts.
+#[test]
+fn feed_forward_in_one_pass_changes_no_bit() {
+    let mut rng = Rng(13);
+    let mut s = Scratch::new();
+    for b in others() {
+        for case in 0..24 {
+            let (width, inner) = [(128, 384), (50, 768), (300, 384), (768, 2304)][case % 4];
+            let n = if case < 4 { 32 } else { 1 + rng.below(40) };
+            let format = if case == 9 { Format::Q8 } else { Format::Q4 };
+            let mut matrix = |rows: usize, cols: usize| {
+                let mut w = rng.normals(rows * cols, 0.05);
+                // Some blocks with weights that are all large, which take another way.
+                w.chunks_mut(cols * 3).step_by(9).for_each(|w| w.fill(0.05));
+                Packed::from_f32_with(b, &w, rows, cols, format)
+            };
+            let (input, output) = (matrix(2 * inner, width), matrix(width, inner));
+            let x = nasty_rows(&mut rng, n, width);
+            let (b0, b1) = (rng.normals(2 * inner, 0.5), rng.normals(width, 0.5));
+            let bias = [(case % 3 != 0).then_some(&b0[..]), (case % 5 != 0).then_some(&b1[..])];
+            let mut y = vec![7.0; n * width];
+            if !feed_forward([&input, &output], &x, n, bias, &mut y, &mut s) {
+                assert!(y.iter().all(|v| *v == 7.0));
+                assert!(b.name != "avx2" || format != Format::Q4 || n < 8, "no shortcut");
+                continue;
+            }
+            let (mut both, mut z, mut want) = (vec![0.0; 2 * n * inner], vec![0.0; n * inner], vec![0.0; n * width]);
+            matmul(&input, &x, n, bias[0], &mut both, &mut s);
+            for (both, z) in both.chunks(2 * inner).zip(z.chunks_mut(inner)) {
+                b.swiglu(&both[..inner], &both[inner..], z);
+            }
+            matmul(&output, &z, n, bias[1], &mut want, &mut s);
+            same_bits(&y, &want, &format!("{} feed-forward {width} {inner} n={n}", b.name));
         }
     }
 }

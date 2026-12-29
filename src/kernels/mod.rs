@@ -33,6 +33,8 @@ pub use bytes::Bytes;
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
 #[cfg(target_arch = "x86_64")]
+mod avx2_blocks;
+#[cfg(target_arch = "x86_64")]
 pub mod vnni;
 
 #[cfg(target_arch = "aarch64")]
@@ -188,6 +190,8 @@ pub struct Backend {
     pub rms_norm: fn(x: &[f32], weight: &[f32], eps: f32, y: &mut [f32]),
     pub add_scaled: fn(y: &mut [f32], x: &[f32], scale: f32),
     pub rotate: fn(x: &mut [f32], cos: &[f32], sin: &[f32]),
+    /// [`feed_forward`], or `None`. It returns false for matrices it has no fast way for.
+    pub feed_forward: Option<fn([&Packed; 2], &[f32], usize, [Option<&[f32]>; 2], &mut [f32], &mut Scratch) -> bool>,
     pub exp: fn(x: &mut [f32]),
     pub log: fn(x: &mut [f32]),
     pub f32_to_f16: fn(from: &[f32], to: &mut [u16]),
@@ -351,9 +355,29 @@ pub struct Packed {
     format: Format,
     data: Bytes,
     backend: &'static Backend,
+    /// What AVX2 found out about each block of Q4 weights (24 outputs x 128 inputs) when it first used it.
+    #[cfg(target_arch = "x86_64")]
+    marks: Vec<std::sync::atomic::AtomicU8>,
 }
 
 impl Packed {
+    fn new(backend: &'static Backend, rows: usize, cols: usize, format: Format, data: Bytes) -> Packed {
+        Packed {
+            rows,
+            cols,
+            format,
+            data,
+            backend,
+            #[cfg(target_arch = "x86_64")]
+            marks: match format {
+                Format::Q4 => (0..rows.div_ceil(avx2::NR) * cols.div_ceil(X_BLOCK))
+                    .map(|_| Default::default())
+                    .collect(),
+                _ => Vec::new(),
+            },
+        }
+    }
+
     /// `w` is row-major, rows x cols.
     pub fn from_f32(w: &[f32], rows: usize, cols: usize, format: Format) -> Packed {
         Self::from_f32_with(best(), w, rows, cols, format)
@@ -412,13 +436,8 @@ impl Packed {
         let len = (backend.byte_len)(rows, cols, format);
         let mut buf = AlignedBuf::new(len);
         f(&mut buf.as_mut_slice()[..len]);
-        Packed {
-            rows,
-            cols,
-            format,
-            data: Bytes::from_slice(&buf.as_slice()[..len]),
-            backend,
-        }
+        let data = Bytes::from_slice(&buf.as_slice()[..len]);
+        Packed::new(backend, rows, cols, format, data)
     }
 
     /// Weights that were packed earlier with the same [`Packed::layout`], used in place from a memory-mapped file.
@@ -431,13 +450,7 @@ impl Packed {
         if !(data.as_slice().as_ptr() as usize).is_multiple_of(64) {
             return Err(format!("{rows} x {cols} {format:?}: not on a 64-byte boundary"));
         }
-        Ok(Packed {
-            rows,
-            cols,
-            format,
-            data,
-            backend: best(),
-        })
+        Ok(Packed::new(best(), rows, cols, format, data))
     }
 
     /// What `from_bytes` expects for this shape on this CPU.
@@ -500,6 +513,33 @@ pub fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f3
         return;
     }
     (w.backend.matmul)(w, x, n, bias, y, scratch)
+}
+
+/// A whole feed-forward step, y = out(silu(gate) * up), where gate and up are the first and the second half of what `input` makes
+/// of x. The same bits as [`matmul`], [`swiglu`] and [`matmul`], but nothing in between is ever written to memory as a whole.
+/// Returns false, with y untouched, where the CPU or these matrices have no such shortcut.
+pub fn feed_forward(
+    [input, output]: [&Packed; 2],
+    x: &[f32],
+    n: usize,
+    bias: [Option<&[f32]>; 2],
+    y: &mut [f32],
+    scratch: &mut Scratch,
+) -> bool {
+    assert_eq!(x.len(), n * input.cols, "x is not n x cols");
+    assert_eq!(y.len(), n * output.rows, "y is not n x rows");
+    assert_eq!(
+        input.rows,
+        2 * output.cols,
+        "input does not make gates and values for output"
+    );
+    for (b, w) in bias.iter().zip([input, output]) {
+        assert!(b.is_none_or(|b| b.len() == w.rows), "bias is not one value per output");
+    }
+    match input.backend.feed_forward {
+        Some(f) if n > 0 && std::ptr::eq(input.backend, output.backend) => f([input, output], x, n, bias, y, scratch),
+        _ => false,
+    }
 }
 
 /// Plain f32 product for attention, C = A * B, with strides. A: m x k, B: k x n, C: m x n (overwritten).

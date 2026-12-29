@@ -30,6 +30,8 @@ pub static AVX512: Backend = Backend {
         // SAFETY: as above.
         Format::Q4 => unsafe { wide::matmul::<true>(w, x, n, bias, y, s) },
     },
+    // The shortcut of AVX2 reads another layout.
+    feed_forward: None,
     ..avx2::TABLE
 };
 
@@ -46,6 +48,8 @@ pub static AVX: Backend = Backend {
         // SAFETY: as above.
         Format::Q4 => unsafe { narrow::matmul::<true>(w, x, n, bias, y, s) },
     },
+    // The shortcut of AVX2 reads another layout.
+    feed_forward: None,
     ..avx2::TABLE
 };
 

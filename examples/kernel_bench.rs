@@ -68,6 +68,16 @@ fn noise(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// Weights shaped like a bell, as in a model: how large 4-bit weights are decides which kernel AVX2 can use.
+fn weights(n: usize, seed: u64) -> Vec<f32> {
+    let mut w = vec![0.0; n];
+    for k in 0..6 {
+        let part = noise(n, seed + 1000 * k);
+        w.iter_mut().zip(part).for_each(|(w, p)| *w += p);
+    }
+    w
+}
+
 fn products(b: &Bench, backend: &'static Backend) {
     // The matrices as the engine stacks them. It works on 32 frames at a time in the encoder and one token in the decoder.
     let encoder: [(usize, usize, &[usize]); 5] = [
@@ -89,7 +99,7 @@ fn products(b: &Bench, backend: &'static Backend) {
             if !ns.iter().any(|n| b.wants(&name(*n))) {
                 continue;
             }
-            let first = Packed::from_f32_with(backend, &noise(rows * cols, 7), rows, cols, format);
+            let first = Packed::from_f32_with(backend, &weights(rows * cols, 7), rows, cols, format);
             let pool: Vec<Packed> = (0..(POOL_BYTES / first.as_bytes().len()).max(1))
                 .map(|_| Packed::from_bytes(k::Bytes::from_slice(first.as_bytes()), rows, cols, format).unwrap())
                 .collect();
@@ -113,7 +123,7 @@ fn mapped(b: &Bench) {
             if !b.wants(&name) {
                 continue;
             }
-            let first = Packed::from_f32(&noise(rows * cols, 7), rows, cols, format);
+            let first = Packed::from_f32(&weights(rows * cols, 7), rows, cols, format);
             let len = first.as_bytes().len();
             let copies = (POOL_BYTES / len).max(1);
             let path = std::env::temp_dir().join(format!("kernel_bench_{}", std::process::id()));
@@ -128,6 +138,47 @@ fn mapped(b: &Bench) {
                 k::matmul(&pool[i % copies], &x, n, None, &mut y, &mut s)
             });
         }
+    }
+}
+
+/// A whole feed-forward step of the encoder: its three parts one after the other, and in one pass where there is such a way.
+fn feed_forward(b: &Bench) {
+    let (width, inner) = (768, 2304);
+    let name = |n: usize, how: &str| format!("Q4 feed-forward {width} n={n} {how}");
+    let ns = [8, 12, 32, 48, 64];
+    if !ns
+        .iter()
+        .any(|n| b.wants(&name(*n, "apart")) || b.wants(&name(*n, "together")))
+    {
+        return;
+    }
+    let first = Packed::from_f32(&weights(2 * inner * width, 7), 2 * inner, width, Format::Q4);
+    let second = Packed::from_f32(&weights(width * inner, 8), width, inner, Format::Q4);
+    let again =
+        |p: &Packed| Packed::from_bytes(k::Bytes::from_slice(p.as_bytes()), p.rows(), p.cols(), Format::Q4).unwrap();
+    let layers = POOL_BYTES / (first.as_bytes().len() + second.as_bytes().len());
+    let pool: Vec<[Packed; 2]> = (0..layers).map(|_| [again(&first), again(&second)]).collect();
+    for n in ns {
+        let (x, mut y, mut s) = (noise(n * width, 3), vec![0.0; n * width], Scratch::new());
+        let (mut both, mut z) = (vec![0.0; 2 * n * inner], vec![0.0; n * inner]);
+        let units = (3 * n * width * inner) as f64;
+        b.run(&name(n, "apart"), units, |i| {
+            let [input, output] = &pool[i % layers];
+            k::matmul(input, &x, n, None, &mut both, &mut s);
+            for (both, z) in both.chunks(2 * inner).zip(z.chunks_mut(inner)) {
+                k::swiglu(&both[..inner], &both[inner..], z);
+            }
+            k::matmul(output, &z, n, None, &mut y, &mut s);
+        });
+        // together: begin
+        let [input, output] = &pool[0];
+        if k::feed_forward([input, output], &x, n, [None; 2], &mut y, &mut s) {
+            b.run(&name(n, "together"), units, |i| {
+                let [input, output] = &pool[i % layers];
+                k::feed_forward([input, output], &x, n, [None; 2], &mut y, &mut s);
+            });
+        }
+        // together: end
     }
 }
 
@@ -248,5 +299,6 @@ fn main() {
     memory(&b);
     products(&b, backend);
     mapped(&b);
+    feed_forward(&b);
     helpers(&b, backend);
 }
