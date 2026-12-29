@@ -1,0 +1,37 @@
+{
+ "arch": [
+  "arm"
+ ],
+ "steps": [
+  "tokens",
+  "speed",
+  "kernels"
+ ],
+ "copies": 1,
+ "rounds": 16,
+ "kernel_filter": "Q4 768->4608 n=32,Q4 2304->768 n=32,Q4 1024->6144 n=1",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {},
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_KERNELS": "neon-i8mm"
+   },
+   "patch": "p2.patch"
+  },
+  {
+   "name": "v3",
+   "env": {
+    "QUILL_KERNELS": "neon-i8mm"
+   }
+  }
+ ]
+}

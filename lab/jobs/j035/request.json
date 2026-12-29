@@ -1,0 +1,50 @@
+{
+ "arch": [
+  "x86",
+  "arm"
+ ],
+ "steps": [
+  "tests",
+  "lint",
+  "tokens",
+  "speed",
+  "kernels"
+ ],
+ "copies": 2,
+ "rounds": 12,
+ "kernel_filter": "Q4 1024->,Q4 3072->,attention 1 rows",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {
+    "QUILL_TUNE": "1,1,8192,8,1,99999,1"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_TUNE": "1,2,16384,8,1,99999,1"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v3",
+   "env": {
+    "QUILL_TUNE": "1,1,2048,0,0,99999,1"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v4",
+   "env": {
+    "QUILL_TUNE": "1,1,8192,8,1,2048,3"
+   },
+   "patch": "p1.patch"
+  }
+ ]
+}

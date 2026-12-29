@@ -1,0 +1,47 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [
+  "tests",
+  "tokens",
+  "speed",
+  "kernels"
+ ],
+ "copies": 6,
+ "kernel_filter": "Q4 768->4608 n=6,Q4 768->4608 n=32,Q4 768->4608 n=128,Q4 2304->768 n=32,Q4 768->768 n=32",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_KERNELS": "avx512-amx"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v3",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni"
+   },
+   "patch": "p2.patch"
+  },
+  {
+   "name": "v4",
+   "env": {
+    "QUILL_KERNELS": "avx512-amx"
+   },
+   "patch": "p2.patch"
+  }
+ ]
+}

@@ -1,0 +1,612 @@
+diff --git i/examples/kernel_bench.rs w/examples/kernel_bench.rs
+index d69c190..5da0ecc 100644
+--- i/examples/kernel_bench.rs
++++ w/examples/kernel_bench.rs
+@@ -78,10 +78,10 @@ fn products(b: &Bench, backend: &'static Backend) {
+         (4096, 768, &[32]),
+     ];
+     let decoder: [(usize, usize, &[usize]); 4] = [
+-        (1024, 6144, &[1, 6]),
+-        (3072, 1024, &[1]),
+-        (1024, 1024, &[1]),
+-        (1024, 16384, &[1, 2, 4]),
++        (1024, 6144, &[1, 2, 3, 4, 5, 6, 7, 8]),
++        (3072, 1024, &[1, 2, 4, 6]),
++        (1024, 1024, &[1, 2, 4, 6]),
++        (1024, 16384, &[1, 2, 3, 4, 6, 8]),
+     ];
+     for (cols, rows, ns) in encoder.into_iter().chain(decoder) {
+         for format in [Format::F32, Format::Q8, Format::Q4] {
+diff --git i/src/decoder.rs w/src/decoder.rs
+index fdf54ad..a6acfde 100644
+--- i/src/decoder.rs
++++ w/src/decoder.rs
+@@ -170,11 +170,11 @@ impl Decoder {
+         );
+     }
+ 
+-    /// Adds the new tokens of every sequence and writes what may follow, `vocab` scores per sequence.
++    /// Adds the new tokens of every sequence and writes the most likely next token of each into `next`.
+     ///
+     /// A step is limited by reading the weights from memory. Several sequences in one step read them once, and as no row of a
+-    /// product depends on the other rows, each gets the same scores as alone.
+-    pub fn step(&self, sequences: &mut [Sequence], logits: &mut [f32], w: &mut Worker) {
++    /// product depends on the other rows, each gets the same token as alone.
++    pub fn step(&self, sequences: &mut [Sequence], next: &mut [u32], w: &mut Worker) {
+         let (size, n) = (&self.size, sequences.iter().map(|s| s.tokens.len()).sum::<usize>());
+         let width = size.width;
+         let mut x = vec![0.; n * width];
+@@ -211,11 +211,13 @@ impl Decoder {
+             look.clear();
+         }
+         kernels::rms_norm(last, self.norm.as_f32(), self.eps, h);
+-        kernels::matmul(&self.output, h, count, None, logits, &mut w.scratch);
+-        w.lap(Part::DecoderOutput);
++        kernels::largest(&self.output, h, count, next, &mut w.scratch);
+         if let Some(trace) = &mut w.trace {
+-            trace.put("dec.logits", self.vocab, sequences[0].cache.length - 1, logits);
++            let mut logits = vec![0.; count * self.vocab];
++            kernels::matmul(&self.output, h, count, None, &mut logits, &mut w.scratch);
++            trace.put("dec.logits", self.vocab, sequences[0].cache.length - 1, &logits);
+         }
++        w.lap(Part::DecoderOutput);
+     }
+ 
+     /// Self-attention over all tokens so far, with fewer key heads than query heads.
+diff --git i/src/kernels/avx2.rs w/src/kernels/avx2.rs
+index 6e2c23c..5437fd3 100644
+--- i/src/kernels/avx2.rs
++++ w/src/kernels/avx2.rs
+@@ -25,6 +25,8 @@ use super::*;
+ use std::arch::asm;
+ use std::arch::x86_64::*;
+ 
++mod few;
++
+ pub static BACKEND: Backend = TABLE;
+ 
+ /// The same as a constant, so that other backends can take over what they do not do themselves.
+@@ -41,10 +43,19 @@ pub(super) const TABLE: Backend = Backend {
+         unsafe {
+             match w.format() {
+                 Format::F32 => matmul_f32(w, x, n, bias, y, s),
++                Format::Q4 if n < UNPACK_FROM && tune(0) == 1 => few::matmul(w, x, n, bias, few::Want::All(y), s),
+                 Format::Q8 | Format::Q4 => matmul_q(w, x, n, bias, y, s),
+             }
+         }
+     },
++    largest: |w, x, n, best, s| {
++        if w.format() == Format::Q4 && n < UNPACK_FROM && tune(4) == 1 {
++            // SAFETY: as above; `kernels::largest` checked all sizes.
++            unsafe { few::matmul(w, x, n, None, few::Want::Largest(best), s) }
++        } else {
++            portable::largest(w, x, n, best, s)
++        }
++    },
+     gemm_f32: |m, n, k, a, sa, b, sb, c, sc, s| {
+         // SAFETY: as above; `Backend::gemm_f32` checked all sizes.
+         unsafe { gemm(m, n, k, a, sa, b, sb, c, sc, s) }
+@@ -1558,33 +1569,41 @@ unsafe fn attention_pack(
+ /// not zero, if somebody has looked.
+ #[inline]
+ #[target_feature(enable = "avx2,fma")]
+-unsafe fn one_row<const P: usize>(
++unsafe fn one_row<const P: usize, const FETCH: bool>(
+     a: *const f32,
+     w: *const f32,
+     panel: usize,
+     k: usize,
+     used: Option<&[u32]>,
+     c: *mut f32,
++    ahead: usize,
+ ) {
+     // SAFETY: the caller provides k inputs, P panels of k x 16 values, 16 * P outputs, and indices below k.
+     unsafe {
+         let mut t = [[_mm256_setzero_ps(); 2]; P];
+-        let mut step = |j: usize| {
++        let mut step = |j: usize, later: usize| {
+             let x = _mm256_broadcast_ss(&*a.add(j));
+             for (p, t) in t.iter_mut().enumerate() {
+                 let w = w.add(p * panel + j * NR_F);
++                if FETCH {
++                    _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(later).cast());
++                }
+                 t[0] = _mm256_fmadd_ps(x, _mm256_loadu_ps(w), t[0]);
+                 t[1] = _mm256_fmadd_ps(x, _mm256_loadu_ps(w.add(8)), t[1]);
+             }
+         };
+         // Plain loops: code with AVX2 does not always get inlined through an iterator without it.
+         if let Some(used) = used {
+-            for j in used {
+-                step(*j as usize);
++            for (i, j) in used.iter().enumerate() {
++                // The frames that count are rarely neighbours.
++                let later = *used.get(i + ahead).unwrap_or(j);
++                step(*j as usize, (later - j) as usize * NR_F);
+             }
+         } else {
+             for j in 0..k {
+-                step(j);
++                // From the end of these panels straight on to the next ones.
++                let on = if j + ahead < k { 0 } else { (P - 1) * panel };
++                step(j, ahead * NR_F + on);
+             }
+         }
+         for (p, t) in t.iter().enumerate() {
+@@ -1615,9 +1634,10 @@ unsafe fn through_panels(
+             while p < panels {
+                 let (w, c) = (w.add(p * size), c.t.add(p * NR_F));
+                 p += match panels - p {
+-                    4.. => (one_row::<4>(a, w, size, k, used, c), 4).1,
+-                    2.. => (one_row::<2>(a, w, size, k, used, c), 2).1,
+-                    _ => (one_row::<1>(a, w, size, k, used, c), 1).1,
++                    4.. if tune(3) > 0 => (one_row::<4, true>(a, w, size, k, used, c, tune(3)), 4).1,
++                    4.. => (one_row::<4, false>(a, w, size, k, used, c, 0), 4).1,
++                    2.. => (one_row::<2, false>(a, w, size, k, used, c, 0), 2).1,
++                    _ => (one_row::<1, false>(a, w, size, k, used, c, 0), 1).1,
+                 };
+             }
+             return;
+diff --git i/src/kernels/avx2/few.rs w/src/kernels/avx2/few.rs
+new file mode 100644
+index 0000000..9d1da5f
+--- /dev/null
++++ w/src/kernels/avx2/few.rs
+@@ -0,0 +1,218 @@
++//! Products of 4-bit weights with fewer than [`UNPACK_FROM`] rows, as the decoder makes them: one row for every token.
++//!
++//! So few rows need the weights faster than memory delivers them, and one core has few reads on their way at a time. So the
++//! nibbles are used as they are, in exactly the order in which they lie in memory, and every line is asked for once, a fixed
++//! distance ahead. That distance runs on over the ends of pages, panels and matrices, where the hardware stops guessing.
++//!
++//! The weights are the unsigned operand (`w + 8`) and the inputs the signed one, and `surplus` takes back the 8.
++
++use super::*;
++
++/// Most rows in one call of the kernel: 12 sums, two halves of the weights, their mask and one product fill the registers.
++const MOST_ROWS: usize = 4;
++/// Blocks of inputs handled before the next rows, if one call does not take all rows: 12 KB of weights.
++const BLOCKS: usize = 8;
++
++/// What a product is for.
++pub(super) enum Want<'a> {
++    /// All outputs of all rows.
++    All(&'a mut [f32]),
++    /// Only the place of the largest output of each row, the first one if there are several.
++    Largest(&'a mut [u32]),
++}
++
++/// `R` rows through blocks `from..to` of one panel. `FETCH`: how this call asks for the weights that come `ahead` bytes later.
++#[inline]
++#[target_feature(enable = "avx2,fma")]
++#[allow(clippy::too_many_arguments)]
++unsafe fn rows<const R: usize, const FETCH: u8>(
++    x: Inputs,
++    panel: *const u8,
++    l: &PanelLayout,
++    from: usize,
++    to: usize,
++    out: Out,
++    end: End,
++    ahead: usize,
++) {
++    // SAFETY: `matmul` hands over panels and rows that hold all blocks up to `to`. Fetching never faults, wherever it points.
++    unsafe {
++        let fetch = |p: *const u8| {
++            let p = p.wrapping_add(ahead).cast();
++            match FETCH {
++                1 => _mm_prefetch::<_MM_HINT_T0>(p),
++                2 => _mm_prefetch::<_MM_HINT_T1>(p),
++                3 => _mm_prefetch::<_MM_HINT_NTA>(p),
++                _ => {}
++            }
++        };
++        let low = _mm256_set1_epi8(0x0f);
++        let mut t = load_sums::<R>(out, from == 0);
++        if from == 0 {
++            (0..l.weights).step_by(64).for_each(|at| fetch(panel.wrapping_add(at)));
++        }
++        for b in from..to {
++            let scales: [__m256i; 3] = std::array::from_fn(|v| pair_scales(panel.cast::<i16>().add(b * NR + v * 8)));
++            let mut sums = [[_mm256_setzero_si256(); 3]; R];
++            for g in b * CHUNKS_PER_BLOCK..((b + 1) * CHUNKS_PER_BLOCK).min(l.chunks) {
++                let w = panel.add(l.weights + g * CHUNK_BYTES / 2);
++                let mut pairs: [[__m256i; 3]; R] =
++                    std::array::from_fn(|i| [_mm256_set1_epi32(*x.surplus.add(g * x.n + i)); 3]);
++                for k in 0..4 {
++                    // Six lines in four steps.
++                    fetch(w.wrapping_add(k * 96 / 64 * 64));
++                    if k % 2 == 1 {
++                        fetch(w.wrapping_add(k * 96 / 64 * 64 + 64));
++                    }
++                    for v in 0..3 {
++                        let both = _mm256_loadu_si256(w.add(k * 96 + v * 32).cast());
++                        let even = _mm256_and_si256(both, low);
++                        let odd = _mm256_and_si256(_mm256_srli_epi16(both, 4), low);
++                        for (i, pairs) in pairs.iter_mut().enumerate() {
++                            let x = x.q.add(i * x.stride + g * CHUNK + k * 8).cast::<i32>();
++                            let x0 = _mm256_set1_epi32(x.read_unaligned());
++                            let x1 = _mm256_set1_epi32(x.add(1).read_unaligned());
++                            pairs[v] = _mm256_add_epi16(pairs[v], _mm256_maddubs_epi16(even, x0));
++                            pairs[v] = _mm256_add_epi16(pairs[v], _mm256_maddubs_epi16(odd, x1));
++                        }
++                    }
++                }
++                for (sums, pairs) in sums.iter_mut().zip(pairs) {
++                    for v in 0..3 {
++                        sums[v] = _mm256_add_epi32(sums[v], _mm256_madd_epi16(pairs[v], scales[v]));
++                    }
++                }
++            }
++            for (i, (t, sums)) in t.iter_mut().zip(sums).enumerate() {
++                let scale = _mm256_broadcast_ss(&*x.scales.add(i * x.blocks + b));
++                for (t, sum) in t.iter_mut().zip(sums) {
++                    *t = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), scale, *t);
++                }
++            }
++        }
++        store_sums(&t, out, end);
++    }
++}
++
++/// Looks for the largest value among `outs` outputs that begin at place `first`.
++#[inline]
++#[target_feature(enable = "avx2,fma")]
++unsafe fn look(values: *const f32, first: usize, outs: usize, top: &mut f32, best: &mut u32) {
++    // SAFETY: the caller provides a whole panel of values.
++    unsafe {
++        if first == 0 {
++            (*top, *best) = (*values, 0);
++        }
++        // A new largest value is rare after the first few panels.
++        let limit = _mm256_set1_ps(*top);
++        let above = |v: usize| _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_loadu_ps(values.add(v * 8)), limit);
++        let any = _mm256_or_ps(_mm256_or_ps(above(0), above(1)), above(2));
++        if _mm256_movemask_ps(any) != 0 {
++            for o in 0..outs {
++                let v = *values.add(o);
++                if v > *top {
++                    (*top, *best) = (v, (first + o) as u32);
++                }
++            }
++        }
++    }
++}
++
++macro_rules! hinted {
++    ($hint:expr, $rows:literal, ($($a:expr),*)) => {
++        match $hint {
++            0 => rows::<$rows, 0>($($a),*),
++            1 => rows::<$rows, 1>($($a),*),
++            2 => rows::<$rows, 2>($($a),*),
++            _ => rows::<$rows, 3>($($a),*),
++        }
++    };
++}
++
++#[target_feature(enable = "avx2,fma")]
++pub(super) unsafe fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, mut want: Want, s: &mut Scratch) {
++    let (outputs, cols) = (w.rows(), w.cols());
++    let l = panel_layout(cols, w.format());
++    let stride = l.chunks * CHUNK;
++    let data = w.as_bytes().as_ptr();
++    let big = w.as_bytes().len() >= tune(5) << 10;
++    let (hint, ahead) = (if big { tune(6) } else { tune(1) }, tune(2));
++    // SAFETY: every buffer is reserved for the largest index used; panels lie inside `data` by `byte_len`; `All` holds n x
++    // outputs values, `Largest` n. A panel that sticks out over the last output goes through `spare`.
++    unsafe {
++        let q = s.x.reserve(n * stride);
++        let scales = s.xs.reserve(n * (l.blocks + l.chunks) * 4).cast::<f32>();
++        let surplus = scales.add(n * l.blocks).cast::<i32>();
++        for i in 0..n {
++            let q = q.add(i * stride);
++            quantize_row(&x[i * cols..][..cols], q.cast(), scales.add(i * l.blocks));
++            for g in 0..l.chunks {
++                *surplus.add(g * n + i) = surplus_of(q.add(g * CHUNK).cast());
++            }
++        }
++        let x = Inputs {
++            q,
++            stride,
++            scales,
++            blocks: l.blocks,
++            surplus,
++            n,
++        };
++        let spare = s.acc.reserve(n * (NR + 1) * 4).cast::<f32>();
++        let tops = spare.add(n * NR);
++        let at_once = if n <= MOST_ROWS { l.blocks } else { BLOCKS };
++        for p in 0..outputs.div_ceil(NR) {
++            let panel = data.add(p * l.size);
++            let outs = (outputs - p * NR).min(NR);
++            let t = match &mut want {
++                Want::All(y) if outs == NR => Out {
++                    t: y.as_mut_ptr().add(p * NR),
++                    stride: outputs,
++                },
++                _ => Out { t: spare, stride: NR },
++            };
++            let mut b = [0.0f32; NR];
++            if let Some(bias) = bias {
++                b[..outs].copy_from_slice(&bias[p * NR..][..outs]);
++            }
++            let end = (panel.add(l.base).cast::<f32>(), b.as_ptr());
++            for from in (0..l.blocks).step_by(at_once) {
++                let to = (from + at_once).min(l.blocks);
++                let end = (to == l.blocks).then_some(end);
++                let mut i = 0;
++                while i < n {
++                    let (x, out) = (x.at(i, 0), t.row(i));
++                    let r = next_rows(n - i);
++                    match (r, i) {
++                        (1, 0) => hinted!(hint, 1, (x, panel, &l, from, to, out, end, ahead)),
++                        (2, 0) => hinted!(hint, 2, (x, panel, &l, from, to, out, end, ahead)),
++                        (3, 0) => hinted!(hint, 3, (x, panel, &l, from, to, out, end, ahead)),
++                        (4, 0) => hinted!(hint, 4, (x, panel, &l, from, to, out, end, ahead)),
++                        (2, _) => rows::<2, 0>(x, panel, &l, from, to, out, end, ahead),
++                        _ => rows::<3, 0>(x, panel, &l, from, to, out, end, ahead),
++                    }
++                    i += r;
++                }
++            }
++            match &mut want {
++                Want::All(y) if outs < NR => {
++                    for i in 0..n {
++                        y[i * outputs + p * NR..][..outs]
++                            .copy_from_slice(std::slice::from_raw_parts(spare.add(i * NR), outs));
++                    }
++                }
++                Want::All(_) => {}
++                Want::Largest(best) => {
++                    for (i, best) in best.iter_mut().enumerate() {
++                        look(spare.add(i * NR), p * NR, outs, &mut *tops.add(i), best);
++                    }
++                }
++            }
++        }
++    }
++}
++
++/// How many of `left` rows to take next, so that none is left alone: 5 is 3 and 2, 6 is 3 and 3, 7 is 4 and 3.
++fn next_rows(left: usize) -> usize {
++    if left <= MOST_ROWS { left } else { left.div_ceil(2) }
++}
+diff --git i/src/kernels/mod.rs w/src/kernels/mod.rs
+index 1a06c78..28dd773 100644
+--- i/src/kernels/mod.rs
++++ w/src/kernels/mod.rs
+@@ -121,6 +121,19 @@ impl Drop for AlignedBuf {
+     }
+ }
+ 
++/// Switches of an experiment, `QUILL_TUNE=1,1,2048,...`.
++pub fn tune(i: usize) -> usize {
++    static TUNE: OnceLock<[usize; 8]> = OnceLock::new();
++    TUNE.get_or_init(|| {
++        let mut all = [0; 8];
++        let text = std::env::var("QUILL_TUNE").unwrap_or_default();
++        all.iter_mut()
++            .zip(text.split(','))
++            .for_each(|(a, t)| *a = t.parse().unwrap_or(0));
++        all
++    })[i]
++}
++
+ /// Working memory for one thread. Grows during the first calls, then stays as it is.
+ #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+ pub struct Scratch {
+@@ -178,6 +191,7 @@ pub struct Backend {
+     /// Writes the real weights of one output into `out` (cols values).
+     pub unpack_row: fn(w: &Packed, row: usize, out: &mut [f32]),
+     pub matmul: fn(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f32], s: &mut Scratch),
++    pub largest: fn(w: &Packed, x: &[f32], n: usize, best: &mut [u32], s: &mut Scratch),
+     pub gemm_f32: fn(usize, usize, usize, &[f32], usize, &[f32], usize, &mut [f32], usize, &mut Scratch),
+     pub depthwise_9: fn(x: &[f32], t: usize, channels: usize, kernel: &[f32], bias: &[f32], y: &mut [f32]),
+     pub weighted_sum_9: fn(rows: [&[f32]; 9], kernel: &[f32], bias: &[f32], y: &mut [f32]),
+@@ -502,6 +516,17 @@ pub fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f3
+     (w.backend.matmul)(w, x, n, bias, y, scratch)
+ }
+ 
++/// For every row of `x`, the place of the largest value of x * W^T, the first one if there are several. The same as [`matmul`]
++/// and a search, without keeping all those values. A row with a NaN gives 0.
++pub fn largest(w: &Packed, x: &[f32], n: usize, best: &mut [u32], scratch: &mut Scratch) {
++    assert_eq!(x.len(), n * w.cols, "x is not n x cols");
++    assert_eq!(best.len(), n, "not one place per row");
++    assert!(w.rows > 0 && w.cols > 0, "an empty matrix");
++    if n > 0 {
++        (w.backend.largest)(w, x, n, best, scratch)
++    }
++}
++
+ /// Plain f32 product for attention, C = A * B, with strides. A: m x k, B: k x n, C: m x n (overwritten).
+ #[allow(clippy::too_many_arguments)]
+ pub fn gemm_f32(
+@@ -775,7 +800,17 @@ impl Backend {
+ 
+ /// Attention made of a backend's own product and softmax: turned keys, then the values.
+ pub(crate) mod portable {
+-    use super::{Backend, Scratch};
++    use super::{Backend, Packed, Scratch};
++
++    pub fn largest(w: &Packed, x: &[f32], n: usize, best: &mut [u32], s: &mut Scratch) {
++        let mut y = std::mem::take(&mut s.scores);
++        y.resize(n * w.rows(), 0.);
++        super::matmul(w, x, n, None, &mut y, s);
++        for (best, y) in best.iter_mut().zip(y.chunks_exact(w.rows())) {
++            *best = crate::decoder::largest(y) as u32;
++        }
++        s.scores = y;
++    }
+ 
+     const BLOCK: usize = 32;
+ 
+diff --git i/src/kernels/neon.rs w/src/kernels/neon.rs
+index 8817c03..7411063 100644
+--- i/src/kernels/neon.rs
++++ w/src/kernels/neon.rs
+@@ -18,7 +18,7 @@
+ //! Everything inside a block of inputs is integer, as the module text asks, so results equal `scalar`'s.
+ #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+ 
+-use super::{Backend, Format, Packed, Quantized, Scratch, X_BLOCK, w_group};
++use super::{Backend, Format, Packed, Quantized, Scratch, X_BLOCK, portable, w_group};
+ use std::arch::aarch64::*;
+ use std::arch::is_aarch64_feature_detected;
+ use std::sync::OnceLock;
+@@ -76,6 +76,7 @@ const fn backend<const STEP: usize>(name: &'static str) -> Backend {
+                 matmul_as(shape, w.data.as_slice(), x, n, bias, y, &mut s.neon, choice);
+             }
+         },
++        largest: portable::largest,
+         gemm_f32: |m, n, k, a, a_stride, b, b_stride, c, c_stride, s| {
+             gemm_f32(m, n, k, a, a_stride, b, b_stride, c, c_stride, &mut s.neon);
+         },
+diff --git i/src/kernels/scalar.rs w/src/kernels/scalar.rs
+index 8aadfc6..2b95e33 100644
+--- i/src/kernels/scalar.rs
++++ w/src/kernels/scalar.rs
+@@ -13,6 +13,7 @@ pub static BACKEND: Backend = Backend {
+     pack_quantized,
+     unpack_row,
+     matmul,
++    largest: portable::largest,
+     gemm_f32,
+     depthwise_9,
+     weighted_sum_9,
+diff --git i/src/kernels/tests.rs w/src/kernels/tests.rs
+index 551f54d..06fa4e5 100644
+--- i/src/kernels/tests.rs
++++ w/src/kernels/tests.rs
+@@ -127,6 +127,55 @@ fn matmul_matches_scalar_bit_for_bit() {
+     }
+ }
+ 
++/// The decoder's products, and the search for their largest output.
++#[test]
++fn few_rows_match_scalar_and_their_largest_output_is_found() {
++    let mut rng = Rng(11);
++    let mut s = Scratch::new();
++    for b in others() {
++        for (rows, cols) in [
++            (1, 5),
++            (24, 128),
++            (25, 130),
++            (61, 300),
++            (56, 1024),
++            (50, 1500),
++            (31, 3072),
++        ] {
++            for format in [Format::F32, Format::Q8, Format::Q4] {
++                let mut w = rng.normals(rows * cols, 0.02);
++                // Two equal outputs, so that the first of several largest ones is tested as well.
++                w.copy_within((rows / 3) * cols..(rows / 3 + 1) * cols, (rows - 1) * cols);
++                let q = Packed::from_f32_with(b, &w, rows, cols, format);
++                let r = Packed::from_f32_with(&scalar::BACKEND, &w, rows, cols, format);
++                for n in 1..10 {
++                    let mut x = nasty_rows(&mut rng, n, cols);
++                    let bias = rng.normals(rows, 0.5);
++                    check_matmul(b, &q, &r, &x, n, (n % 2 == 0).then_some(&bias[..]), &mut s);
++
++                    let mut outputs = vec![0.0; rows];
++                    // An input that makes the pair of equal outputs the largest.
++                    q.row(rows - 1, &mut x[(n - 1) * cols..]);
++                    if n == 3 {
++                        x[cols + 1] = f32::NAN;
++                    }
++                    let mut best = vec![9999; n];
++                    largest(&q, &x, n, &mut best, &mut s);
++                    for (i, best) in best.iter().enumerate() {
++                        matmul(&q, &x[i * cols..][..cols], 1, None, &mut outputs, &mut s);
++                        let want = crate::decoder::largest(&outputs);
++                        assert_eq!(
++                            *best as usize, want,
++                            "{} {format:?} {rows}x{cols} n={n} row {i}",
++                            b.name
++                        );
++                    }
++                }
++            }
++        }
++    }
++}
++
+ /// Weights and inputs at the very edge of the limits in the module text.
+ #[test]
+ fn matmul_survives_the_largest_integers() {
+diff --git i/src/kernels/vnni.rs w/src/kernels/vnni.rs
+index cb9ab17..7eced5f 100644
+--- i/src/kernels/vnni.rs
++++ w/src/kernels/vnni.rs
+@@ -30,6 +30,7 @@ pub static AVX512: Backend = Backend {
+         // SAFETY: as above.
+         Format::Q4 => unsafe { wide::matmul::<true>(w, x, n, bias, y, s) },
+     },
++    largest: portable::largest,
+     ..avx2::TABLE
+ };
+ 
+@@ -46,6 +47,7 @@ pub static AVX: Backend = Backend {
+         // SAFETY: as above.
+         Format::Q4 => unsafe { narrow::matmul::<true>(w, x, n, bias, y, s) },
+     },
++    largest: portable::largest,
+     ..avx2::TABLE
+ };
+ 
+diff --git i/src/lib.rs w/src/lib.rs
+index be3a02f..395984a 100644
+--- i/src/lib.rs
++++ w/src/lib.rs
+@@ -20,7 +20,7 @@ pub use worker::{PARTS, Part, Profile, Trace, Worker};
+ 
+ use audio::Wav;
+ use config::Config;
+-use decoder::{Cache, Sequence, largest};
++use decoder::{Cache, Sequence};
+ use encoder::{Input, Past};
+ use kernels::Format;
+ use pack::{ModelFile, Recorder};
+@@ -144,7 +144,7 @@ pub struct Session<'a> {
+     rotary: encoder::Rotary,
+     /// One for a short clip, up to [`TOGETHER`] for a long one.
+     pieces: Vec<Piece>,
+-    logits: Vec<f32>,
++    next: Vec<u32>,
+ }
+ 
+ /// At most 35 s of sound on its way to text.
+@@ -195,7 +195,7 @@ impl<'a> Session<'a> {
+             share: None,
+             rotary: encoder::Rotary::new(&model.config.encoder),
+             pieces: Vec::new(),
+-            logits: Vec::new(),
++            next: Vec::new(),
+         }
+     }
+ 
+@@ -352,7 +352,7 @@ impl<'a> Session<'a> {
+ 
+     /// Writes the texts of the first `count` pieces. Returns false if it was stopped.
+     fn write(&mut self, count: usize, stop: &AtomicBool) -> bool {
+-        let (config, vocab) = (&self.model.config, self.model.config.vocab);
++        let config = &self.model.config;
+         let pieces = &mut self.pieces[..count];
+         self.workers[0].start();
+         loop {
+@@ -372,11 +372,12 @@ impl<'a> Session<'a> {
+             if stop.load(Ordering::Relaxed) {
+                 return false;
+             }
+-            let logits = room(&mut self.logits, sequences.len() * vocab);
+-            self.model.decoder.step(&mut sequences, logits, &mut self.workers[0]);
+-            for (p, logits) in pieces.iter_mut().filter(|p| !p.done).zip(logits.chunks_exact(vocab)) {
++            self.next.resize(sequences.len(), 0);
++            self.model
++                .decoder
++                .step(&mut sequences, &mut self.next, &mut self.workers[0]);
++            for (p, &next) in pieces.iter_mut().filter(|p| !p.done).zip(&self.next) {
+                 p.seen = p.tokens.len();
+-                let next = largest(logits) as u32;
+                 p.tokens.push(next);
+                 p.done = next == config.end_token || p.tokens.len() >= p.limit;
+             }
