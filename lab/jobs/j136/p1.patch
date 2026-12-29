@@ -1,0 +1,31 @@
+diff --git a/README.md b/README.md
+index 3b1f009..6d5a6ab 100644
+--- a/README.md
++++ b/README.md
+@@ -43,6 +43,26 @@ A weights file is packed for one kind of instructions. If it was packed for anot
+ 
+ So 4 bits cost little in all, and probably a little more in meetings. The current version was not run on these clips. It wrote the same words as the tested ones on all other recordings we compared.
+ 
++**Scorecard.** The original model and four open programs that run it on a CPU, all measured by us at the end of December 2026 with one thread. Quill uses 4-bit weights, the other four 8-bit ones, the original full precision in Python. Word error is over both tests above, speed is times real time, bold is the best program of a row (the original is the yardstick). An empty cell means that it was not measured or does not run there.
++
++| | Quill | ct2n | CrispASR | transcribe.cpp | sherpa-onnx | Original |
++|---|---:|---:|---:|---:|---:|---:|
++| Word error, all 2,572 clips, % | 5.98 | 5.93 | 5.94 | **5.92** | | 5.94 |
++| Meetings | 8.16 | 7.95 | 7.99 | **7.93** | | 7.98 |
++| Company calls | **8.11** | 8.25 | 8.26 | 8.24 | | 8.27 |
++| Read speech and talks | 2.83 | 2.81 | **2.79** | 2.81 | | 2.81 |
++| French and Spanish | 4.72 | 4.67 | **4.61** | 4.63 | | 4.63 |
++| Speed on the i5-8400, 1 s | **14.4** | | 4.9 | 3.2 | 3.9 | 2.4 |
++| 25 s | **19.5** | | 7.0 | 4.7 | 6.4 | 5.7 |
++| 5 minutes | **21.2** | | 7.6 | 4.6 | 2.5 | 5.8 |
++| Speed on the M1, 1 s | **23.1** | 18.7 | 12.4 | 8.0 | | |
++| 25 s | **27.1** | 24.1 | 14.7 | 9.2 | | |
++| 5 minutes | **27.3** | 24.0 | 15.0 | 9.1 | | |
++| Peak memory on the i5-8400, 25 s, MB | **249** | | 756 | 694 | 1,559 | 3,347 |
++| On the M1 | **244** | 1,734 | 939 | 725 | | |
++
++In accuracy all five are about level: the differences over all clips are within chance. The other programs do things that Quill does not, such as more models and systems.
++
+ **Live calls.** On the same clips with a short pause around each one, the final texts have 6.56% word error, the original 6.46% on the same sound (+0.10, -0.05 to +0.25). Pauses make the original worse too. While somebody speaks, a call takes 15.6% of an i5-8400 core with early words and 8.0% without. On servers a call with early words takes about 7% of a core on Granite Rapids, 11% on Emerald Rapids and 12% on Zen 4. A word first appears after about 1.2 s in the middle.
+ 
+ ## Try it
