@@ -14,7 +14,8 @@ use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"QUILL\0\0\x01";
 const ALIGN: u64 = 64;
-/// Room for the header. Its true length is known only after the last tensor, so the rest is filled with spaces.
+/// Room for the header. Its true length is known only after the last tensor. Nobody reads the zeros behind it, so they take up
+/// neither memory nor, on most file systems, any space.
 const HEADER: u64 = 512 << 10;
 
 pub struct ModelFile {
@@ -203,15 +204,13 @@ impl<'a, S: Source> Recorder<'a, S> {
             "special": self.special.into_inner(),
             "tensors": self.tensors.into_inner(),
         });
-        let mut index = index.to_string();
-        let length = HEADER as usize - 16;
-        if index.len() > length {
+        let index = index.to_string();
+        if index.len() as u64 > HEADER - 16 {
             return Err("too many tensors for the header".into());
         }
-        index.extend(std::iter::repeat_n(' ', length - index.len()));
         file.seek(SeekFrom::Start(0))?;
         file.write_all(MAGIC)?;
-        file.write_all(&(length as u64).to_le_bytes())?;
+        file.write_all(&(index.len() as u64).to_le_bytes())?;
         file.write_all(index.as_bytes())?;
         file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         Ok(())
