@@ -247,30 +247,56 @@ pub fn quantize(w: &[f32], rows: usize, cols: usize, format: Format) -> Quantize
     assert_eq!(w.len(), rows * cols, "weights are not rows x cols");
     assert!(w.iter().all(|v| v.is_finite()), "weights contain NaN or infinity");
     let mut out = Quantized::zeros(rows, cols, format);
-    let groups = out.groups();
-    for r in 0..rows {
-        let row = &w[r * cols..][..cols];
-        let q = &mut out.w[r * cols..][..cols];
-        let steps: Vec<f32> = row
-            .chunks(w_group(format))
-            .zip(q.chunks_mut(w_group(format)))
-            .map(|(w, q)| best_step(w, format, q))
-            .collect();
-        let base = steps.iter().fold(0.0f32, |m, s| m.max(s.abs())) / limits(format).2;
-        out.base[r] = base;
-        if base == 0.0 {
-            q.fill(0);
-            continue;
-        }
-        for (g, (w, q)) in row
-            .chunks(w_group(format))
-            .zip(q.chunks_mut(w_group(format)))
-            .enumerate()
-        {
-            out.sw[r * groups + g] = settle(w, steps[g], base, format, q);
-        }
+    if w.is_empty() {
+        return out;
     }
+    let groups = out.groups();
+    // The search takes minutes for a whole model, and every row is on its own. Small matrices are not worth a thread.
+    let threads = match w.len() < 1 << 18 {
+        true => 1,
+        false => std::thread::available_parallelism().map_or(1, |n| n.get()),
+    };
+    let share = rows.div_ceil(threads);
+    std::thread::scope(|scope| {
+        let parts = w
+            .chunks(share * cols)
+            .zip(out.w.chunks_mut(share * cols))
+            .zip(out.sw.chunks_mut(share * groups))
+            .zip(out.base.chunks_mut(share));
+        for (((w, q), sw), base) in parts {
+            let part = move || {
+                let rows = w.chunks(cols).zip(q.chunks_mut(cols));
+                for (((w, q), sw), base) in rows.zip(sw.chunks_mut(groups)).zip(base) {
+                    *base = quantize_row(w, format, q, sw);
+                }
+            };
+            if threads == 1 {
+                part();
+            } else {
+                scope.spawn(part);
+            }
+        }
+    });
     out
+}
+
+/// Fills in the whole numbers and the scales of one row, and returns its `base`.
+fn quantize_row(row: &[f32], format: Format, q: &mut [i8], sw: &mut [i16]) -> f32 {
+    let steps: Vec<f32> = row
+        .chunks(w_group(format))
+        .zip(q.chunks_mut(w_group(format)))
+        .map(|(w, q)| best_step(w, format, q))
+        .collect();
+    let base = steps.iter().fold(0.0f32, |m, s| m.max(s.abs())) / limits(format).2;
+    if base == 0.0 {
+        q.fill(0);
+        return base;
+    }
+    let groups = row.chunks(w_group(format)).zip(q.chunks_mut(w_group(format)));
+    for (((w, q), sw), step) in groups.zip(sw).zip(steps) {
+        *sw = settle(w, step, base, format, q);
+    }
+    base
 }
 
 /// See [`Quantized::from_scaled`].
