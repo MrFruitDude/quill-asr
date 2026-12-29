@@ -1,0 +1,31 @@
+{
+ "arch": [
+  "arm"
+ ],
+ "steps": [
+  "tests",
+  "lint",
+  "tokens",
+  "live",
+  "speed"
+ ],
+ "copies": 2,
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {},
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_KERNELS": "neon"
+   },
+   "patch": "p1.patch"
+  }
+ ]
+}

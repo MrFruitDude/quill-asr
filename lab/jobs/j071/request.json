@@ -1,0 +1,30 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [
+  "lint",
+  "tests",
+  "tokens",
+  "live",
+  "speed"
+ ],
+ "copies": 6,
+ "base": "v1",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {},
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {},
+   "patch": "p2.patch"
+  }
+ ]
+}
