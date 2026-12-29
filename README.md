@@ -14,10 +14,10 @@ Our own measurements, one thread, 4-bit weights.
 
 | 25 s recording | Speed, times real time | Peak memory, model included |
 |---|---:|---:|
-| Intel i5-8400 (AVX2, 2017) | 20.4 | 249 MB |
-| Apple M1, commit 3e5132a | 23.9 | 250 MB |
+| Intel i5-8400 (AVX2, 2017) | 19.5 | 249 MB |
+| Apple M1 | 27.1 | 244 MB |
 
-Speed is seconds of audio per second of processor time, the best of three rounds. Only 11 to 14 MB of the memory belongs to one process. The rest is the weights file, which several processes share. On the M1 the current version takes 15% less processor time than 3e5132a, compared side by side; its own benchmark there is still to come.
+Speed is seconds of audio per second of processor time, the median of three rounds on Intel and six on the M1. Only 12 to 14 MB of the memory belongs to one process. The rest is the weights file, which several processes share.
 
 **Servers.** 36 s of speech on GitHub's virtual machines, one thread, 4-bit weights. These are other recordings and machines than above, so compare only within this table. The program picks the instructions by itself.
 
