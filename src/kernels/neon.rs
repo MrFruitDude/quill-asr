@@ -1709,9 +1709,11 @@ fn attention_half(
             // SAFETY: fp16 was checked. `scores` and `weights` have `wide` values, a multiple of 16, and `inputs` has room for m
             // rows of `deep` values, eight for every entry of `used`.
             let scale = unsafe { softmax_half(scores, weights, &mut inputs[..m * deep], m, r, used) };
-            if row + r + 1 == n
-                && let Some(seen) = &mut seen
+            // `seen` has `t` values for each of the last rows. Today that is always one row.
+            if let Some(seen) = &mut seen
+                && let Some(place) = (row + r + seen.len() / t).checked_sub(n)
             {
+                let seen = &mut seen[place * t..][..t];
                 seen.iter_mut().zip(&*weights).for_each(|(s, w)| *s += w * scale);
             }
         }

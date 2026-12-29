@@ -33,7 +33,7 @@ All numbers are little-endian. Offsets count from the start of the file. Every t
    "vocab.ends":        {"type": "u32", "offset": 0, "length": 0}}}
 ```
 
-- `layout` is `portable`, or what `Packed::layout()` returns on the CPU the file was packed for. A reader refuses any other packed layout.
+- `layout` is `portable`, or what `Packed::layout()` returns on the CPU the file was packed for. A reader refuses any other packed layout. ARM has two: one for CPUs with `smmla` (the `i8mm` feature) that are not Apple's, and one for all others. So a file packed on one ARM server may have to be packed again on another.
 - `config` is the model's published `config.json`, unchanged.
 - `special`: tokens below this number are never printed.
 - `vocab.text` is every token's piece, one after the other, in UTF-8. `vocab.ends` holds the end of each piece in it.
