@@ -8,7 +8,8 @@
 //! What the shifted weights add too much is the same for all outputs, 8 or 128 times the sum of the inputs, and the sums start
 //! from its negative.
 //!
-//! The kernel takes 12 rows. With 512 bits it takes two vectors of outputs, one from each of two panels, with 256 bits one. For
+//! The kernel takes 12 rows. With 512 bits it takes two vectors of outputs, one from each of two panels (from 8 rows on; a few
+//! rows wait for memory, and there one stream of weights is faster than two), with 256 bits one. For
 //! 128 inputs, 32 outputs and 12 rows of Q4 that is 768 products of 64 bytes, 96 operations to split nibbles and 76 to apply
 //! the scales. With two 512-bit ports that is 104 multiply-adds per cycle on Intel, where all of it goes through these ports,
 //! and 117 on Zen 5. With one port (or two of 256 bits) it is 59.
@@ -536,8 +537,9 @@ macro_rules! product {
             let (outputs, cols) = (w.rows(), w.cols());
             let l = panel_layout(cols, format);
             let (data, panels) = (w.as_bytes(), outputs.div_ceil(NR));
-            // With 512 bits two products share the load of an input. AMD can load no more vectors than it can multiply.
-            let pairs = Q4 && LANES == NR;
+            // With 512 bits two products share the load of an input. AMD can load no more vectors than it can multiply. With few
+            // rows the weights come from memory, and one stream of them arrives faster than two.
+            let pairs = Q4 && LANES == NR && n >= 8;
             // Q8 needs a second register for each row.
             let most = if Q4 { ROWS } else { Q8_ROWS };
             // SAFETY: `prepare` reserves what it writes; panels lie inside `data` by `byte_len`; y holds n x outputs values, and
