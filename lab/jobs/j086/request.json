@@ -1,0 +1,44 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [
+  "speed"
+ ],
+ "copies": 6,
+ "rounds": 20,
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {
+    "QUILL_TUNE": "1,1,4096,0,0,0,1"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_TUNE": "1,1,8192,0,0,0,1"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v3",
+   "env": {
+    "QUILL_TUNE": "1,1,16384,0,0,0,1"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v4",
+   "env": {
+    "QUILL_TUNE": "1,2,16384,0,0,0,2"
+   },
+   "patch": "p1.patch"
+  }
+ ]
+}
