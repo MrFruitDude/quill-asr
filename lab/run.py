@@ -377,6 +377,8 @@ def kernels(ready):
 
 
 def script(ready):
+    if request.get("blood") and "BLOOD" not in os.environ:
+        raise RuntimeError("no Blood compiler, the script is not run")
     say("\n== script")
     listing = "".join(f"{v['name']} {v['folder']}\n" for v in ready)
     env = dict(os.environ, LAB_DIRS=listing, LAB_MODEL=str(data / "model"), LAB_CLIPS=str(data / "clips"),
@@ -419,8 +421,13 @@ def blood():
     found = hashlib.sha256((folder / name).read_bytes()).hexdigest()
     if listed != [found] or found != digest:
         raise RuntimeError(f"{name}: sha256 {found}, listed {listed}, expected {digest}")
-    subprocess.run(["tar", "-xzf", str(folder / name), "-C", str(folder)], check=True)
-    program = next(p for p in sorted(folder.glob("*/blood")) if p.is_file())
+    unpacked = folder / "unpacked"
+    unpacked.mkdir()
+    subprocess.run(["tar", "-xzf", str(folder / name), "-C", str(unpacked)], check=True)
+    found_in = [p for p in (unpacked / "blood", *sorted(unpacked.glob("*/blood"))) if p.is_file()]
+    if not found_in:
+        raise RuntimeError(f"no program `blood` in {name}: {sorted(p.name for p in unpacked.iterdir())}")
+    program = found_in[0]
     os.environ["BLOOD"] = str(program)
     os.environ["PATH"] = f"{program.parent}{os.pathsep}{os.environ['PATH']}"
     say(f"Blood {BLOOD} ({target}), sha256 checked")
@@ -430,7 +437,7 @@ def guarded(step, *args):
     try:
         step(*args)
     except Exception as error:  # one step that breaks must not hide the others
-        fail(2, f"{step.__name__}: {str(error)[-6000:]}")
+        fail(2, f"{step.__name__}: {type(error).__name__}: {str(error)[-6000:]}")
 
 
 say(f"base commit {base_commit[:7]}, steps: {', '.join(steps)}")
