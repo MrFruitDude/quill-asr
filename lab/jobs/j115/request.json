@@ -1,0 +1,19 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [],
+ "copies": 6,
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {},
+   "patch": "p1.patch"
+  }
+ ],
+ "script": "extra.sh"
+}
