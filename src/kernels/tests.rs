@@ -127,6 +127,35 @@ fn matmul_matches_scalar_bit_for_bit() {
     }
 }
 
+/// One to nine rows, as the decoder has them, with every way to split them and to end a block.
+#[test]
+fn few_rows_match_scalar_bit_for_bit() {
+    let mut rng = Rng(11);
+    let mut s = Scratch::new();
+    for b in others() {
+        for (rows, cols) in [
+            (1, 5),
+            (24, 128),
+            (25, 130),
+            (61, 300),
+            (56, 1024),
+            (50, 1500),
+            (31, 3072),
+        ] {
+            for format in [Format::F32, Format::Q8, Format::Q4] {
+                let w = rng.normals(rows * cols, 0.02);
+                let q = Packed::from_f32_with(b, &w, rows, cols, format);
+                let r = Packed::from_f32_with(&scalar::BACKEND, &w, rows, cols, format);
+                for n in 1..10 {
+                    let x = nasty_rows(&mut rng, n, cols);
+                    let bias = rng.normals(rows, 0.5);
+                    check_matmul(b, &q, &r, &x, n, (n % 2 == 0).then_some(&bias[..]), &mut s);
+                }
+            }
+        }
+    }
+}
+
 /// Weights and inputs at the very edge of the limits in the module text.
 #[test]
 fn matmul_survives_the_largest_integers() {

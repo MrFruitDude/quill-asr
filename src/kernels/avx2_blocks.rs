@@ -364,8 +364,6 @@ unsafe fn panel(m: &Matrix, p: usize, x: Rows, bias: Option<&[f32]>, s: Space, m
                     stride: X_BLOCK,
                     scales: x.scales.add(i),
                     blocks: 1,
-                    surplus: std::ptr::null(),
-                    n,
                 };
                 let t = Out {
                     t: s.t.add(i * NR),
