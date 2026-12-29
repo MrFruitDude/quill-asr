@@ -11,14 +11,31 @@ pub const REACH: usize = WINDOW / 2;
 const HALF: usize = 256;
 const BINS: usize = HALF + 1;
 const STAGES: usize = 4;
+/// Bins 1 to 128. Each has a partner, 256 minus itself, that comes out of the same numbers.
+const PAIRS: usize = HALF / 2;
 
 pub struct Mel {
     window: Vec<f32>,
     twiddles: [Vec<[f32; 6]>; STAGES],
-    unpack: Vec<[f32; 2]>,
-    /// First bin of every band, and its weights from there on. Most bands cover only a few bins.
-    bands: Vec<(usize, Vec<f32>)>,
+    /// Cosines and sines for bins 1 to 128.
+    unpack: [[f32; PAIRS]; 2],
+    bands: usize,
+    filters: Vec<Filters>,
 }
+
+/// Bands that are added up side by side.
+const LANES: usize = 8;
+
+/// The weights of eight neighbouring bands. Most bands cover only a few bins.
+struct Filters {
+    /// First bin of every band.
+    first: [usize; LANES],
+    /// One row per bin from there on, filled up with zeros to the widest of the eight.
+    weights: Vec<[f32; LANES]>,
+}
+
+/// The energy per bin. The places after the last bin stay zero, for the bands that were filled up.
+type Power = [f32; 2 * HALF];
 
 /// Feature frames in a chunk of `samples`.
 pub fn frames(samples: usize) -> usize {
@@ -45,8 +62,9 @@ impl Mel {
                     })
                     .collect()
             }),
-            unpack: (0..=HALF / 2).map(|k| twiddle(k, 2 * HALF)).collect(),
-            bands: filters(bands),
+            unpack: std::array::from_fn(|part| std::array::from_fn(|k| twiddle(k + 1, 2 * HALF)[part])),
+            bands,
+            filters: filters(bands).chunks(LANES).map(Filters::new).collect(),
         }
     }
 
@@ -55,7 +73,7 @@ impl Mel {
         let n = frames(samples.len());
         emphasize(samples, None);
         self.log_energy(samples, 0, 0..n, out);
-        let mut level = Level::new(self.bands.len());
+        let mut level = Level::new(self.bands);
         level.add(out);
         level.apply(out);
     }
@@ -64,9 +82,9 @@ impl Mel {
     /// sample `start` of the recording. Frame `t` looks at the 400 samples around sample `160 t`. What is not there counts
     /// as silence.
     pub fn log_energy(&self, samples: &[f32], start: usize, range: Range<usize>, out: &mut [f32]) {
-        let bands = self.bands.len();
+        let bands = self.bands;
         assert_eq!(out.len(), range.len() * bands);
-        let (mut frame, mut power) = ([0.; 2 * HALF], [0.; BINS]);
+        let (mut frame, mut power) = ([0.; 2 * HALF], [0.; 2 * HALF]);
         for (t, out) in range.zip(out.chunks_exact_mut(bands)) {
             // Where the window lies inside the 512 points only changes the phase, so it sits at their start.
             let from = (t * HOP) as isize - (WINDOW / 2 + start) as isize;
@@ -82,73 +100,109 @@ impl Mel {
                 *y = x * w;
             }
             self.power(&frame, &mut power);
-            for (y, (first, weights)) in out.iter_mut().zip(&self.bands) {
-                let sum: f32 = weights.iter().zip(&power[*first..]).map(|(w, p)| w * p).sum();
-                *y = sum + 2f32.powi(-24);
+            for (out, filters) in out.chunks_mut(LANES).zip(&self.filters) {
+                for (y, sum) in out.iter_mut().zip(filters.sums(&power)) {
+                    *y = sum + 2f32.powi(-24);
+                }
             }
             kernels::log(out);
         }
     }
 
-    fn power(&self, frame: &[f32; 2 * HALF], power: &mut [f32; BINS]) {
+    #[inline(always)]
+    fn power(&self, frame: &[f32; 2 * HALF], power: &mut Power) {
         let (mut re, mut im) = ([0.; HALF], [0.; HALF]);
         for (i, pair) in frame.as_chunks::<2>().0.iter().enumerate() {
             (re[i], im[i]) = (pair[0], pair[1]);
         }
         let (mut re2, mut im2) = ([0.; HALF], [0.; HALF]);
         // Stockham's order: every stage reads one buffer and writes the other, and the result comes out sorted.
-        let mut stride = 1;
-        for [first, second] in self.twiddles.as_chunks::<2>().0 {
-            stage(first, stride, (&re, &im), (&mut re2, &mut im2));
-            stage(second, stride * 4, (&re2, &im2), (&mut re, &mut im));
-            stride *= 16;
-        }
+        let [first, second, third, fourth] = &self.twiddles;
+        stage::<1>(first, (&re, &im), (&mut re2, &mut im2));
+        stage::<4>(second, (&re2, &im2), (&mut re, &mut im));
+        stage::<16>(third, (&re, &im), (&mut re2, &mut im2));
+        stage::<64>(fourth, (&re2, &im2), (&mut re, &mut im));
         // The spectrum of 512 real samples, from that of 256 pairs.
         power[0] = (re[0] + im[0]).powi(2);
         power[HALF] = (re[0] - im[0]).powi(2);
-        for k in 1..=HALF / 2 {
-            let j = HALF - k;
-            let (er, ei) = (0.5 * (re[k] + re[j]), 0.5 * (im[k] - im[j]));
-            let (or, oi) = (0.5 * (im[k] + im[j]), 0.5 * (re[j] - re[k]));
-            let [wr, wi] = self.unpack[k];
-            let (tr, ti) = (or * wr - oi * wi, or * wi + oi * wr);
-            power[k] = (er + tr).powi(2) + (ei + ti).powi(2);
-            power[j] = (er - tr).powi(2) + (ei - ti).powi(2);
+        // Everything forwards and in arrays of its own, so that the loop works on several bins at a time.
+        let up = |x: &[f32; HALF]| -> [f32; PAIRS] { std::array::from_fn(|k| x[k + 1]) };
+        let down = |x: &[f32; HALF]| -> [f32; PAIRS] { std::array::from_fn(|k| x[HALF - 1 - k]) };
+        let (re_up, im_up, re_down, im_down) = (up(&re), up(&im), down(&re), down(&im));
+        let [cos, sin] = &self.unpack;
+        let (mut low, mut high) = ([0.; PAIRS], [0.; PAIRS]);
+        for k in 0..PAIRS {
+            let (er, ei) = (0.5 * (re_up[k] + re_down[k]), 0.5 * (im_up[k] - im_down[k]));
+            let (or, oi) = (0.5 * (im_up[k] + im_down[k]), 0.5 * (re_down[k] - re_up[k]));
+            let (tr, ti) = (or * cos[k] - oi * sin[k], or * sin[k] + oi * cos[k]);
+            low[k] = (er + tr).powi(2) + (ei + ti).powi(2);
+            high[k] = (er - tr).powi(2) + (ei - ti).powi(2);
         }
+        power[1..=PAIRS].copy_from_slice(&low);
+        // Bin 128 is its own partner, and this value of the two counts.
+        for (power, high) in power[PAIRS..HALF].iter_mut().rev().zip(high) {
+            *power = high;
+        }
+    }
+}
+
+impl Filters {
+    /// From the first bin and the weights of up to eight bands.
+    fn new(bands: &[(usize, Vec<f32>)]) -> Filters {
+        let widest = bands.iter().map(|(_, weights)| weights.len()).max().unwrap_or(0);
+        let weight = |bin: usize, band: usize| bands.get(band).and_then(|b| b.1.get(bin)).copied().unwrap_or(0.);
+        Filters {
+            first: std::array::from_fn(|band| bands.get(band).map_or(0, |b| b.0)),
+            weights: (0..widest)
+                .map(|bin| std::array::from_fn(|band| weight(bin, band)))
+                .collect(),
+        }
+    }
+
+    /// Bin after bin, as if every band were added up alone. A zero at the end changes nothing.
+    #[inline(always)]
+    fn sums(&self, power: &Power) -> [f32; LANES] {
+        let mut sums = [0.; LANES];
+        for (bin, weights) in self.weights.iter().enumerate() {
+            // The mask changes no index that counts. It only tells the compiler that all of them are inside.
+            let power: [f32; LANES] = std::array::from_fn(|i| power[(self.first[i] + bin) % (2 * HALF)]);
+            for i in 0..LANES {
+                sums[i] += weights[i] * power[i];
+            }
+        }
+        sums
     }
 }
 
 type Complex<'a> = (&'a [f32; HALF], &'a [f32; HALF]);
 type ComplexMut<'a> = (&'a mut [f32; HALF], &'a mut [f32; HALF]);
 
-fn stage(twiddles: &[[f32; 6]], s: usize, x: Complex, y: ComplexMut) {
+/// `S` transforms side by side. As a constant it lets the compiler keep a group of values in registers.
+#[inline(always)]
+fn stage<const S: usize>(twiddles: &[[f32; 6]], x: Complex, y: ComplexMut) {
     for (p, w) in twiddles.iter().enumerate() {
-        let part = |x: &'_ [f32; HALF], i: usize| -> [f32; HALF / 4] {
-            // A fixed-size copy keeps the loop below free of bounds checks.
-            let mut out = [0.; HALF / 4];
-            out[..s].copy_from_slice(&x[s * p + i * HALF / 4..][..s]);
-            out
+        let part = |x: &[f32; HALF], i: usize| -> [f32; S] {
+            *x[S * p + i * HALF / 4..].first_chunk().expect("inside its quarter")
         };
         let (ar, br, cr, dr) = (part(x.0, 0), part(x.0, 1), part(x.0, 2), part(x.0, 3));
         let (ai, bi, ci, di) = (part(x.1, 0), part(x.1, 1), part(x.1, 2), part(x.1, 3));
-        let re = y.0[4 * s * p..][..4 * s].split_at_mut(2 * s);
-        let im = y.1[4 * s * p..][..4 * s].split_at_mut(2 * s);
-        let ((r0, r1), (r2, r3)) = (re.0.split_at_mut(s), re.1.split_at_mut(s));
-        let ((i0, i1), (i2, i3)) = (im.0.split_at_mut(s), im.1.split_at_mut(s));
-        for q in 0..s {
+        let (mut re, mut im) = ([[0.; S]; 4], [[0.; S]; 4]);
+        for q in 0..S {
             let (acr, aci) = (ar[q] + cr[q], ai[q] + ci[q]);
             let (dcr, dci) = (ar[q] - cr[q], ai[q] - ci[q]);
             let (bdr, bdi) = (br[q] + dr[q], bi[q] + di[q]);
             // i * (b - d)
             let (jr, ji) = (di[q] - bi[q], br[q] - dr[q]);
-            (r0[q], i0[q]) = (acr + bdr, aci + bdi);
+            (re[0][q], im[0][q]) = (acr + bdr, aci + bdi);
             let (u, v) = (dcr - jr, dci - ji);
-            (r1[q], i1[q]) = (u * w[0] - v * w[1], u * w[1] + v * w[0]);
+            (re[1][q], im[1][q]) = (u * w[0] - v * w[1], u * w[1] + v * w[0]);
             let (u, v) = (acr - bdr, aci - bdi);
-            (r2[q], i2[q]) = (u * w[2] - v * w[3], u * w[3] + v * w[2]);
+            (re[2][q], im[2][q]) = (u * w[2] - v * w[3], u * w[3] + v * w[2]);
             let (u, v) = (dcr + jr, dci + ji);
-            (r3[q], i3[q]) = (u * w[4] - v * w[5], u * w[5] + v * w[4]);
+            (re[3][q], im[3][q]) = (u * w[4] - v * w[5], u * w[5] + v * w[4]);
         }
+        y.0[4 * S * p..][..4 * S].copy_from_slice(re.as_flattened());
+        y.1[4 * S * p..][..4 * S].copy_from_slice(im.as_flattened());
     }
 }
 
@@ -252,9 +306,9 @@ mod tests {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 16) as f32 / 32768. - 1.
         });
-        let mut power = [0.; BINS];
+        let mut power = [0.; 2 * HALF];
         Mel::new(128).power(&frame, &mut power);
-        for (k, got) in power.into_iter().enumerate() {
+        for (k, got) in power.into_iter().take(BINS).enumerate() {
             let (mut re, mut im) = (0., 0.);
             for (i, &x) in frame.iter().enumerate() {
                 let (sin, cos) = (TAU * ((i * k) % 512) as f64 / 512.).sin_cos();

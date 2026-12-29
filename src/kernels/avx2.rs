@@ -1202,10 +1202,102 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
 // f32 products
 // ---------------------------------------------------------------------------------------------------------------------------
 
-/// c += a * w for `R` rows and 16 outputs over `k` inputs; `first` starts from zero.
+macro_rules! f32_cell {
+    ($x:literal, $at:literal, $a:literal, $b:literal) => {
+        concat!(
+            concat!("vbroadcastss ymm14, dword ptr [", $x, " + ", $at, "]\n"),
+            concat!("vfmadd231ps ", $a, ", ymm14, ymm12\n"),
+            concat!("vfmadd231ps ", $b, ", ymm14, ymm13\n"),
+        )
+    };
+}
+
+macro_rules! f32_step {
+    ($at:literal, $w:literal) => {
+        concat!(
+            concat!("vmovups ymm12, ymmword ptr [{w} + ", $w, "]\n"),
+            concat!("vmovups ymm13, ymmword ptr [{w} + ", $w, " + 32]\n"),
+            f32_cell!("{x0}", $at, "ymm0", "ymm1"),
+            f32_cell!("{x0} + {s}", $at, "ymm2", "ymm3"),
+            f32_cell!("{x0} + 2*{s}", $at, "ymm4", "ymm5"),
+            f32_cell!("{x3}", $at, "ymm6", "ymm7"),
+            f32_cell!("{x3} + {s}", $at, "ymm8", "ymm9"),
+            f32_cell!("{x3} + 2*{s}", $at, "ymm10", "ymm11"),
+        )
+    };
+}
+
+/// t += a * w for 6 rows and 16 outputs over 2 * `pairs` inputs, at least one pair.
+///
+/// In assembly because the compiler walks from row to row with additions. Those 6 operations per input make 29, more than the CPU
+/// takes in while it multiplies. Here it is 22, and the two multipliers are the limit.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn f32_rows<const R: usize>(a: *const f32, a_stride: usize, w: *const f32, k: usize, c: Out, first: bool) {
+unsafe fn f32_pairs_6(a: *const f32, a_stride: usize, w: *const f32, pairs: usize, t: &mut [[__m256; 2]; 6]) {
+    debug_assert!(pairs > 0);
+    let [[t0, t1], [t2, t3], [t4, t5], [t6, t7], [t8, t9], [t10, t11]] = t;
+    // SAFETY: reads 2 * pairs values at each of 6 rows of a, and 32 * pairs at w. Registers and flags are declared, the stack is
+    // not used.
+    unsafe {
+        asm!(
+            "2:",
+            f32_step!("0", "0"),
+            f32_step!("4", "64"),
+            "add {x0}, 8",
+            "add {x3}, 8",
+            "add {w}, 128",
+            "dec {pairs}",
+            "jnz 2b",
+            x0 = inout(reg) a => _,
+            x3 = inout(reg) a.wrapping_add(3 * a_stride) => _,
+            s = in(reg) a_stride * 4,
+            w = inout(reg) w => _,
+            pairs = inout(reg) pairs => _,
+            inout("ymm0") *t0, inout("ymm1") *t1, inout("ymm2") *t2, inout("ymm3") *t3,
+            inout("ymm4") *t4, inout("ymm5") *t5, inout("ymm6") *t6, inout("ymm7") *t7,
+            inout("ymm8") *t8, inout("ymm9") *t9, inout("ymm10") *t10, inout("ymm11") *t11,
+            out("ymm12") _, out("ymm13") _, out("ymm14") _,
+            options(nostack, readonly)
+        );
+    }
+}
+
+/// The same for `R` rows and `k` inputs, in assembly where it can be.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn f32_steps<const R: usize>(a: *const f32, a_stride: usize, w: *const f32, k: usize, t: &mut [[__m256; 2]; R]) {
+    let mut done = 0;
+    // SAFETY: the callers provide k inputs for each row and k x 16 weights.
+    unsafe {
+        if let (Ok(t), 2..) = (<&mut [[__m256; 2]; 6]>::try_from(t.as_mut_slice()), k) {
+            f32_pairs_6(a, a_stride, w, k / 2, t);
+            done = k / 2 * 2;
+        }
+        for j in done..k {
+            let w0 = _mm256_loadu_ps(w.add(j * NR_F));
+            let w1 = _mm256_loadu_ps(w.add(j * NR_F + 8));
+            for (i, t) in t.iter_mut().enumerate() {
+                let x = _mm256_broadcast_ss(&*a.add(i * a_stride + j));
+                t[0] = _mm256_fmadd_ps(x, w0, t[0]);
+                t[1] = _mm256_fmadd_ps(x, w1, t[1]);
+            }
+        }
+    }
+}
+
+/// c += a * w for `R` rows and 16 outputs over `k` inputs; `first` starts from zero. `bias` is added at the very end.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn f32_rows<const R: usize>(
+    a: *const f32,
+    a_stride: usize,
+    w: *const f32,
+    k: usize,
+    c: Out,
+    first: bool,
+    bias: Option<&[f32; NR_F]>,
+) {
     // SAFETY: the callers provide k inputs for each row, k x 16 weights, and 16 values per row of c.
     unsafe {
         let mut t = [[_mm256_setzero_ps(); 2]; R];
@@ -1217,13 +1309,11 @@ unsafe fn f32_rows<const R: usize>(a: *const f32, a_stride: usize, w: *const f32
                 ];
             }
         }
-        for j in 0..k {
-            let w0 = _mm256_loadu_ps(w.add(j * NR_F));
-            let w1 = _mm256_loadu_ps(w.add(j * NR_F + 8));
-            for (i, t) in t.iter_mut().enumerate() {
-                let x = _mm256_broadcast_ss(&*a.add(i * a_stride + j));
-                t[0] = _mm256_fmadd_ps(x, w0, t[0]);
-                t[1] = _mm256_fmadd_ps(x, w1, t[1]);
+        f32_steps(a, a_stride, w, k, &mut t);
+        if let Some(bias) = bias {
+            let bias = [_mm256_loadu_ps(bias.as_ptr()), _mm256_loadu_ps(bias.as_ptr().add(8))];
+            for t in t.iter_mut() {
+                *t = [_mm256_add_ps(t[0], bias[0]), _mm256_add_ps(t[1], bias[1])];
             }
         }
         for (i, t) in t.iter().enumerate() {
@@ -1235,7 +1325,17 @@ unsafe fn f32_rows<const R: usize>(a: *const f32, a_stride: usize, w: *const f32
 
 /// All `m` rows for one panel of 16 outputs.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn f32_panel(m: usize, a: *const f32, a_stride: usize, w: *const f32, k: usize, c: Out, first: bool) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn f32_panel(
+    m: usize,
+    a: *const f32,
+    a_stride: usize,
+    w: *const f32,
+    k: usize,
+    c: Out,
+    first: bool,
+    bias: Option<&[f32; NR_F]>,
+) {
     let mut i = 0;
     while i < m {
         // SAFETY: rows i.. up to m exist in a and c.
@@ -1248,13 +1348,13 @@ unsafe fn f32_panel(m: usize, a: *const f32, a_stride: usize, w: *const f32, k: 
                 },
             );
             i += match m - i {
-                1 => (f32_rows::<1>(a, a_stride, w, k, c, first), 1).1,
-                2 => (f32_rows::<2>(a, a_stride, w, k, c, first), 2).1,
-                3 => (f32_rows::<3>(a, a_stride, w, k, c, first), 3).1,
-                4 => (f32_rows::<4>(a, a_stride, w, k, c, first), 4).1,
-                5 => (f32_rows::<5>(a, a_stride, w, k, c, first), 5).1,
-                7 | 8 => (f32_rows::<4>(a, a_stride, w, k, c, first), 4).1,
-                _ => (f32_rows::<6>(a, a_stride, w, k, c, first), 6).1,
+                1 => (f32_rows::<1>(a, a_stride, w, k, c, first, bias), 1).1,
+                2 => (f32_rows::<2>(a, a_stride, w, k, c, first, bias), 2).1,
+                3 => (f32_rows::<3>(a, a_stride, w, k, c, first, bias), 3).1,
+                4 => (f32_rows::<4>(a, a_stride, w, k, c, first, bias), 4).1,
+                5 => (f32_rows::<5>(a, a_stride, w, k, c, first, bias), 5).1,
+                7 | 8 => (f32_rows::<4>(a, a_stride, w, k, c, first, bias), 4).1,
+                _ => (f32_rows::<6>(a, a_stride, w, k, c, first, bias), 6).1,
             };
         }
     }
@@ -1279,19 +1379,23 @@ unsafe fn matmul_f32(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &
                 Out { t: part, stride: NR_F }
             };
             let panel = data.add(p * NR_F * cols);
+            let mut b = [0.0f32; NR_F];
+            if let Some(bias) = bias {
+                b[..outs].copy_from_slice(&bias[p * NR_F..][..outs]);
+            }
             let mut j = 0;
             loop {
                 let k = (cols - j).min(KC_F);
-                f32_panel(n, x.as_ptr().add(j), cols, panel.add(j * NR_F), k, c, j == 0);
+                let end = (j + k == cols).then_some(&b);
+                f32_panel(n, x.as_ptr().add(j), cols, panel.add(j * NR_F), k, c, j == 0, end);
                 j += k;
                 if j >= cols {
                     break;
                 }
             }
-            for i in 0..n {
-                for o in 0..outs {
-                    *to.t.add(i * to.stride + o) =
-                        *c.t.add(i * c.stride + o) + bias.map_or(0.0, |b| *b.get_unchecked(p * NR_F + o));
+            if outs < NR_F {
+                for i in 0..n {
+                    std::ptr::copy_nonoverlapping(c.t.add(i * c.stride), to.t.add(i * to.stride), outs);
                 }
             }
         }
@@ -1405,7 +1509,16 @@ unsafe fn gemm(
                         std::ptr::copy_nonoverlapping(from, to, width);
                     }
                 }
-                f32_panel(m, a.as_ptr().wrapping_add(l0), a_stride, packed, depth, out, l0 == 0);
+                f32_panel(
+                    m,
+                    a.as_ptr().wrapping_add(l0),
+                    a_stride,
+                    packed,
+                    depth,
+                    out,
+                    l0 == 0,
+                    None,
+                );
                 l0 += depth;
                 if l0 >= k {
                     break;
@@ -1585,7 +1698,7 @@ unsafe fn through_panels(
             };
             for j in (0..k).step_by(KC_F) {
                 let w = w.add(p * size + j * NR_F);
-                f32_panel(m, a.add(j), a_stride, w, (k - j).min(KC_F), c, j == 0);
+                f32_panel(m, a.add(j), a_stride, w, (k - j).min(KC_F), c, j == 0, None);
             }
         }
     }
