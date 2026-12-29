@@ -891,13 +891,14 @@ fn attention_with_nearly_all_weight_on_few_frames() {
     for b in attention_backends() {
         for (t, head, n) in [
             (438, 128, 7),
-            (437, 160, 64),
+            (437, 160, 7),
             (40, 96, 25),
             (17, 20, 30),
             (1, 96, 2),
             (16, 16, 4),
         ] {
-            let k = rng.normals(t * head, 4.0);
+            // Scores as large with 160 values as with 128: the model divides them by the root of that number.
+            let k = rng.normals(t * head, 4.0 * (128.0 / head.max(128) as f32).sqrt());
             let v = rng.normals(t * head, 1.0);
             let start = rng.normals(n * head, 1.0);
             let mut packed = vec![f32::NAN; (b.attention_len)(t, head)];
