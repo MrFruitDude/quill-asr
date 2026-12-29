@@ -145,12 +145,13 @@ impl Decoder {
             self.size.heads * size,
             [memory],
             |worker, range, [memory]| {
+                let most = blocks(0..t, BLOCK).map(|b| b.len()).max().unwrap_or(0);
                 for (layer, memory) in self.layers[range]
                     .iter()
                     .zip(memory.chunks_exact_mut(self.size.heads * size))
                 {
                     // Rows of keys and then values, for all heads. A block goes where it belongs before the next one is made.
-                    let (both, k) = room(&mut worker.space, (2 * BLOCK + 1) * width).split_at_mut(2 * BLOCK * width);
+                    let (both, k) = room(&mut worker.space, (2 * most + 1) * width).split_at_mut(2 * most * width);
                     for b in blocks(0..t, BLOCK) {
                         let encoded = &encoded[b.start * from..b.end * from];
                         let both = &mut both[..b.len() * 2 * width];
@@ -366,4 +367,49 @@ pub fn largest(x: &[f32]) -> usize {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::tests::Random;
+    use crate::kernels::Scratch;
+
+    /// However the frames are cut into blocks, the keys and values are those of all frames at once. The lengths are those around
+    /// which the last block changes its size.
+    #[test]
+    fn the_memory_does_not_depend_on_blocks() {
+        let decoder = Decoder::load(&Random::new()).unwrap();
+        let (head, width) = (decoder.size.head, decoder.size.heads * decoder.size.head);
+        for t in [1, 2, 15, 31, 32, 33, 39, 40, 41, 64, 71, 72, 73, 90] {
+            let from = decoder.layers[0].memory.cols();
+            let encoded = Random::numbers("encoded", t * from);
+            let mut got = vec![f32::NAN; decoder.space(t)];
+            // Both with fresh workers, whose space has to grow, and with fewer layers for each.
+            for threads in [1, 3] {
+                let mut workers: Vec<Worker> = (0..threads).map(|_| Worker::default()).collect();
+                got.fill(f32::NAN);
+                decoder.begin(&encoded, &mut got, &mut workers);
+                let size = kernels::kept_len(t, head);
+                let mut want = vec![f32::NAN; size];
+                for (i, layer) in decoder.layers.iter().enumerate() {
+                    let (mut both, mut k) = (vec![0.; 2 * t * width], vec![0.; t * width]);
+                    kernels::matmul(&layer.memory, &encoded, t, None, &mut both, &mut Scratch::new());
+                    for (both, k) in both.chunks_exact(2 * width).zip(k.chunks_exact_mut(width)) {
+                        kernels::rms_norm(&both[..width], layer.cross_k_norm.as_f32(), decoder.eps, k);
+                    }
+                    for j in 0..decoder.size.heads {
+                        let (k, v) = (&k[j * head..], &both[width + j * head..]);
+                        kernels::kept_pack(k, width, v, 2 * width, 0..t, t, head, &mut want);
+                        let at = (i * decoder.size.heads + j) * size;
+                        let same = want
+                            .iter()
+                            .zip(&got[at..at + size])
+                            .all(|(a, b)| a.to_bits() == b.to_bits());
+                        assert!(same, "{t} frames, layer {i}, head {j}, {threads} threads");
+                    }
+                }
+            }
+        }
+    }
 }

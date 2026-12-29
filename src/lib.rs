@@ -15,8 +15,8 @@ mod tokenizer;
 pub mod weights;
 mod worker;
 
-use worker::room;
 pub use worker::{PARTS, Part, Profile, Trace, Worker};
+use worker::{fresh, room};
 
 use audio::Wav;
 use config::Config;
@@ -246,7 +246,7 @@ impl<'a> Session<'a> {
         let longest = mel::frames(taken);
         let t = encoder::frames(longest);
         let size = model.encoder.space(t, longest).max(model.decoder.space(t)).max(taken);
-        let arena = room(&mut piece.arena, size);
+        let arena = fresh(&mut piece.arena, size);
 
         workers[0].start();
         wav.read(at, &mut arena[..taken])?;
@@ -294,7 +294,7 @@ impl<'a> Session<'a> {
         let piece = Piece::fresh(&mut self.pieces, 0, model);
         let skip = past.as_ref().map_or(0, |(p, _)| p.frames() - p.first());
         let new = encoder::frames(count) - skip;
-        let arena = room(&mut piece.arena, model.encoder.space(new, count));
+        let arena = fresh(&mut piece.arena, model.encoder.space(new, count));
         workers[0].start();
         fill(&mut arena[model.encoder.features(new)..][..count * model.config.mels]);
         workers[0].lap(Part::Mel);
@@ -320,7 +320,7 @@ impl<'a> Session<'a> {
         let model = self.model;
         let piece = Piece::fresh(&mut self.pieces, 0, model);
         let t = x.len() / model.config.encoder.width;
-        let arena = room(&mut piece.arena, model.encoder.space(t, 0));
+        let arena = fresh(&mut piece.arena, model.encoder.space(t, 0));
         arena[..x.len()].copy_from_slice(x);
         let (rotary, workers) = (&mut self.rotary, &mut self.workers);
         let whole = model
@@ -344,7 +344,7 @@ impl<'a> Session<'a> {
         piece.frames = encoded.len() / model.config.encoder.width;
         let size = model.decoder.space(piece.frames);
         self.workers[0].start();
-        let memory = room(&mut piece.arena, size);
+        let memory = fresh(&mut piece.arena, size);
         model.decoder.begin(&encoded, memory, &mut self.workers);
         drop(encoded);
         piece.limit = piece.limit.min(tokens.len().saturating_add(most));
