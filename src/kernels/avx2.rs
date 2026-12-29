@@ -25,7 +25,10 @@ use super::*;
 use std::arch::asm;
 use std::arch::x86_64::*;
 
-pub static BACKEND: Backend = Backend {
+pub static BACKEND: Backend = TABLE;
+
+/// The same as a constant, so that other backends can take over what they do not do themselves.
+pub(super) const TABLE: Backend = Backend {
     name: "avx2",
     exact: true,
     layout: "avx2-2",
@@ -116,7 +119,7 @@ const NR: usize = 24;
 /// Outputs per panel for f32.
 const NR_F: usize = 16;
 /// Inputs that are added up in 16 bits before they are widened, at most. Independent of the scales' groups.
-const CHUNK: usize = 32;
+pub(super) const CHUNK: usize = 32;
 /// Bytes of one chunk of one panel once every weight is a byte.
 const CHUNK_BYTES: usize = CHUNK * NR;
 const CHUNKS_PER_BLOCK: usize = X_BLOCK / CHUNK;
@@ -270,7 +273,7 @@ fn unpack_row(w: &Packed, row: usize, out: &mut [f32]) {
 
 /// Quantizes one row into `q` (whole chunks, filled up with zeros), with one scale per block in `xs`.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn quantize_row(x: &[f32], q: *mut i8, xs: *mut f32) {
+pub(super) unsafe fn quantize_row(x: &[f32], q: *mut i8, xs: *mut f32) {
     // SAFETY: the caller provides `cols` rounded up to whole chunks in `q` and one f32 per block in `xs`.
     unsafe {
         let abs = _mm256_set1_epi32(0x7fff_ffff);
@@ -788,7 +791,7 @@ unsafe fn store_sums<const R: usize>(t: &[[__m256; 3]; R], out: Out, end: End) {
 }
 
 /// Lines of weights to fetch ahead of time while something else is being multiplied.
-struct Ahead {
+pub(super) struct Ahead {
     next: *const u8,
     end: *const u8,
     lines: usize,
@@ -796,7 +799,7 @@ struct Ahead {
 
 impl Ahead {
     /// Up to `bytes` bytes from `next` on, spread over `calls` calls of `fetch`.
-    fn new(next: *const u8, bytes: usize, data_end: *const u8, calls: usize) -> Ahead {
+    pub(super) fn new(next: *const u8, bytes: usize, data_end: *const u8, calls: usize) -> Ahead {
         let lines = bytes.div_ceil(64);
         Ahead {
             next,
@@ -807,7 +810,7 @@ impl Ahead {
 
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    fn fetch(&mut self) {
+    pub(super) fn fetch(&mut self) {
         for _ in 0..self.lines {
             if self.next >= self.end {
                 return;

@@ -32,6 +32,8 @@ pub use bytes::Bytes;
 
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
+#[cfg(target_arch = "x86_64")]
+pub mod vnni;
 
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
@@ -200,8 +202,17 @@ pub struct Backend {
 pub fn available() -> Vec<&'static Backend> {
     let mut v: Vec<&'static Backend> = Vec::new();
     #[cfg(target_arch = "x86_64")]
-    if avx2::supported() {
-        v.push(&avx2::BACKEND);
+    {
+        if avx2::supported() {
+            v.push(&avx2::BACKEND);
+        }
+        // Behind AVX2, so that they are tested but never chosen on their own: nobody has measured their speed.
+        if vnni::avx512_supported() {
+            v.push(&vnni::AVX512);
+        }
+        if vnni::avx_supported() {
+            v.push(&vnni::AVX);
+        }
     }
     #[cfg(target_arch = "aarch64")]
     {

@@ -12,7 +12,7 @@ impl Rng {
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
     fn below(&mut self, n: usize) -> usize {
-        ((self.next() >> 32) * n as u64 >> 32) as usize
+        (((self.next() >> 32) * n as u64) >> 32) as usize
     }
     fn unit(&mut self) -> f32 {
         (self.next() >> 40) as f32 / (1u64 << 24) as f32
@@ -733,4 +733,38 @@ fn attention_with_nearly_all_weight_on_few_frames() {
             }
         }
     }
+}
+
+/// Shows which backends this CPU can run, so that a green result says what it covers. Written past the capture of the test
+/// runner on purpose: it hides what passing tests print.
+#[test]
+fn show_what_this_cpu_can_run() {
+    use std::io::Write;
+    let names: Vec<_> = available().iter().map(|b| b.name).collect();
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut text = format!("kernels tested here: {}\n", names.join(", "));
+    #[cfg(target_arch = "x86_64")]
+    {
+        let features = [
+            ("avx2", is_x86_feature_detected!("avx2")),
+            ("fma", is_x86_feature_detected!("fma")),
+            ("f16c", is_x86_feature_detected!("f16c")),
+            ("avxvnni", is_x86_feature_detected!("avxvnni")),
+            ("avx512f", is_x86_feature_detected!("avx512f")),
+            ("avx512bw", is_x86_feature_detected!("avx512bw")),
+            ("avx512vnni", is_x86_feature_detected!("avx512vnni")),
+        ];
+        for (name, found) in features {
+            text += &format!("  {name}: {}\n", if found { "yes" } else { "no" });
+        }
+    }
+    std::io::stderr().write_all(text.as_bytes()).unwrap();
+    assert_eq!(names.last(), Some(&"scalar"));
+}
+
+/// Kernels whose speed nobody has measured must not become the default by accident.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn the_default_is_avx2() {
+    assert_eq!(available()[0].name, "avx2");
 }
