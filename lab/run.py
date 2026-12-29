@@ -384,6 +384,9 @@ def guarded(step, *args):
 say(f"base commit {base_commit[:7]}, steps: {', '.join(steps)}")
 cpu()
 ready = []
+if not request.get("build", True):
+    guarded(script, [])
+    versions = []
 for number, v in enumerate(versions):
     v["number"] = number
     try:
@@ -392,7 +395,9 @@ for number, v in enumerate(versions):
     except Exception as error:
         fail(2, f"{v['name']}: {str(error)[-3000:]}")
 ready.sort(key=lambda v: v["name"] != base_name)
-if not ready or ready[0]["name"] != base_name:
+if not request.get("build", True):
+    pass
+elif not ready or ready[0]["name"] != base_name:
     fail(2, "the base is not there, nothing to compare with")
 else:
     say(f"built in {time.monotonic() - start:.0f} s")
