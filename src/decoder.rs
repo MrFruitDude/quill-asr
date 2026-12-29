@@ -152,8 +152,6 @@ impl Decoder {
         let t = encoded.len() / from;
         let size = kernels::kept_len(t, head);
         let layers = self.layers.len();
-        // The encoder needed three to four times as much working space as the decoder does.
-        workers.iter_mut().for_each(|w| w.space = Vec::new());
         share(
             workers,
             layers,

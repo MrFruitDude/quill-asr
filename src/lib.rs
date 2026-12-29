@@ -327,6 +327,9 @@ impl<'a> Session<'a> {
 
         // A copy for a moment is a tenth of the decoder's memory. Without it every piece would keep its frames to the end.
         let encoded = arena[..t * width].to_vec();
+        // The encoder needed three to four times as much working space as the decoder does. A live call goes back and forth between
+        // the two all the time, so there it stays.
+        workers.iter_mut().for_each(|w| w.space = Vec::new());
         let size = model.decoder.space(t);
         model.decoder.begin(&encoded, &mut arena[..size], workers);
         (piece.memory, piece.frames, piece.done) = (size, t, false);
