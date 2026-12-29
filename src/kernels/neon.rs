@@ -69,7 +69,10 @@ const fn backend<const STEP: usize>(name: &'static str) -> Backend {
         pack_quantized: |q, out| pack(Shape::new(q.rows, q.cols, q.format, STEP), q, out),
         unpack_row: unpack_row::<STEP>,
         matmul: |w, x, n, bias, y, s| match w.format {
-            Format::F32 => panels_f32(w.data.as_f32(), n, w.rows, w.cols, x, w.cols, bias, y, w.rows),
+            Format::F32 => {
+                let steps = [w.cols * PANEL, PANEL];
+                panels_f32(w.data.as_f32(), steps, n, w.rows, w.cols, x, w.cols, bias, y, w.rows);
+            }
             Format::Q8 | Format::Q4 => {
                 let shape = Shape::new(w.rows, w.cols, w.format, STEP);
                 let choice = Choice::best(STEP, w.format);
@@ -972,10 +975,16 @@ fn gemm_f32(
     c_stride: usize,
     buffers: &mut Buffers,
 ) {
-    let packed = grown(&mut buffers.b, n.next_multiple_of(PANEL) * k, 0.);
+    // Packing pays off when every panel is read several times. A few rows read B where it is, all but a last narrow panel.
+    let whole = if m <= TILE { n / PANEL * PANEL } else { 0 };
+    panels_f32(b, [PANEL, b_stride], m, whole, k, a, a_stride, None, c, c_stride);
+    if whole == n {
+        return;
+    }
+    let packed = grown(&mut buffers.b, (n - whole).next_multiple_of(PANEL) * k, 0.);
     if k > 0 {
         for (p, panel) in packed.chunks_exact_mut(k * PANEL).enumerate() {
-            let first = p * PANEL;
+            let first = whole + p * PANEL;
             let used = PANEL.min(n - first);
             for (i, to) in panel.as_chunks_mut::<PANEL>().0.iter_mut().enumerate() {
                 let from = &b[i * b_stride + first..][..used];
@@ -988,12 +997,26 @@ fn gemm_f32(
             }
         }
     }
-    panels_f32(packed, m, n, k, a, a_stride, None, c, c_stride);
+    let c = &mut c[whole..];
+    panels_f32(
+        packed,
+        [k * PANEL, PANEL],
+        m,
+        n - whole,
+        k,
+        a,
+        a_stride,
+        None,
+        c,
+        c_stride,
+    );
 }
 
-/// C = A * B + bias, B in panels of 8 columns.
+/// C = A * B + bias, B in panels of 8 columns. The steps say how far it is in B from one panel to the next, and from one row
+/// of a panel to the next.
 fn panels_f32(
     b: &[f32],
+    [across, down]: [usize; 2],
     m: usize,
     n: usize,
     k: usize,
@@ -1003,65 +1026,92 @@ fn panels_f32(
     c: &mut [f32],
     c_stride: usize,
 ) {
-    assert_eq!(b.len(), n.next_multiple_of(PANEL) * k);
     if m == 0 || n == 0 {
         return;
     }
+    let panels = n.div_ceil(PANEL);
+    assert!(k == 0 || b.len() >= (panels - 1) * across + (k - 1) * down + PANEL);
     if m == 1 && k > 0 {
-        return row_f32(b, n, &a[..k], bias, c);
+        return row_f32(b, [across, down], &a[..k], bias, &mut c[..n]);
     }
     assert!(k == 0 || a.len() >= (m - 1) * a_stride + k);
     assert!(m == 1 || (a_stride >= k && c_stride >= n));
     let mut sums = [[0f32; PANEL]; TILE];
-    for p in 0..n.div_ceil(PANEL) {
+    for p in 0..panels {
         let first = p * PANEL;
         let used = PANEL.min(n - first);
-        let panel = &b[first * k..][..k * PANEL];
+        let panel = b[if k == 0 { 0 } else { p * across }..].as_ptr();
+        let mut offset = [0f32; PANEL];
+        if let Some(bias) = bias {
+            offset[..used].copy_from_slice(&bias[first..][..used]);
+        }
         let mut row = 0;
         while row < m {
             let tile = share(m - row, TILE);
             let a = a[if k == 0 { 0 } else { row * a_stride }..].as_ptr();
-            // SAFETY: `panel` holds k * 8 values, and the check above covers k values in each of the `tile` rows from `a`.
+            // SAFETY: the checks above cover k rows of 8 values, `down` apart, from `panel`, and k values in each of the `tile`
+            // rows from `a`.
             unsafe {
                 match tile {
-                    1 => f32_tile::<1>(panel.as_ptr(), a, a_stride, k, &mut sums),
-                    2 => f32_tile::<2>(panel.as_ptr(), a, a_stride, k, &mut sums),
-                    3 => f32_tile::<3>(panel.as_ptr(), a, a_stride, k, &mut sums),
-                    4 => f32_tile::<4>(panel.as_ptr(), a, a_stride, k, &mut sums),
-                    5 => f32_tile::<5>(panel.as_ptr(), a, a_stride, k, &mut sums),
-                    6 => f32_tile::<6>(panel.as_ptr(), a, a_stride, k, &mut sums),
-                    7 => f32_tile::<7>(panel.as_ptr(), a, a_stride, k, &mut sums),
-                    _ => f32_tile::<8>(panel.as_ptr(), a, a_stride, k, &mut sums),
+                    1 => f32_tile::<1>(panel, down, a, a_stride, k, &mut sums),
+                    2 => f32_tile::<2>(panel, down, a, a_stride, k, &mut sums),
+                    3 => f32_tile::<3>(panel, down, a, a_stride, k, &mut sums),
+                    4 => f32_tile::<4>(panel, down, a, a_stride, k, &mut sums),
+                    5 => f32_tile::<5>(panel, down, a, a_stride, k, &mut sums),
+                    6 => f32_tile::<6>(panel, down, a, a_stride, k, &mut sums),
+                    7 => f32_tile::<7>(panel, down, a, a_stride, k, &mut sums),
+                    _ => f32_tile::<8>(panel, down, a, a_stride, k, &mut sums),
                 }
             }
-            for r in 0..tile {
-                let c = &mut c[(row + r) * c_stride + first..][..used];
-                put(c, &sums[r]);
-                if let Some(bias) = bias {
-                    c.iter_mut().zip(&bias[first..]).for_each(|(c, b)| *c += b);
+            for (r, sums) in sums.iter_mut().enumerate().take(tile) {
+                // Eight at once, in registers. Added one by one, the bias took longer than a short product.
+                if bias.is_some() {
+                    sums.iter_mut().zip(&offset).for_each(|(sum, b)| *sum += b);
                 }
+                put(&mut c[(row + r) * c_stride + first..][..used], sums);
             }
             row += tile;
         }
     }
 }
 
-#[target_feature(enable = "neon")]
 unsafe fn f32_tile<const M: usize>(
-    mut b: *const f32,
+    b: *const f32,
+    down: usize,
     a: *const f32,
     a_stride: usize,
     k: usize,
     out: &mut [[f32; PANEL]; TILE],
 ) {
-    // SAFETY: the caller hands over k * 8 values at `b` and k values at each of `M` rows from `a`.
+    // SAFETY: the same promises as the caller's. NEON is part of every 64-bit ARM target.
+    unsafe {
+        // The usual step gets a loop of its own, where it is a constant.
+        if down == PANEL {
+            f32_tile_by::<M>(b, PANEL, a, a_stride, k, out);
+        } else {
+            f32_tile_by::<M>(b, down, a, a_stride, k, out);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn f32_tile_by<const M: usize>(
+    mut b: *const f32,
+    down: usize,
+    a: *const f32,
+    a_stride: usize,
+    k: usize,
+    out: &mut [[f32; PANEL]; TILE],
+) {
+    // SAFETY: the caller hands over k times 8 values, `down` apart, at `b` and k values at each of `M` rows from `a`.
     unsafe {
         let rows: [*const f32; M] = std::array::from_fn(|r| a.add(r * a_stride));
         let mut sum = [[vdupq_n_f32(0.); 2]; M];
         macro_rules! one {
             ($xs:ident, $lane:literal) => {
                 let (b0, b1) = (vld1q_f32(b), vld1q_f32(b.add(4)));
-                b = b.add(8);
+                // The last step may lead out of B, where nothing is read.
+                b = b.wrapping_add(down);
                 for r in 0..M {
                     sum[r][0] = vfmaq_laneq_f32::<$lane>(sum[r][0], b0, $xs[r]);
                     sum[r][1] = vfmaq_laneq_f32::<$lane>(sum[r][1], b1, $xs[r]);
@@ -1086,38 +1136,26 @@ unsafe fn f32_tile<const M: usize>(
     }
 }
 
-/// One row. A multiply-add takes several cycles, so four panels run side by side to keep the CPU busy, each in order of k.
-fn row_f32(b: &[f32], n: usize, a: &[f32], bias: Option<&[f32]>, c: &mut [f32]) {
-    let k = a.len();
-    for (q, panels) in b.chunks(4 * PANEL * k).enumerate() {
-        let first = q * 4 * PANEL;
-        let mut sums = [[0f32; PANEL]; 4];
-        if panels.len() == 4 * PANEL * k {
-            // SAFETY: NEON is part of every 64-bit ARM target. There are four panels of k * 8 values, and i < k.
-            unsafe {
-                let mut sum = [[vdupq_n_f32(0.); 2]; 4];
-                for i in 0..k {
-                    let x = vdupq_n_f32(a[i]);
-                    for p in 0..4 {
-                        let b = panels.as_ptr().add((p * k + i) * PANEL);
-                        sum[p][0] = vfmaq_f32(sum[p][0], x, vld1q_f32(b));
-                        sum[p][1] = vfmaq_f32(sum[p][1], x, vld1q_f32(b.add(4)));
-                    }
-                }
-                for p in 0..4 {
-                    vst1q_f32(sums[p].as_mut_ptr(), sum[p][0]);
-                    vst1q_f32(sums[p].as_mut_ptr().add(4), sum[p][1]);
-                }
+/// One row. A multiply-add takes several cycles, so up to eight panels run side by side to keep the CPU busy, each in order
+/// of k. `b`, the steps and k = `a.len()` were checked by the caller for as many panels as `c` needs.
+fn row_f32(b: &[f32], steps: [usize; 2], a: &[f32], bias: Option<&[f32]>, c: &mut [f32]) {
+    let panels = c.len().div_ceil(PANEL);
+    assert!(b.len() >= (panels - 1) * steps[0] + (a.len() - 1) * steps[1] + PANEL);
+    let mut p = 0;
+    while p < panels {
+        let mut sums = [[0f32; PANEL]; 8];
+        let b = b[p * steps[0]..].as_ptr();
+        // SAFETY: the check above covers every panel up to the last one, and `count` never goes past it.
+        let count = unsafe {
+            match panels - p {
+                8.. => row_tile::<8>(b, steps, a, &mut sums),
+                4.. => row_tile::<4>(b, steps, a, &mut sums),
+                2.. => row_tile::<2>(b, steps, a, &mut sums),
+                _ => row_tile::<1>(b, steps, a, &mut sums),
             }
-        } else {
-            for (panel, sums) in panels.chunks_exact(PANEL * k).zip(&mut sums) {
-                let mut out = [[0f32; PANEL]; TILE];
-                // SAFETY: NEON is part of every 64-bit ARM target. The panel holds k * 8 values and `a` holds k.
-                unsafe { f32_tile::<1>(panel.as_ptr(), a.as_ptr(), k, k, &mut out) };
-                *sums = out[0];
-            }
-        }
-        let used = (4 * PANEL).min(n - first);
+        };
+        let first = p * PANEL;
+        let used = (count * PANEL).min(c.len() - first);
         c[first..][..used].copy_from_slice(&sums.as_flattened()[..used]);
         if let Some(bias) = bias {
             c[first..][..used]
@@ -1125,7 +1163,35 @@ fn row_f32(b: &[f32], n: usize, a: &[f32], bias: Option<&[f32]>, c: &mut [f32]) 
                 .zip(&bias[first..])
                 .for_each(|(c, b)| *c += b);
         }
+        p += count;
     }
+}
+
+/// Returns `P`, the number of panels.
+#[target_feature(enable = "neon")]
+unsafe fn row_tile<const P: usize>(
+    b: *const f32,
+    [across, down]: [usize; 2],
+    a: &[f32],
+    out: &mut [[f32; PANEL]; 8],
+) -> usize {
+    // SAFETY: the caller hands over `P` panels, `across` apart, of `a.len()` times 8 values, `down` apart.
+    unsafe {
+        let mut sum = [[vdupq_n_f32(0.); 2]; P];
+        for (i, x) in a.iter().enumerate() {
+            let x = vdupq_n_f32(*x);
+            for p in 0..P {
+                let b = b.add(p * across + i * down);
+                sum[p][0] = vfmaq_f32(sum[p][0], x, vld1q_f32(b));
+                sum[p][1] = vfmaq_f32(sum[p][1], x, vld1q_f32(b.add(4)));
+            }
+        }
+        for p in 0..P {
+            vst1q_f32(out[p].as_mut_ptr(), sum[p][0]);
+            vst1q_f32(out[p].as_mut_ptr().add(4), sum[p][1]);
+        }
+    }
+    P
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1342,9 +1408,9 @@ fn attention_as(
             product_half(values, m, head, t, scores, t, q, q_stride, buffers);
         } else {
             let (keys, values) = packed.split_at(t.next_multiple_of(PANEL) * head);
-            panels_f32(keys, m, t, head, q, q_stride, None, scores, t);
+            panels_f32(keys, [head * PANEL, PANEL], m, t, head, q, q_stride, None, scores, t);
             softmax_rows(scores, t);
-            panels_f32(values, m, head, t, scores, t, None, q, q_stride);
+            panels_f32(values, [t * PANEL, PANEL], m, head, t, scores, t, None, q, q_stride);
         }
         row += m;
         if row == n
