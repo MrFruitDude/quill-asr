@@ -223,7 +223,8 @@ pub fn available() -> Vec<&'static Backend> {
     {
         v.push(&neon::BACKEND);
         if neon::matrix_supported() {
-            v.push(&neon::MATRIX_BACKEND);
+            let place = if neon::matrix_first() { 0 } else { 1 };
+            v.insert(place, &neon::MATRIX_BACKEND);
         }
     }
     v.push(&scalar::BACKEND);
