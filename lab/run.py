@@ -119,6 +119,9 @@ def program(version):
     return str(version["folder"] / "target/release/quill")
 
 
+unable = []  # versions that this CPU cannot run
+
+
 def usable(version):
     """Builds it and says which kernels it uses. False when this CPU cannot run what was asked for."""
     version["folder"] = build(version)
@@ -133,6 +136,7 @@ def usable(version):
     wanted = version.get("env", {}).get("QUILL_KERNELS")
     if wanted and wanted != backend:
         say(f"version {version['name']}: skipped, this CPU cannot run the {wanted} kernels")
+        unable.append(version["name"])
         return False
     say(f"version {version['name']}: kernels {backend}, patch {version.get('patch') or 'none'}, env {version.get('env', {})}"
         + (f", rustflags {version['rustflags']}" if version.get("rustflags") else ""))
@@ -415,6 +419,8 @@ for number, v in enumerate(versions):
 ready.sort(key=lambda v: v["name"] != base_name)
 if not request.get("build", True):
     pass
+elif unable and len(unable) == len(versions) - 1:
+    say("this CPU can run none of the versions asked for: nothing to compare, stopping here")
 elif not ready or ready[0]["name"] != base_name:
     fail(2, "the base is not there, nothing to compare with")
 else:
