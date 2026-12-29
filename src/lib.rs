@@ -12,6 +12,7 @@ pub mod kernels;
 pub mod live;
 mod mel;
 mod pack;
+mod shelf;
 mod tokenizer;
 pub mod weights;
 mod worker;
@@ -24,10 +25,12 @@ use config::Config;
 use decoder::{Cache, Sequence, largest};
 use encoder::{Input, Past};
 use guess::Guesses;
-use kernels::Format;
+use kernels::{Disk, Format};
 use pack::{ModelFile, Recorder};
+use shelf::Shelf;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use weights::{Checkpoint, Source};
 
@@ -40,6 +43,8 @@ pub struct Model {
     encoder: encoder::Encoder,
     decoder: decoder::Decoder,
     tokenizer: tokenizer::Tokenizer,
+    /// The file, if its weights are used in place.
+    disk: Option<Arc<Disk>>,
 }
 
 impl Model {
@@ -47,7 +52,10 @@ impl Model {
     /// `format`) and a portable file work too, but are packed into this process's own memory every time.
     pub fn open(path: &Path, format: Format) -> Result<Model> {
         if ModelFile::is_one(path) {
-            Model::load(&ModelFile::open(path)?)
+            let file = ModelFile::open(path)?;
+            let mut model = Model::load(&file)?;
+            model.disk = file.disk();
+            Ok(model)
         } else {
             Model::load(&Checkpoint::open(path, format)?)
         }
@@ -77,18 +85,9 @@ impl Model {
             encoder: encoder::Encoder::load(source)?,
             decoder: decoder::Decoder::load(source)?,
             tokenizer: source.tokenizer()?,
+            disk: None,
             config,
         })
-    }
-
-    /// Takes the weights of every encoder layer out of this process as soon as the layer has run. Then only the decoder's stay
-    /// resident, a fifth of all. The next clip gets the others back from the system's cache. The texts are the same.
-    ///
-    /// The weights are pages of a file, which the system drops by itself when memory is short. So this does not make a computer
-    /// with little memory faster. It is for limits and alarms that count resident pages. Linux only, and only with a file made by
-    /// [`Model::pack`]: macOS keeps the pages.
-    pub fn keep_small(&mut self) {
-        self.encoder.small = true;
     }
 
     /// The tokens every text starts with.
@@ -144,8 +143,13 @@ pub struct Transcript {
 /// For work that nobody will stop.
 static NEVER: AtomicBool = AtomicBool::new(false);
 
-/// How many pieces of a long recording are written at the same time, unless [`Session::together`] says something else.
+/// How many pieces of a long recording are written at the same time. More need more memory, and less time, because they read the
+/// decoder's weights together. The texts are the same with any number.
 const TOGETHER: usize = 4;
+/// What a process takes besides weights, sound and text: its code, small buffers and what the system keeps about it.
+const OWN: usize = 5 << 20;
+/// For 35 s of speech this many tokens are enough, nearly always.
+const USUAL: usize = 128;
 /// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.
 const GUESSES: usize = 7;
 
@@ -155,16 +159,22 @@ pub struct Session<'a> {
     pub workers: Vec<Worker>,
     /// Finished clips: neighbouring frames at least this similar (cosine) share their feed-forward in the encoder.
     pub share: Option<f32>,
-    /// Finished clips: how many pieces of a long recording are written at the same time, at least 1. More need more memory, and
-    /// less time, because they read the decoder's weights together. The texts are the same.
-    pub together: usize,
     /// Where something close to the text is known, at most this many tokens of it are checked in one step. 0 for one token after
     /// the other. The texts are the same with any number.
     pub guesses: usize,
     rotary: encoder::Rotary,
-    /// One for a short clip, up to `together` for a long one.
+    /// One for a short clip, up to [`TOGETHER`] for a long one.
     pieces: Vec<Piece>,
     logits: Vec<f32>,
+    limit: Option<Limit>,
+}
+
+/// For work in little memory.
+struct Limit {
+    bytes: usize,
+    shelf: Shelf,
+    /// What sound and text took when the shelf was last planned.
+    used: Option<usize>,
 }
 
 /// At most 35 s of sound on its way to text.
@@ -248,11 +258,49 @@ impl<'a> Session<'a> {
             model,
             workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
             share: None,
-            together: TOGETHER,
             guesses: GUESSES,
             rotary: encoder::Rotary::new(&model.config.encoder),
             pieces: Vec::new(),
             logits: Vec::new(),
+            limit: None,
+        }
+    }
+
+    /// From now on works in about `bytes` of memory, counted as a system with a hard limit counts: with the pages of the weights
+    /// file that this process brings into memory. The texts are the same.
+    ///
+    /// Encoder layers are then read from the disk for every piece of sound, one ahead of the arithmetic, and forgotten again. If the
+    /// decoder does not fit either, a part of it is read again for every token, so the time depends on the disk. The model has to be
+    /// a file made by [`Model::pack`]. What another process holds in the system's cache is used from there.
+    pub fn limit_memory(&mut self, bytes: usize) -> Result<()> {
+        let disk = self.model.disk.clone();
+        let disk = disk.ok_or("a limit for the memory needs a file made with --pack")?;
+        self.limit = Some(Limit {
+            bytes,
+            shelf: Shelf::new(disk),
+            used: None,
+        });
+        Ok(())
+    }
+
+    /// How many pieces of a long recording can be written at the same time, with the whole decoder in memory if possible.
+    fn together(&self) -> usize {
+        let Some(limit) = &self.limit else { return TOGETHER };
+        let (decoder, longest) = (&self.model.decoder, encoder::frames(mel::frames(chunk::LONGEST)));
+        let piece = 4 * decoder.space(longest) + Cache::bytes(USUAL, &decoder.size);
+        let left = limit.bytes.saturating_sub(OWN + decoder.weights());
+        (left / piece).clamp(1, TOGETHER)
+    }
+
+    /// Leaves as much of the decoder on the disk as sound and text do not leave room for.
+    fn make_room(&mut self) {
+        let Some(limit) = &mut self.limit else { return };
+        let pieces = self.pieces.iter().map(|p| 4 * p.arena.len() + p.cache.memory());
+        let used = pieces.sum::<usize>() + 4 * self.logits.len();
+        if limit.used != Some(used) {
+            let room = limit.bytes.saturating_sub(OWN + used);
+            self.model.decoder.fit(room, &mut limit.shelf);
+            limit.used = Some(used);
         }
     }
 
@@ -267,7 +315,7 @@ impl<'a> Session<'a> {
         let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
         while at < wav.len {
             let mut count = 0;
-            while at < wav.len && count < self.together.max(1) {
+            while at < wav.len && count < self.together() {
                 at += self.listen(count, wav, at, &prompt)?;
                 let likely = likely.get(tokens.len() + count).cloned();
                 self.pieces[count].guesses = Guesses::new(likely, self.guesses);
@@ -321,9 +369,10 @@ impl<'a> Session<'a> {
         }
         let (input, layers) = (Input::Mel(frames), 0..model.encoder.size.layers);
         let rotary = &mut self.rotary;
+        let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
         model
             .encoder
-            .run(input, layers, self.share, None, rotary, arena, workers, &NEVER);
+            .run(input, layers, self.share, None, rotary, arena, workers, shelf, &NEVER);
 
         // A copy for a moment is a tenth of the decoder's memory. Without it every piece would keep its frames to the end.
         let encoded = arena[..t * width].to_vec();
@@ -354,9 +403,10 @@ impl<'a> Session<'a> {
         fill(&mut arena[model.encoder.features(new)..][..count * model.config.mels]);
         workers[0].lap(Part::Mel);
         let (input, rotary) = (Input::Mel(count), &mut self.rotary);
+        let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
         let whole = model
             .encoder
-            .run(input, layers, None, past, rotary, arena, workers, stop);
+            .run(input, layers, None, past, rotary, arena, workers, shelf, stop);
         if whole {
             Some(&arena[..new * model.config.encoder.width])
         } else {
@@ -378,9 +428,10 @@ impl<'a> Session<'a> {
         let arena = fresh(&mut piece.arena, model.encoder.space(t, 0));
         arena[..x.len()].copy_from_slice(x);
         let (rotary, workers) = (&mut self.rotary, &mut self.workers);
+        let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
         let whole = model
             .encoder
-            .run(Input::Ready(t), layers, None, past, rotary, arena, workers, stop);
+            .run(Input::Ready(t), layers, None, past, rotary, arena, workers, shelf, stop);
         if whole { Some(&arena[..x.len()]) } else { None }
     }
 
@@ -416,9 +467,14 @@ impl<'a> Session<'a> {
     /// Writes the texts of the first `count` pieces. Returns false if it was stopped.
     fn write(&mut self, count: usize, stop: &AtomicBool) -> bool {
         let (config, vocab) = (&self.model.config, self.model.config.vocab);
-        let pieces = &mut self.pieces[..count];
         self.workers[0].start();
+        // The encoder has planned something else since the last text.
+        if let Some(limit) = &mut self.limit {
+            limit.used = None;
+        }
         loop {
+            self.make_room();
+            let pieces = &mut self.pieces[..count];
             pieces.iter_mut().filter(|p| !p.done).for_each(Piece::guess);
             let mut sequences: Vec<Sequence> = pieces
                 .iter_mut()
@@ -439,7 +495,10 @@ impl<'a> Session<'a> {
             }
             let rows: usize = sequences.iter().map(|s| 1 + s.guesses).sum();
             let mut logits = room(&mut self.logits, rows * vocab);
-            self.model.decoder.step(&mut sequences, logits, &mut self.workers[0]);
+            let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
+            self.model
+                .decoder
+                .step(&mut sequences, logits, &mut self.workers[0], shelf);
             self.workers[0].steps[0] += 1;
             for p in pieces.iter_mut().filter(|p| !p.done) {
                 let scores = logits.split_off_mut(..(1 + p.guessed) * vocab);
@@ -460,6 +519,10 @@ mod tests {
 
     /// A small model that writes nonsense, but always the same.
     fn model(format: Format) -> Model {
+        Model::load(&source(format)).unwrap()
+    }
+
+    fn source(format: Format) -> Random {
         let mut source = Random::new();
         source.1 = format;
         let config = &mut source.0;
@@ -473,13 +536,7 @@ mod tests {
             head: 16,
             theta: 1e4,
         };
-        Model {
-            mel: mel::Mel::new(config.mels),
-            encoder: encoder::Encoder::load(&source).unwrap(),
-            decoder: decoder::Decoder::load(&source).unwrap(),
-            tokenizer: tokenizer::Tokenizer::new((0..VOCAB).map(|_| "a"), 5),
-            config: source.0,
-        }
+        source
     }
 
     /// Encoder frames that no encoder has made.
@@ -507,6 +564,57 @@ mod tests {
             text.iter().rev().copied().collect(),
             vec![3; 20],
         ]
+    }
+
+    /// Whatever stays on the disk, frames and texts are those of a model in memory, bit for bit.
+    #[test]
+    fn a_limit_for_the_memory_changes_nothing() {
+        let path = std::env::temp_dir().join(format!("quill-test-{}-limit", std::process::id()));
+        for format in [Format::F32, Format::Q8, Format::Q4] {
+            let mut source = source(format);
+            // Enough rows for several pieces that can be cut.
+            source.0.vocab = 1000;
+            let recorder = Recorder::new(&source, &path).unwrap();
+            Model::load(&recorder).unwrap();
+            recorder.finish().unwrap();
+            let mut model = Model::open(&path, format).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let decoder = model.decoder.weights();
+            for in_place in [true, false] {
+                let disk = model.disk.as_mut().and_then(Arc::get_mut);
+                disk.expect("nobody else has it").in_place = in_place;
+                for threads in [1, 3] {
+                    let mut plain = Session::new(&model, threads);
+                    let mut small = Session::new(&model, threads);
+                    // From nothing up to all of the decoder stays in memory.
+                    let limits = (0..6).map(|i| i * (OWN + shelf::READING + i * decoder / 2));
+                    for limit in limits {
+                        small.limit_memory(limit).unwrap();
+                        for clip in 0..3 {
+                            let count = 100 + 90 * clip;
+                            let mels = Random::numbers(&format!("mel {clip}"), count * 16);
+                            let encode = |session: &mut Session| {
+                                let fill = |to: &mut [f32]| to.copy_from_slice(&mels);
+                                session.encode(count, fill, 0..3, None, &NEVER).unwrap().to_vec()
+                            };
+                            let (want, got) = (encode(&mut plain), encode(&mut small));
+                            assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()));
+                            let write = |session: &mut Session, ahead| {
+                                let guesses = Guesses::new([vec![5; 20]], ahead);
+                                session.answer(want.clone(), PROMPT.to_vec(), guesses, 50, &NEVER).unwrap()
+                            };
+                            for ahead in [0, 7] {
+                                assert_eq!(write(&mut plain, ahead), write(&mut small, ahead), "{format:?}, {limit}");
+                            }
+                        }
+                    }
+                }
+                // The thread that reads ends with its session, and holds the file until then.
+                while model.disk.as_ref().is_some_and(|d| Arc::strong_count(d) > 1) {
+                    std::thread::yield_now();
+                }
+            }
+        }
     }
 
     #[test]

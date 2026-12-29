@@ -1,5 +1,6 @@
 //! Bytes that several matrices can share, either in memory or in a memory-mapped file.
 //! A mapped file is read in place: every process that uses it shares one copy.
+//! [`Disk`] reads parts of the same file past the system's cache, for a process that must not hold all of it.
 use std::fs::File;
 use std::ops::Range;
 use std::sync::Arc;
@@ -15,14 +16,16 @@ pub struct Bytes {
 
 #[derive(Clone)]
 enum Owner {
-    Memory(Arc<Vec<Line>>),
+    Memory(Arc<Vec<Page>>),
     File(Arc<memmap2::Mmap>),
 }
 
-/// One cache line, so that memory of our own is as well aligned as a mapped file.
+/// The unit of memory of our own: as well aligned as a mapped file, and so that a disk can write into it without a copy.
 #[derive(Clone, Copy)]
-#[repr(C, align(64))]
-struct Line([u8; 64]);
+#[repr(C, align(4096))]
+pub struct Page([u8; PAGE]);
+
+const PAGE: usize = 4096;
 
 /// For a program, not a library: from now on every block of 64 KB or more goes straight back to the system when it is freed.
 /// The allocator of Linux (glibc) would raise that limit to the largest block it has seen, and keep the holes: 5 MB for a long
@@ -40,16 +43,98 @@ pub fn return_large_blocks() {
     }
 }
 
+fn pages_as_bytes(pages: &[Page]) -> &[u8] {
+    // SAFETY: a page is 4096 plain bytes without padding, and the length covers exactly the slice.
+    unsafe { std::slice::from_raw_parts(pages.as_ptr().cast::<u8>(), size_of_val(pages)) }
+}
+
+fn pages_as_bytes_mut(pages: &mut [Page]) -> &mut [u8] {
+    // SAFETY: as above, and every bit pattern is a page.
+    unsafe { std::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<u8>(), size_of_val(pages)) }
+}
+
+/// A file that is mapped too, opened a second time to be read piece by piece. On Linux the pieces come straight from the disk and
+/// never enter the system's cache, where they would count as memory of this process and push out what is still needed.
+pub struct Disk {
+    file: File,
+    /// Take what is in memory already from there. Only a test wants something else.
+    pub in_place: bool,
+}
+
+impl Disk {
+    /// `file` once more, so it is the same one even if another has taken its name.
+    pub fn new(file: &File) -> std::io::Result<Disk> {
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+            const O_DIRECT: i32 = if cfg!(target_arch = "x86_64") { 0x4000 } else { 0x10000 };
+            let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+            let direct = File::options().read(true).custom_flags(O_DIRECT).open(path);
+            // Not every file system can do it.
+            if let Ok(direct) = direct {
+                return Ok(Disk {
+                    file: direct,
+                    in_place: true,
+                });
+            }
+        }
+        Ok(Disk {
+            file: file.try_clone()?,
+            in_place: true,
+        })
+    }
+
+    /// Puts the bytes `place` of the file into `buffer`, which is used again and again. Returns where in it they start.
+    #[cfg(unix)]
+    pub fn fill(&self, place: Range<usize>, buffer: &mut Vec<Page>) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::FileExt;
+        // The disk only knows whole pages.
+        let from = place.start / PAGE * PAGE;
+        let need = place.end - from;
+        let count = need.div_ceil(PAGE);
+        if buffer.len() < count {
+            // Not `resize`, which would hold the old and the new one for a moment.
+            *buffer = Vec::new();
+            buffer.reserve_exact(count);
+            buffer.resize(count, Page([0; PAGE]));
+        }
+        let bytes = &mut pages_as_bytes_mut(buffer)[..count * PAGE];
+        let mut got = 0;
+        while got < need {
+            match self.file.read_at(&mut bytes[got..], (from + got) as u64) {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(Error::new(e.kind(), format!("the weights cannot be read: {e}"))),
+            }
+        }
+        Ok(place.start - from)
+    }
+
+    #[cfg(not(unix))]
+    pub fn fill(&self, _: Range<usize>, _: &mut Vec<Page>) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    /// `part` of the mapped file for use right now, and the buffer if it was not needed. What is in memory already, because another
+    /// process holds it, is used in place, and so is everything if reading fails.
+    pub fn bring(&self, part: &Bytes, mut buffer: Vec<Page>) -> (Bytes, Option<Vec<Page>>) {
+        if self.in_place && part.cached() {
+            return (part.clone(), Some(buffer));
+        }
+        match self.fill(part.place(), &mut buffer) {
+            Ok(start) => (Bytes::from_pages(buffer, start..start + part.len()), None),
+            Err(_) => (part.clone(), Some(buffer)),
+        }
+    }
+}
+
 impl Bytes {
     pub fn map(file: &File) -> std::io::Result<Bytes> {
         // SAFETY: the map is read-only. Changing or cutting the file while it is mapped would be undefined behaviour, so
         // files are only ever replaced by renaming a finished one over them, which leaves the mapped one alone.
         let map = unsafe { memmap2::Mmap::map(file)? };
-        // A trial, off by default. A system that cannot do it says so, and nothing changes.
-        #[cfg(target_os = "linux")]
-        if std::env::var_os("QUILL_HUGE").is_some() {
-            let _ = map.advise(memmap2::Advice::HugePage);
-        }
         Ok(Bytes {
             range: 0..map.len(),
             owner: Owner::File(Arc::new(map)),
@@ -57,17 +142,64 @@ impl Bytes {
     }
 
     pub fn from_slice(bytes: &[u8]) -> Bytes {
-        let lines = bytes
-            .chunks(64)
+        let pages = bytes
+            .chunks(PAGE)
             .map(|part| {
-                let mut line = Line([0; 64]);
-                line.0[..part.len()].copy_from_slice(part);
-                line
+                let mut page = Page([0; PAGE]);
+                page.0[..part.len()].copy_from_slice(part);
+                page
             })
             .collect();
+        Bytes::from_pages(pages, 0..bytes.len())
+    }
+
+    fn from_pages(pages: Vec<Page>, range: Range<usize>) -> Bytes {
         Bytes {
-            owner: Owner::Memory(Arc::new(lines)),
-            range: 0..bytes.len(),
+            owner: Owner::Memory(Arc::new(pages)),
+            range,
+        }
+    }
+
+    /// The memory itself, to be used again, if it is not a file and nobody else holds a part of it.
+    pub fn into_pages(self) -> Option<Vec<Page>> {
+        match self.owner {
+            Owner::Memory(pages) => Arc::try_unwrap(pages).ok(),
+            Owner::File(_) => None,
+        }
+    }
+
+    /// The same bytes in `copy`, which holds what `from` holds. These are a part of `from`.
+    pub fn over(&self, from: &Bytes, copy: &Bytes) -> Bytes {
+        let start = self.range.start - from.range.start;
+        copy.part(start..start + self.len()).expect("a part of the original")
+    }
+
+    /// Where they are in their file, or in their memory.
+    pub fn place(&self) -> Range<usize> {
+        self.range.clone()
+    }
+
+    /// Whether all of them are in memory right now, so that using them in place reads nothing from the disk. False if the
+    /// system does not say.
+    pub fn cached(&self) -> bool {
+        match &self.owner {
+            Owner::Memory(_) => true,
+            #[cfg(target_os = "linux")]
+            Owner::File(map) => {
+                unsafe extern "C" {
+                    fn mincore(start: *mut std::ffi::c_void, length: usize, pages: *mut u8) -> i32;
+                }
+                // Pages of the system can be larger than ours. Then too much is asked for, and the last answers stay 1.
+                let first = self.range.start / (64 << 10) * (64 << 10);
+                let length = self.range.end - first;
+                let mut pages = vec![1u8; length.div_ceil(PAGE)];
+                // SAFETY: the range lies inside the map, whose start is on a page and so is `first` with pages of up to 64 KB, and
+                // there is one byte for each page. Nothing but `pages` is written.
+                let failed = unsafe { mincore(map.as_ptr().add(first).cast_mut().cast(), length, pages.as_mut_ptr()) };
+                failed == 0 && pages.iter().all(|p| p & 1 == 1)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Owner::File(_) => false,
         }
     }
 
@@ -119,10 +251,7 @@ impl Bytes {
 
     pub fn as_slice(&self) -> &[u8] {
         let all = match &self.owner {
-            // SAFETY: a line is 64 plain bytes without padding, and the length covers exactly the vector.
-            Owner::Memory(lines) => unsafe {
-                std::slice::from_raw_parts(lines.as_ptr().cast::<u8>(), lines.len() * 64)
-            },
+            Owner::Memory(pages) => pages_as_bytes(pages),
             Owner::File(map) => map,
         };
         &all[self.range.clone()]

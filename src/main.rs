@@ -18,9 +18,8 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --threads 1       threads for the encoder
   --bits 32         32, 8 or 4 bits per weight, for a folder
   --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
-  --small           Linux: the encoder's weights leave this process once they are used, so that less memory counts as resident, which
-                    does not help a computer that is short of memory, because the system drops unused weights by itself
-  --together 4      pieces of a long recording that are written at once: fewer need less memory and more time
+  --memory 64       run in about so many MiB, the weights included: they are read from the disk whenever they are needed, and what
+                    fits stays. The same texts, more time below about 50 (25 s of sound) and with a slow disk. For a file from --pack
   --json            one line of JSON per clip
   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
                     Without clips: serve calls over standard input and output (src/serve.rs)
@@ -40,8 +39,7 @@ struct Options {
     model: PathBuf,
     threads: usize,
     share: Option<f32>,
-    small: bool,
-    together: Option<usize>,
+    memory: Option<usize>,
     format: Format,
     json: bool,
     live: bool,
@@ -62,8 +60,7 @@ fn options() -> Result<Options> {
         model: PathBuf::new(),
         threads: 1,
         share: None,
-        small: false,
-        together: None,
+        memory: None,
         format: Format::F32,
         json: false,
         live: false,
@@ -96,8 +93,7 @@ fn options() -> Result<Options> {
                 }
             }
             "--share" => o.share = Some(value()?.parse()?),
-            "--small" => o.small = true,
-            "--together" => o.together = Some(value()?.parse()?),
+            "--memory" => o.memory = Some(value()?.parse()?),
             "--json" => o.json = true,
             "--live" => o.live = true,
             "--wait" => o.wait = true,
@@ -156,10 +152,7 @@ fn run() -> Result<()> {
         return Model::pack(&o.model, o.format, file);
     }
     let start = Instant::now();
-    let mut model = Model::open(&o.model, o.format)?;
-    if o.small {
-        model.keep_small();
-    }
+    let model = Model::open(&o.model, o.format)?;
     let loaded = start.elapsed().as_secs_f64();
     let mut session = Session::new(&model, if o.trace.is_some() { 1 } else { o.threads });
     if o.profile {
@@ -175,8 +168,8 @@ fn run() -> Result<()> {
         return Err("--share is only for finished clips".into());
     }
     session.share = o.share;
-    if let Some(together) = o.together {
-        session.together = together;
+    if let Some(memory) = o.memory {
+        session.limit_memory(memory << 20)?;
     }
     session.guesses = o.guesses.unwrap_or(session.guesses);
     if o.live && o.clips.is_empty() {

@@ -446,6 +446,71 @@ fn packed_bytes_can_be_used_again() {
     }
 }
 
+/// A matrix in pieces, each used from a copy of its bytes, gives what it gives as a whole.
+#[test]
+fn pieces_of_a_matrix_give_the_same_bits() {
+    let mut rng = Rng(16);
+    let mut s = Scratch::new();
+    for b in others() {
+        for (rows, cols) in [(1000, 256), (96, 128), (50, 256), (193, 128)] {
+            let w = rng.normals(rows * cols, 1.0);
+            for format in [Format::F32, Format::Q8, Format::Q4] {
+                let p = Packed::from_f32_with(b, &w, rows, cols, format);
+                for (n, step) in [(1, 96), (3, 192), (17, 480)] {
+                    let x = nasty_rows(&mut rng, n, cols);
+                    let mut want = vec![0.0; n * rows];
+                    matmul(&p, &x, n, None, &mut want, &mut s);
+                    let mut length = 0;
+                    for start in (0..rows).step_by(step) {
+                        let range = start..(start + step).min(rows);
+                        let piece = p.cut(range.clone()).unwrap();
+                        length += piece.as_bytes().len();
+                        let copy = Bytes::from_slice(piece.as_bytes());
+                        let piece = piece.over(piece.bytes(), &copy);
+                        let mut got = vec![0.0; n * range.len()];
+                        matmul(&piece, &x, n, None, &mut got, &mut s);
+                        let part: Vec<f32> = want
+                            .chunks(rows)
+                            .flat_map(|y| &y[range.clone()])
+                            .copied()
+                            .collect();
+                        same_bits(&got, &part, &format!("{} {format:?} {rows} x {cols}, rows {range:?}", b.name));
+                        let (mut a, mut b) = (vec![0.0; cols], vec![0.0; cols]);
+                        p.row(range.end - 1, &mut a);
+                        piece.row(range.len() - 1, &mut b);
+                        same_bits(&a, &b, "row");
+                    }
+                    assert_eq!(length, p.as_bytes().len(), "pieces leave nothing out");
+                }
+                assert!(p.cut(1..rows).is_none() && p.cut(0..rows.min(97) - 7).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn parts_of_a_file_come_as_they_are() {
+    let path = std::env::temp_dir().join(format!("quill-test-{}-disk", std::process::id()));
+    let all: Vec<u8> = (0..70_001u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    std::fs::write(&path, &all).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let (map, mut disk) = (Bytes::map(&file).unwrap(), Disk::new(&file).unwrap());
+    // Another file takes the name. The first one stays what is read.
+    std::fs::remove_file(&path).unwrap();
+    let mut buffer = Vec::new();
+    for place in [0..1, 0..70_001, 4096..8192, 64..65, 69_999..70_001, 8191..8193, 5000..5000] {
+        disk.in_place = false;
+        let (copy, left) = disk.bring(&map.part(place.clone()).unwrap(), buffer);
+        assert!(copy.as_slice() == &all[place.clone()] && left.is_none(), "{place:?}");
+        buffer = copy.into_pages().expect("a copy, and nobody else has it");
+        disk.in_place = true;
+        let (same, left) = disk.bring(&map.part(place.clone()).unwrap(), buffer);
+        assert!(same.as_slice() == &all[place.clone()], "{place:?}");
+        buffer = left.or_else(|| same.into_pages()).unwrap();
+    }
+    assert!(disk.fill(70_000..70_002, &mut buffer).is_err(), "behind the end");
+}
+
 #[test]
 fn gemm_matches_scalar_bit_for_bit() {
     let mut rng = Rng(7);

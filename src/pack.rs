@@ -3,7 +3,7 @@
 //! file with the same container, which is made once for all CPUs and turned into a packed one with `quill --pack`.
 use crate::Result;
 use crate::config::Config;
-use crate::kernels::{self, Bytes, Format, Packed};
+use crate::kernels::{self, Bytes, Disk, Format, Packed};
 use crate::tokenizer::Tokenizer;
 use crate::weights::Source;
 use serde_json::{Map, Value, json};
@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"QUILL\0\0\x01";
 const ALIGN: u64 = 64;
@@ -23,6 +24,7 @@ pub struct ModelFile {
     portable: bool,
     index: Value,
     data: Bytes,
+    disk: Arc<Disk>,
 }
 
 impl ModelFile {
@@ -33,7 +35,8 @@ impl ModelFile {
     }
 
     pub fn open(path: &Path) -> Result<ModelFile> {
-        let data = Bytes::map(&File::open(path)?)?;
+        let file = File::open(path)?;
+        let data = Bytes::map(&file)?;
         let bytes = data.as_slice();
         if bytes.get(..8) != Some(MAGIC) {
             return Err("not a quill file".into());
@@ -56,7 +59,13 @@ impl ModelFile {
             portable,
             index,
             data,
+            disk: Arc::new(Disk::new(&file)?),
         })
+    }
+
+    /// The file for reading parts of it, if they can be used as they are.
+    pub fn disk(&self) -> Option<Arc<Disk>> {
+        (!self.portable).then(|| self.disk.clone())
     }
 
     fn bytes(&self, name: &str, kind: &str) -> Result<(Bytes, &Value)> {
