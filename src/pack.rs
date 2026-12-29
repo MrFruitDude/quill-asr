@@ -141,14 +141,7 @@ impl Source for ModelFile {
     fn tokenizer(&self) -> Result<Tokenizer> {
         let special = self.index["special"].as_u64().ok_or("no number of special tokens")? as usize;
         let (text, ends) = (self.bytes("vocab.text", "bytes")?.0, self.bytes("vocab.ends", "u32")?.0);
-        let text = std::str::from_utf8(text.as_slice())?;
-        let ends = ends
-            .as_slice()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| u32::from_le_bytes(b));
-        Tokenizer::from_parts(text.to_owned(), ends.collect(), special)
+        Tokenizer::from_parts(text, ends, special)
     }
 
     fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed> {
@@ -239,9 +232,8 @@ impl<S: Source> Source for Recorder<'_, S> {
 
     fn tokenizer(&self) -> Result<Tokenizer> {
         let tokenizer = self.source.tokenizer()?;
-        let ends: Vec<u8> = tokenizer.ends().iter().flat_map(|e| e.to_le_bytes()).collect();
-        self.put("vocab.text", tokenizer.text().as_bytes(), json!({"type": "bytes"}))?;
-        self.put("vocab.ends", &ends, json!({"type": "u32"}))?;
+        self.put("vocab.text", tokenizer.text().as_slice(), json!({"type": "bytes"}))?;
+        self.put("vocab.ends", tokenizer.ends().as_slice(), json!({"type": "u32"}))?;
         self.special.replace(tokenizer.special());
         Ok(tokenizer)
     }
