@@ -1,0 +1,71 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [
+  "tests",
+  "tokens",
+  "speed",
+  "kernels"
+ ],
+ "copies": 6,
+ "rounds": 14,
+ "kernel_filter": "Q4 768->4608 n=6,Q4 768->4608 n=32,Q4 2304->768 n=32,Q4 1024->6144 n=1,Q4 3072->1024 n=1,Q4 1024->16384 n=1",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni",
+    "QUILL_TRY_PAIRS": "0",
+    "QUILL_TRY_FAR": "4096"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni",
+    "QUILL_TRY_PAIRS": "0",
+    "QUILL_TRY_FAR": "16384"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v3",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni",
+    "QUILL_TRY_PAIRS": "1",
+    "QUILL_TRY_FAR": "4096"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v4",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni",
+    "QUILL_TRY_PAIRS": "1",
+    "QUILL_TRY_FAR": "16384"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v5",
+   "env": {
+    "QUILL_KERNELS": "avx512-amx",
+    "QUILL_TRY_FAR": "16384"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v6",
+   "env": {
+    "QUILL_KERNELS": "avx2"
+   },
+   "patch": "p1.patch"
+  }
+ ]
+}

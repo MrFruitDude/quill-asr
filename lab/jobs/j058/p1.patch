@@ -1,0 +1,2851 @@
+diff --git a/README.md b/README.md
+index 3bfd9dc..0bf6181 100644
+--- a/README.md
++++ b/README.md
+@@ -63,7 +63,7 @@ Run `quill --help` for all of them.
+ 
+ - **Weights** are stored with 4 or 8 bits and unpacked inside the inner loops. Inputs are rounded to 8 bits, with one scale for every 128 values, because some of them are far larger than the rest.
+ - **The packed file** is mapped into memory and used in place. Nothing is converted at the start. [FORMAT.md](FORMAT.md) describes it.
+-- **Live calls.** The model was trained on whole recordings. The lower half of its encoder runs while somebody speaks, in steps of about two seconds. When the speaker pauses, the upper half and the decoder run over the whole turn and write the final text. No training was needed.
++- **Live calls.** The model was trained on whole recordings. The lower half of its encoder runs while somebody speaks, in steps of about two seconds. When the speaker pauses, the upper half and the decoder run over the whole turn and write the final text. No training was needed. Every text is close to the one before it, so the decoder checks several tokens of that one in a single step. The words are exactly those it would write one by one.
+ 
+ ## Tests
+ 
+diff --git a/src/decoder.rs b/src/decoder.rs
+index fdf54ad..4b82b4c 100644
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -49,7 +49,8 @@ pub struct Cache {
+     /// Per layer and key head: `capacity` rows of `head`.
+     values: Vec<f32>,
+     rotary: Rotary,
+-    /// How much the newest token looked at every encoder frame.
++    /// How much the newest tokens looked at every encoder frame: one row for the last one that was certain, and one for every
++    /// guess after it.
+     look: Vec<f32>,
+     /// The latest encoder frame that a token looked at most.
+     farthest: usize,
+@@ -77,6 +78,16 @@ impl Cache {
+         (self.length, self.farthest) = (0, 0);
+     }
+ 
++    /// Ends a step: only the first `right` of its guesses were right. What is remembered of the others lies behind the end, and
++    /// the next tokens write over it.
++    pub fn accept(&mut self, right: usize, frames: usize) {
++        self.length += right;
++        for look in self.look.chunks_exact(frames.max(1)).take(1 + right) {
++            self.farthest = self.farthest.max(largest(look));
++        }
++        self.look.clear();
++    }
++
+     fn reserve(&mut self, tokens: usize, size: &Stack) {
+         self.rotary.reserve(tokens);
+         if tokens <= self.capacity {
+@@ -103,6 +114,8 @@ impl Cache {
+ pub struct Sequence<'a> {
+     /// Tokens the decoder has not seen yet.
+     pub tokens: &'a [u32],
++    /// How many of them, at the end, are only guesses. At least one is not.
++    pub guesses: usize,
+     /// What [`Decoder::begin`] wrote for its clip.
+     pub memory: &'a [f32],
+     /// Its encoder frames.
+@@ -170,7 +183,8 @@ impl Decoder {
+         );
+     }
+ 
+-    /// Adds the new tokens of every sequence and writes what may follow, `vocab` scores per sequence.
++    /// Adds the new tokens of every sequence and writes what may follow: `vocab` scores for the last token that is certain, and as
++    /// many for every guess after it. [`Cache::accept`] has to be called before the next step.
+     ///
+     /// A step is limited by reading the weights from memory. Several sequences in one step read them once, and as no row of a
+     /// product depends on the other rows, each gets the same scores as alone.
+@@ -198,17 +212,16 @@ impl Decoder {
+             }
+         }
+ 
+-        // Only the last token of each sequence says something new.
+-        let count = sequences.len();
++        // Only the last token of each sequence says something new, and the guesses after it.
++        let count: usize = sequences.iter().map(|s| 1 + s.guesses).sum();
+         let (last, h) = room(&mut w.space, 2 * count * width).split_at_mut(count * width);
+-        let mut end = 0;
+-        for (s, last) in sequences.iter_mut().zip(last.chunks_exact_mut(width)) {
++        let (mut end, mut free) = (0, &mut last[..]);
++        for s in sequences.iter_mut() {
+             end += s.tokens.len();
+-            last.copy_from_slice(&x[(end - 1) * width..end * width]);
+-            s.cache.length += s.tokens.len();
+-            let look = &mut s.cache.look;
+-            s.cache.farthest = s.cache.farthest.max(largest(look));
+-            look.clear();
++            let from = &x[(end - 1 - s.guesses) * width..end * width];
++            let to = free.split_off_mut(..from.len()).expect("one row for each");
++            to.copy_from_slice(from);
++            s.cache.length += s.tokens.len() - s.guesses;
+         }
+         kernels::rms_norm(last, self.norm.as_f32(), self.eps, h);
+         kernels::matmul(&self.output, h, count, None, logits, &mut w.scratch);
+@@ -323,7 +336,7 @@ impl Decoder {
+             let (n, t) = (s.tokens.len(), s.frames);
+             let size = kernels::attention_len(t, head);
+             let memory = &s.memory[i * self.size.heads * size..];
+-            s.cache.look.resize(t, 0.);
++            s.cache.look.resize((1 + s.guesses) * t, 0.);
+             for (at, packed) in (0..heads).step_by(head).zip(memory.chunks_exact(size)) {
+                 let seen = looking.then_some(&mut s.cache.look[..]);
+                 let q = &mut q[row * heads + at..];
+diff --git a/src/encoder.rs b/src/encoder.rs
+index f0f1ef1..8195610 100644
+--- a/src/encoder.rs
++++ b/src/encoder.rs
+@@ -853,16 +853,16 @@ fn around(r: usize, length: usize) -> Range<usize> {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
+     use super::*;
+     use crate::kernels::Format;
+     use crate::tokenizer::Tokenizer;
+ 
+     /// A small network with random weights.
+-    struct Random(Config);
++    pub(crate) struct Random(pub Config, pub Format);
+ 
+     impl Random {
+-        fn new() -> Random {
++        pub(crate) fn new() -> Random {
+             let size = Stack {
+                 layers: 3,
+                 width: 16,
+@@ -872,7 +872,7 @@ mod tests {
+                 head: 8,
+                 theta: 1e4,
+             };
+-            Random(Config {
++            let config = Config {
+                 mels: 16,
+                 sub_channels: 4,
+                 encoder: size.clone(),
+@@ -881,10 +881,11 @@ mod tests {
+                 end_token: 3,
+                 max_tokens: 16,
+                 eps: 1e-9,
+-            })
++            };
++            Random(config, Format::F32)
+         }
+ 
+-        fn numbers(name: &str, count: usize) -> Vec<f32> {
++        pub(crate) fn numbers(name: &str, count: usize) -> Vec<f32> {
+             let mut seed = name
+                 .bytes()
+                 .fold(7u32, |s, b| s.wrapping_mul(31).wrapping_add(b.into()));
+@@ -911,7 +912,7 @@ mod tests {
+ 
+         fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed> {
+             let w = Random::numbers(name, rows * cols);
+-            Ok(Packed::from_f32(&w, rows, cols, Format::F32))
++            Ok(Packed::from_f32(&w, rows, cols, self.1))
+         }
+ 
+         fn vector(&self, name: &str, len: usize) -> Result<Bytes> {
+diff --git a/src/guess.rs b/src/guess.rs
+new file mode 100644
+index 0000000..528cb9c
+--- /dev/null
++++ b/src/guess.rs
+@@ -0,0 +1,130 @@
++//! Guesses for the next tokens.
++//!
++//! A decoder step reads all its weights from memory, whether for one token or for ten. So whoever knows roughly what the text
++//! will be hands over several tokens at once. The step then says for each of them what should follow, and those that agree are
++//! kept. A row of a product never depends on the other rows, so the text is the one that single steps would have given, however
++//! bad the guesses are. Bad ones only cost time.
++
++/// How far from the expected place a token is looked for.
++const NEAR: usize = 4;
++
++/// Texts that are probably close to the one being written, the best one first.
++#[derive(Default)]
++pub struct Guesses {
++    texts: Vec<Likely>,
++    /// Tokens to guess at once: `most` while they are right, fewer after a mistake.
++    reach: usize,
++    most: usize,
++}
++
++struct Likely {
++    tokens: Vec<u32>,
++    /// Where the text being written should go on.
++    at: usize,
++    /// The last token written stands right before that place.
++    sure: bool,
++}
++
++impl Guesses {
++    /// At most `most` tokens at once. 0 for no guesses at all.
++    pub fn new(texts: impl IntoIterator<Item = Vec<u32>>, most: usize) -> Guesses {
++        let likely = |tokens| Likely {
++            tokens,
++            at: 0,
++            sure: true,
++        };
++        Guesses {
++            texts: texts.into_iter().filter(|t| !t.is_empty()).map(likely).collect(),
++            reach: most,
++            most,
++        }
++    }
++
++    /// These tokens were written.
++    pub fn see(&mut self, tokens: &[u32]) {
++        for text in &mut self.texts {
++            tokens.iter().for_each(|&t| text.see(t));
++        }
++    }
++
++    /// What may come next, up to `room` tokens.
++    pub fn next(&self, room: usize) -> &[u32] {
++        let Some(text) = self.texts.iter().find(|t| t.sure && t.at < t.tokens.len()) else {
++            return &[];
++        };
++        let rest = &text.tokens[text.at..];
++        &rest[..rest.len().min(self.reach).min(room)]
++    }
++
++    /// Of `guessed` tokens the first `right` ones were right.
++    pub fn learn(&mut self, guessed: usize, right: usize) {
++        if guessed > 0 {
++            self.reach = match right == guessed {
++                true => 2 * self.reach,
++                false => right / 2 + 1,
++            };
++            self.reach = self.reach.min(self.most);
++        }
++    }
++}
++
++impl Likely {
++    fn see(&mut self, token: u32) {
++        let here = |at: usize| self.tokens.get(at) == Some(&token);
++        // A word more or a word less, and the texts go on together.
++        let near = (0..=NEAR).flat_map(|d| [Some(self.at + d), self.at.checked_sub(d)]);
++        let found = near.flatten().find(|&at| here(at));
++        self.sure = found.is_some();
++        self.at = found.unwrap_or(self.at).saturating_add(1).min(self.tokens.len());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_text_is_followed_over_small_differences() {
++        let mut g = Guesses::new([vec![1, 2, 3, 4, 5, 6, 7, 8]], 3);
++        assert_eq!(g.next(9), [1, 2, 3]);
++        assert_eq!(g.next(2), [1, 2]);
++        g.see(&[1, 2]);
++        assert_eq!(g.next(9), [3, 4, 5]);
++        // Another token instead of 3: nobody knows how it goes on, until 4 comes.
++        g.see(&[30]);
++        assert!(g.next(9).is_empty());
++        g.see(&[4]);
++        assert_eq!(g.next(9), [5, 6, 7]);
++        // One token more than expected.
++        g.see(&[50, 5]);
++        assert_eq!(g.next(9), [6, 7, 8]);
++        // One less.
++        g.see(&[7]);
++        assert_eq!(g.next(9), [8]);
++        g.see(&[8, 9, 10]);
++        assert!(g.next(9).is_empty());
++    }
++
++    #[test]
++    fn the_second_text_helps_where_the_first_one_ends() {
++        let mut g = Guesses::new([vec![], vec![1, 2, 9], vec![1, 2, 3, 4]], 8);
++        g.see(&[1]);
++        assert_eq!(g.next(8), [2, 9]);
++        g.see(&[2, 3]);
++        assert_eq!(g.next(8), [4]);
++    }
++
++    #[test]
++    fn mistakes_make_guesses_short() {
++        let mut g = Guesses::new([vec![1; 100]], 8);
++        g.learn(8, 3);
++        assert_eq!(g.next(100).len(), 2);
++        g.learn(2, 0);
++        assert_eq!(g.next(100).len(), 1);
++        for want in [2, 4, 8, 8] {
++            g.learn(1, 1);
++            assert_eq!(g.next(100).len(), want);
++        }
++        assert!(Guesses::new([vec![1; 100]], 0).next(100).is_empty());
++    }
++}
+diff --git a/src/kernels/avx2.rs b/src/kernels/avx2.rs
+index 6e2c23c..9d1a42d 100644
+--- a/src/kernels/avx2.rs
++++ b/src/kernels/avx2.rs
+@@ -1692,10 +1692,11 @@ unsafe fn attention(
+                 attention_weights(std::slice::from_raw_parts_mut(scores.add(r * frames), t));
+             }
+             let last = std::slice::from_raw_parts(scores.add((m - 1) * frames), t);
+-            if first + m == n
+-                && let Some(seen) = &mut seen
+-            {
+-                add_scaled(seen, last, 1.0);
++            if let Some(seen) = &mut seen {
++                let (to, from) = last_rows(seen.len(), m * t, (n - first - m) * t);
++                for (r, seen) in (from.start / t..m).zip(seen[to].chunks_exact_mut(t)) {
++                    add_scaled(seen, std::slice::from_raw_parts(scores.add(r * frames), t), 1.0);
++                }
+             }
+             let mut count = 0;
+             if m == 1 {
+diff --git a/src/kernels/mod.rs b/src/kernels/mod.rs
+index 1a06c78..17c7e65 100644
+--- a/src/kernels/mod.rs
++++ b/src/kernels/mod.rs
+@@ -42,6 +42,7 @@ pub mod neon;
+ mod tests;
+ 
+ use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
++use std::ops::Range;
+ use std::ptr::NonNull;
+ use std::sync::OnceLock;
+ 
+@@ -696,7 +697,8 @@ pub fn attention_pack(
+ }
+ 
+ /// q = softmax(q * k^T) * v for n rows, in place. A row does not depend on the other rows of the call.
+-/// `seen` (t values) gets the softmax weights of the last row added. No rows change nothing; with t = 0 the result is zero.
++/// `seen` (t values for each of the last rows, one row or more) gets their softmax weights added. No rows change nothing; with
++/// t = 0 the result is zero.
+ /// Backends agree within a few units in the last place of the softmax, not bit for bit.
+ #[allow(clippy::too_many_arguments)]
+ pub fn attention(
+@@ -760,8 +762,9 @@ impl Backend {
+             "packed is not attention_len long"
+         );
+         assert!(
+-            seen.as_ref().is_none_or(|s| s.len() == t),
+-            "seen is not one value per frame"
++            seen.as_ref()
++                .is_none_or(|s| s.len() <= n.max(1) * t && (t == 0 || s.len().is_multiple_of(t))),
++            "seen is not one value per frame for some of the rows"
+         );
+         if n > 0 {
+             assert!(
+@@ -773,9 +776,17 @@ impl Backend {
+     }
+ }
+ 
++/// `seen` holds the last rows of all scores, and `scores` a block of them that `after` more follow (all counted in values). Where
++/// the block goes in `seen`, and which part of it. Both are empty if the block comes too early.
++pub(crate) fn last_rows(seen: usize, scores: usize, after: usize) -> (Range<usize>, Range<usize>) {
++    let end = seen.saturating_sub(after);
++    let len = end.min(scores);
++    (end - len..end, scores - len..scores)
++}
++
+ /// Attention made of a backend's own product and softmax: turned keys, then the values.
+ pub(crate) mod portable {
+-    use super::{Backend, Scratch};
++    use super::{Backend, Scratch, last_rows};
+ 
+     const BLOCK: usize = 32;
+ 
+@@ -819,10 +830,9 @@ pub(crate) mod portable {
+             let (q, scores) = (&mut q[first * q_stride..], &mut scores[..m * t]);
+             backend.gemm_f32(m, t, head, q, q_stride, keys, t, scores, t, s);
+             backend.softmax_rows(scores, t);
+-            if first + m == n
+-                && let Some(seen) = &mut seen
+-            {
+-                backend.add_scaled(seen, &scores[(m - 1) * t..], 1.0);
++            if let Some(seen) = &mut seen {
++                let (to, from) = last_rows(seen.len(), scores.len(), (n - first - m) * t);
++                backend.add_scaled(&mut seen[to], &scores[from], 1.0);
+             }
+             backend.gemm_f32(m, head, t, scores, t, values, head, q, q_stride, s);
+         }
+diff --git a/src/kernels/neon.rs b/src/kernels/neon.rs
+index 8817c03..aee882c 100644
+--- a/src/kernels/neon.rs
++++ b/src/kernels/neon.rs
+@@ -18,7 +18,7 @@
+ //! Everything inside a block of inputs is integer, as the module text asks, so results equal `scalar`'s.
+ #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+ 
+-use super::{Backend, Format, Packed, Quantized, Scratch, X_BLOCK, w_group};
++use super::{Backend, Format, Packed, Quantized, Scratch, X_BLOCK, last_rows, w_group};
+ use std::arch::aarch64::*;
+ use std::arch::is_aarch64_feature_detected;
+ use std::sync::OnceLock;
+@@ -1347,10 +1347,9 @@ fn attention_as(
+             panels_f32(values, m, head, t, scores, t, None, q, q_stride);
+         }
+         row += m;
+-        if row == n
+-            && let Some(seen) = &mut seen
+-        {
+-            add_scaled(seen, &scores[(m - 1) * t..], 1.);
++        if let Some(seen) = &mut seen {
++            let (to, from) = last_rows(seen.len(), scores.len(), (n - row) * t);
++            add_scaled(&mut seen[to], &scores[from], 1.);
+         }
+     }
+     buffers.scores = scores;
+diff --git a/src/kernels/tests.rs b/src/kernels/tests.rs
+index 551f54d..44b683a 100644
+--- a/src/kernels/tests.rs
++++ b/src/kernels/tests.rs
+@@ -674,19 +674,22 @@ fn attention_matches_its_definition() {
+             let mut packed = vec![f32::NAN; (b.attention_len)(t, head)];
+             b.attention_pack(&k, sk, &v, sv, t, head, &mut packed);
+ 
+-            let (mut q, mut seen) = (start.clone(), vec![1.0; t]);
++            // The weights of the last row, of a few, or of all.
++            let rows = [1, 1 + rng.below(12), n][case % 3].clamp(1, n.max(1));
++            let (mut q, mut seen) = (start.clone(), vec![1.0; rows * t]);
+             b.attention(&packed, t, head, &mut q, sq, n, Some(&mut seen), &mut s);
+             let what = format!("{} t={t} head={head} n={n}", b.name);
+             let limit = attention_limit(b, head);
+             let worst = &mut worst[usize::from(limit > 1e-3)];
+-            let mut last = vec![0.0f64; t];
++            let mut weights = vec![0.0f64; rows.saturating_sub(n) * t];
+             for (q, start) in q.chunks(sq).zip(start.chunks(sq)) {
+                 let scores: Vec<f64> = (0..t)
+                     .map(|i| (0..head).map(|d| start[d] as f64 * k[i * sk + d] as f64).sum())
+                     .collect();
+                 let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                 let sum: f64 = scores.iter().map(|x| (x - top).exp()).sum();
+-                last = scores.iter().map(|x| (x - top).exp() / sum).collect();
++                weights.extend(scores.iter().map(|x| (x - top).exp() / sum));
++                let last = &weights[weights.len() - t..];
+                 for d in 0..head {
+                     let want: f64 = (0..t).map(|i| last[i] * v[i * sv + d] as f64).sum();
+                     let error = (q[d] as f64 - want).abs();
+@@ -695,7 +698,7 @@ fn attention_matches_its_definition() {
+                 }
+                 assert_eq!(q[head..], start[head..], "{what}: wrote beside the head");
+             }
+-            for (got, want) in seen.iter().zip(&last) {
++            for (got, want) in seen.iter().zip(&weights[weights.len() - seen.len()..]) {
+                 assert!(
+                     (*got as f64 - 1.0 - want).abs() < limit,
+                     "{what}: seen {got}, not 1 + {want}"
+diff --git a/src/lib.rs b/src/lib.rs
+index be3a02f..99a45b6 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -6,6 +6,7 @@ mod chunk;
+ pub mod config;
+ mod decoder;
+ mod encoder;
++mod guess;
+ #[allow(unsafe_code)]
+ pub mod kernels;
+ pub mod live;
+@@ -22,6 +23,7 @@ use audio::Wav;
+ use config::Config;
+ use decoder::{Cache, Sequence, largest};
+ use encoder::{Input, Past};
++use guess::Guesses;
+ use kernels::Format;
+ use pack::{ModelFile, Recorder};
+ use std::ops::Range;
+@@ -134,6 +136,8 @@ static NEVER: AtomicBool = AtomicBool::new(false);
+ 
+ /// How many pieces of a long recording are written at the same time.
+ const TOGETHER: usize = 4;
++/// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.
++const GUESSES: usize = 7;
+ 
+ /// The working memory for one clip at a time. Keep it for the next clip.
+ pub struct Session<'a> {
+@@ -141,6 +145,9 @@ pub struct Session<'a> {
+     pub workers: Vec<Worker>,
+     /// Finished clips: neighbouring frames at least this similar (cosine) share their feed-forward in the encoder.
+     pub share: Option<f32>,
++    /// Where something close to the text is known, at most this many tokens of it are checked in one step. 0 for one token after
++    /// the other. The texts are the same with any number.
++    pub guesses: usize,
+     rotary: encoder::Rotary,
+     /// One for a short clip, up to [`TOGETHER`] for a long one.
+     pieces: Vec<Piece>,
+@@ -157,7 +164,10 @@ struct Piece {
+     memory: Range<usize>,
+     frames: usize,
+     cache: Cache,
++    /// While a step runs, the last `guessed` of them are only guesses.
+     tokens: Vec<u32>,
++    guessed: usize,
++    guesses: Guesses,
+     /// Tokens the decoder has seen.
+     seen: usize,
+     done: bool,
+@@ -175,6 +185,8 @@ impl Piece {
+                 frames: 0,
+                 cache: Cache::new(&model.config.decoder),
+                 tokens: Vec::new(),
++                guessed: 0,
++                guesses: Guesses::default(),
+                 seen: 0,
+                 done: true,
+                 limit: 0,
+@@ -182,9 +194,40 @@ impl Piece {
+         }
+         let piece = &mut pieces[i];
+         (piece.seen, piece.done, piece.limit) = (0, true, model.config.max_tokens);
++        (piece.guesses, piece.guessed) = (Guesses::default(), 0);
+         piece.cache.clear();
+         piece
+     }
++
++    /// Puts guesses behind the text. The last token that is allowed needs none after it.
++    fn guess(&mut self) {
++        let room = self.limit.saturating_sub(self.tokens.len() + 1);
++        let guesses = self.guesses.next(room);
++        self.guessed = guesses.len();
++        self.tokens.extend_from_slice(guesses);
++    }
++
++    /// Goes through the scores after the last certain token and after every guess, up to the first guess that is wrong. Returns
++    /// how many tokens that gave.
++    fn check(&mut self, scores: &[f32], vocab: usize, end: u32) -> usize {
++        let known = self.tokens.len() - self.guessed;
++        let mut right = 0;
++        for scores in scores.chunks_exact(vocab) {
++            let (next, at) = (largest(scores) as u32, known + right);
++            self.done = next == end || at + 1 >= self.limit;
++            if self.done || self.tokens.get(at) != Some(&next) {
++                self.tokens.truncate(at);
++                self.tokens.push(next);
++                break;
++            }
++            right += 1;
++        }
++        self.cache.accept(right, self.frames);
++        self.guesses.learn(self.guessed, right);
++        self.guesses.see(&self.tokens[known..]);
++        (self.seen, self.guessed) = (known + right, 0);
++        right + 1
++    }
+ }
+ 
+ impl<'a> Session<'a> {
+@@ -193,6 +236,7 @@ impl<'a> Session<'a> {
+             model,
+             workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
+             share: None,
++            guesses: GUESSES,
+             rotary: encoder::Rotary::new(&model.config.encoder),
+             pieces: Vec::new(),
+             logits: Vec::new(),
+@@ -200,12 +244,20 @@ impl<'a> Session<'a> {
+     }
+ 
+     pub fn transcribe(&mut self, wav: &mut Wav, request: &Request) -> Result<Transcript> {
++        self.transcribe_like(wav, request, &[])
++    }
++
++    /// The same text in less time, if `likely` is close to it: for every piece the tokens after the prompt, from another run or
++    /// from anywhere else. Pieces without any are written as always.
++    pub fn transcribe_like(&mut self, wav: &mut Wav, request: &Request, likely: &[Vec<u32>]) -> Result<Transcript> {
+         let prompt = self.model.prompt(request)?;
+         let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
+         while at < wav.len {
+             let mut count = 0;
+             while at < wav.len && count < TOGETHER {
+                 at += self.listen(count, wav, at, &prompt)?;
++                let likely = likely.get(tokens.len() + count).cloned();
++                self.pieces[count].guesses = Guesses::new(likely, self.guesses);
+                 count += 1;
+             }
+             self.write(count, &NEVER);
+@@ -320,11 +372,13 @@ impl<'a> Session<'a> {
+     }
+ 
+     /// Goes on writing after `tokens` about encoder frames, which may come in several parts. Returns all tokens and the latest
+-    /// frame that one of the new ones looked at most, or nothing if it was stopped. It writes at most `most` new ones.
++    /// frame that one of the new ones looked at most, or nothing if it was stopped. It writes at most `most` new ones. The
++    /// guesses have seen what there is of the text.
+     fn answer(
+         &mut self,
+         encoded: &[&[f32]],
+         tokens: Vec<u32>,
++        guesses: Guesses,
+         most: usize,
+         stop: &AtomicBool,
+     ) -> Option<(Vec<u32>, usize)> {
+@@ -332,6 +386,7 @@ impl<'a> Session<'a> {
+         let piece = Piece::fresh(&mut self.pieces, 0, model);
+         let known: usize = encoded.iter().map(|x| x.len()).sum();
+         piece.frames = known / model.config.encoder.width;
++        piece.guesses = guesses;
+         let size = model.decoder.space(piece.frames);
+         let (x, memory) = room(&mut piece.arena, known + size).split_at_mut(known);
+         let mut at = 0;
+@@ -356,11 +411,13 @@ impl<'a> Session<'a> {
+         let pieces = &mut self.pieces[..count];
+         self.workers[0].start();
+         loop {
++            pieces.iter_mut().filter(|p| !p.done).for_each(Piece::guess);
+             let mut sequences: Vec<Sequence> = pieces
+                 .iter_mut()
+                 .filter(|p| !p.done)
+                 .map(|p| Sequence {
+                     tokens: &p.tokens[p.seen..],
++                    guesses: p.guessed,
+                     memory: &p.arena[p.memory.clone()],
+                     frames: p.frames,
+                     cache: &mut p.cache,
+@@ -372,14 +429,138 @@ impl<'a> Session<'a> {
+             if stop.load(Ordering::Relaxed) {
+                 return false;
+             }
+-            let logits = room(&mut self.logits, sequences.len() * vocab);
++            let rows: usize = sequences.iter().map(|s| 1 + s.guesses).sum();
++            let mut logits = room(&mut self.logits, rows * vocab);
+             self.model.decoder.step(&mut sequences, logits, &mut self.workers[0]);
+-            for (p, logits) in pieces.iter_mut().filter(|p| !p.done).zip(logits.chunks_exact(vocab)) {
+-                p.seen = p.tokens.len();
+-                let next = largest(logits) as u32;
+-                p.tokens.push(next);
+-                p.done = next == config.end_token || p.tokens.len() >= p.limit;
++            self.workers[0].steps[0] += 1;
++            for p in pieces.iter_mut().filter(|p| !p.done) {
++                let scores = logits.split_off_mut(..(1 + p.guessed) * vocab);
++                let written = p.check(scores.expect("rows for each"), vocab, config.end_token);
++                self.workers[0].steps[1] += written;
+             }
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::encoder::tests::Random;
++
++    const VOCAB: usize = 40;
++    const PROMPT: [u32; 3] = [5, 6, 7];
++
++    /// A small model that writes nonsense, but always the same.
++    fn model(format: Format) -> Model {
++        let mut source = Random::new();
++        source.1 = format;
++        let config = &mut source.0;
++        (config.vocab, config.max_tokens) = (VOCAB, 48);
++        config.decoder = config::Stack {
++            layers: 3,
++            width: 32,
++            inner: 48,
++            heads: 4,
++            kv_heads: 2,
++            head: 16,
++            theta: 1e4,
++        };
++        Model {
++            mel: mel::Mel::new(config.mels),
++            encoder: encoder::Encoder::load(&source).unwrap(),
++            decoder: decoder::Decoder::load(&source).unwrap(),
++            tokenizer: tokenizer::Tokenizer::new((0..VOCAB).map(|_| "a"), 5),
++            config: source.0,
++        }
++    }
++
++    /// Encoder frames that no encoder has made.
++    fn frames(clip: usize) -> Vec<f32> {
++        Random::numbers(&format!("clip {clip}"), (9 + 5 * clip) * 16)
++    }
++
++    /// Texts that are more or less like `text`, down to not at all.
++    fn likely(text: &[u32]) -> Vec<Vec<u32>> {
++        let other = |t: u32| (t + 1) % VOCAB as u32;
++        let every = |n: usize, f: &dyn Fn(u32) -> Vec<u32>| -> Vec<u32> {
++            let change = |(i, &t)| if i % n == n - 1 { f(t) } else { vec![t] };
++            text.iter().enumerate().flat_map(change).collect()
++        };
++        vec![
++            text.to_vec(),
++            text[..text.len() / 2].to_vec(),
++            [text, &[9; 30]].concat(),
++            [text, text].concat(),
++            every(5, &|t| vec![other(t)]),
++            every(4, &|_| vec![]),
++            every(6, &|t| vec![t, t]),
++            every(3, &|_| vec![3]),
++            every(1, &|t| vec![other(t)]),
++            text.iter().rev().copied().collect(),
++            vec![3; 20],
++        ]
++    }
++
++    #[test]
++    fn guesses_never_change_a_text() {
++        let mut lengths = Vec::new();
++        for format in [Format::F32, Format::Q8, Format::Q4] {
++            let model = model(format);
++            let mut session = Session::new(&model, 1);
++            for clip in 0..12 {
++                let encoded = frames(clip);
++                for most in [usize::MAX, 1, 2, 9] {
++                    let mut answer = |guesses| {
++                        session.workers[0].steps = [0; 2];
++                        let answer = session.answer(&[&encoded], PROMPT.to_vec(), guesses, most, &NEVER);
++                        (answer.unwrap(), session.workers[0].steps)
++                    };
++                    let (want, [steps, written]) = answer(Guesses::default());
++                    let text = &want.0[PROMPT.len()..];
++                    assert!(steps == written && written == text.len());
++                    lengths.push(text.len());
++                    for (i, likely) in likely(text).into_iter().enumerate() {
++                        for ahead in [0, 1, 3, 7, 60] {
++                            let (got, [steps, written]) = answer(Guesses::new([likely.clone()], ahead));
++                            let what = format!("{format:?}, clip {clip}, at most {most}, guess {i}, {ahead} ahead");
++                            assert_eq!(got, want, "{what}");
++                            assert_eq!(written, text.len(), "{what}");
++                            if i == 0 && ahead == 7 {
++                                assert_eq!(steps, text.len().div_ceil(8), "{what}");
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        // Some texts end by themselves, and some are cut off.
++        let longest = 48 - PROMPT.len();
++        println!("lengths {lengths:?}");
++        assert!(lengths.contains(&longest) && lengths.iter().any(|&n| n > 9 && n < longest));
++    }
++
++    #[test]
++    fn pieces_with_and_without_guesses_go_together() {
++        let model = model(Format::Q4);
++        let mut session = Session::new(&model, 1);
++        let mut alone = |clip| session.answer(&[&frames(clip)], PROMPT.to_vec(), Guesses::default(), 40, &NEVER);
++        let want: Vec<_> = (0..3).map(|clip| alone(clip).unwrap()).collect();
++        for (i, want) in want.iter().enumerate() {
++            let encoded = frames(i);
++            let piece = Piece::fresh(&mut session.pieces, i, &model);
++            piece.frames = encoded.len() / 16;
++            let size = model.decoder.space(piece.frames);
++            let memory = room(&mut piece.arena, size);
++            model.decoder.begin(&encoded, memory, &mut session.workers);
++            (piece.memory, piece.tokens, piece.done) = (0..size, PROMPT.to_vec(), false);
++            piece.limit = PROMPT.len() + 40;
++            // Good ones, none and bad ones.
++            let likely = [want.0[PROMPT.len()..].to_vec(), vec![], vec![11; 30]];
++            piece.guesses = Guesses::new([likely[i].clone()], 5);
++        }
++        assert!(session.write(3, &NEVER));
++        for (piece, want) in session.pieces.iter().zip(&want) {
++            assert_eq!((&piece.tokens, piece.cache.farthest()), (&want.0, want.1));
++        }
++    }
++}
+diff --git a/src/live.rs b/src/live.rs
+index 680e0a5..d31cf74 100644
+--- a/src/live.rs
++++ b/src/live.rs
+@@ -12,10 +12,14 @@
+ //! - **Early words.** They come from steps through all layers ([`Call::early`]). After a pause in a long turn the upper half
+ //!   and the text start afresh. What was said before then comes from a pass over the turn so far, like a final text.
+ //!
++//! Each of these texts is close to the one before it, so the decoder gets the last ones as guesses ([`crate::guess`]). That makes it
++//! faster and changes nothing else.
++//!
+ //! A [`Call`] holds only what one conversation has to remember. The working memory is in a [`Session`], which any number of
+ //! calls on the same thread can share. The rules and numbers are those of the simulator that the measurements were made with.
+ use crate::audio::RATE;
+ use crate::encoder::{self, MELS, Past};
++use crate::guess::Guesses;
+ use crate::mel::{self, Level};
+ use crate::{Model, NEVER, Request, Result, Session, chunk, tokenizer};
+ use std::ops::Range;
+@@ -118,6 +122,9 @@ pub struct Call<'a> {
+     parts: Vec<String>,
+     /// The text of everything up to a pause that still lasts.
+     ready: Option<Vec<u32>>,
++    /// The last text of everything up to some pause, and whether it knows more than the last early words. Only good for guesses.
++    passed: Vec<u32>,
++    newer: bool,
+     pub alarms: Alarms,
+     /// What to do after the last alarm.
+     next: Pass,
+@@ -134,7 +141,7 @@ pub struct Call<'a> {
+     /// Frames that the last step saw.
+     seen: usize,
+     /// The text from before that.
+-    said: String,
++    said: Vec<u32>,
+     /// A pause that was long enough to start afresh in is over, and nobody had the time.
+     missed: Option<Fresh>,
+     /// What the last pass wrote, and how much of it is settled.
+@@ -207,6 +214,8 @@ enum Pass {
+ pub struct Job {
+     work: Work,
+     prompt: Vec<u32>,
++    /// Texts that should be close.
++    likely: [Vec<u32>; 2],
+     heard: usize,
+     /// For every frame, how many frames with speech come after it.
+     after: Vec<u16>,
+@@ -260,7 +269,8 @@ impl Job {
+         let partly = matches!(self.work, Work::Upper(_));
+         // One token more than allowed is enough to know.
+         let most = if partly { self.most + 1 } else { usize::MAX };
+-        let (tokens, farthest) = session.answer(&[&encoded], self.prompt.clone(), most, stop)?;
++        let guesses = Guesses::new(self.likely, session.guesses);
++        let (tokens, farthest) = session.answer(&[&encoded], self.prompt.clone(), guesses, most, stop)?;
+         done.tokens = strip(tokens, self.prompt.len(), model.config.end_token);
+         let unheard = self.after.get(farthest).copied().unwrap_or(0);
+         if partly && done.tokens.len() > self.most {
+@@ -318,6 +328,8 @@ impl<'a> Call<'a> {
+             flat: true,
+             parts: Vec::new(),
+             ready: None,
++            passed: Vec::new(),
++            newer: false,
+             alarms: Alarms::default(),
+             next: Pass::Full,
+             lower: Past::new(size, 0..lower),
+@@ -327,7 +339,7 @@ impl<'a> Call<'a> {
+             encoded: Vec::new(),
+             open: Vec::new(),
+             seen: 0,
+-            said: String::new(),
++            said: Vec::new(),
+             missed: None,
+             tokens: Vec::new(),
+             settled: 0,
+@@ -450,6 +462,7 @@ impl<'a> Call<'a> {
+         Some(Job {
+             work,
+             prompt: self.prompt.clone(),
++            likely: self.likely(),
+             heard: self.heard,
+             after: self.pauses.speech_after(count),
+             most: MOST + MOST * self.pauses.speech(count) / 100,
+@@ -457,6 +470,15 @@ impl<'a> Call<'a> {
+         })
+     }
+ 
++    /// What the turn so far says, as far as anybody knows, the newest text first.
++    fn likely(&self) -> [Vec<u32>; 2] {
++        let mut both = [self.passed.clone(), [&self.said[..], &self.tokens].concat()];
++        if !self.newer {
++            both.reverse();
++        }
++        both
++    }
++
+     /// Where the final text ends. Without the quiet that is with the last speech. If there was none, whoever spoke was too soft for us.
+     fn end(&self) -> usize {
+         match self.steps.trim && self.pauses.heard {
+@@ -505,6 +527,7 @@ impl<'a> Call<'a> {
+     /// Keeps a finished job in case the turn ends in this pause. If the speaker has gone on, it is dropped. Returns false if the
+     /// text is wrong and a [`Call::next_job`] should take its place. That happens twice at most.
+     pub fn keep(&mut self, done: Done) -> bool {
++        (self.passed, self.newer) = (done.tokens.clone(), true);
+         if let Some(alarm) = done.alarm {
+             self.alarmed(alarm);
+             return false;
+@@ -524,10 +547,10 @@ impl<'a> Call<'a> {
+     pub fn cut(&mut self, session: &mut Session) {
+         let from = chunk::EARLIEST - self.start;
+         let end = chunk::EARLIEST + chunk::quietest(&self.samples[from..from + chunk::LONGEST - chunk::EARLIEST]);
+-        let text = self.pass(self.energy_until(end), false, session);
++        let tokens = self.pass(self.energy_until(end), false, session);
+         let rest = self.samples.split_off(end - self.start);
+         self.clear();
+-        self.parts.push(text);
++        self.parts.push(self.model.tokenizer.decode(&tokens));
+         // The recording goes on in the middle of speech, so there is nothing to wait for.
+         self.hear(&rest);
+     }
+@@ -538,26 +561,27 @@ impl<'a> Call<'a> {
+             self.cut(session);
+         }
+         let last = match self.ready.take() {
+-            Some(tokens) => self.model.tokenizer.decode(&tokens),
++            Some(tokens) => tokens,
+             None => self.pass(self.energy_until(self.end()), true, session),
+         };
+         self.clear();
+         self.onset = self.steps.onset();
+         let mut parts = std::mem::take(&mut self.parts);
+-        parts.push(last);
++        parts.push(self.model.tokenizer.decode(&last));
+         tokenizer::join(&parts, self.spaced)
+     }
+ 
+     /// The text of these rows of energy, at once and in every way it takes. `last` if the turn ends with them.
+-    fn pass(&mut self, mut energy: Vec<f32>, last: bool, session: &mut Session) -> String {
++    fn pass(&mut self, mut energy: Vec<f32>, last: bool, session: &mut Session) -> Vec<u32> {
+         let mut pass = self.first();
+         loop {
+             let done = self
+                 .job_for(energy.clone(), pass, session, &NEVER)
+                 .and_then(|job| job.run(session, &NEVER));
+-            let Some(done) = done else { return String::new() };
++            let Some(done) = done else { return Vec::new() };
++            (self.passed, self.newer) = (done.tokens.clone(), true);
+             let Some(alarm) = done.alarm else {
+-                return self.model.tokenizer.decode(&done.tokens);
++                return done.tokens;
+             };
+             self.alarmed(alarm);
+             pass = self.next;
+@@ -577,6 +601,7 @@ impl<'a> Call<'a> {
+         (self.lead, self.quiet) = (Vec::new(), 0);
+         self.flat = true;
+         self.ready = None;
++        self.passed.clear();
+         self.lower.restart(0);
+         self.middle = Vec::new();
+         self.said.clear();
+@@ -715,7 +740,7 @@ impl<'a> Call<'a> {
+                 speaking,
+             } = self.fresh();
+             self.said = match tokens {
+-                Some(tokens) => self.model.tokenizer.decode(&tokens),
++                Some(tokens) => tokens,
+                 None => {
+                     let rows = frame * MELS * self.model.config.mels;
+                     self.pass(self.energy[..rows].to_vec(), false, session)
+@@ -761,7 +786,7 @@ impl<'a> Call<'a> {
+         if !whole.starts_with(&settled) {
+             settled.clear();
+         }
+-        let mut parts = [&self.parts[..], &[self.said.clone(), settled]].concat();
++        let mut parts = [&self.parts[..], &[decode(&self.said), settled]].concat();
+         let settled = tokenizer::join(&parts, self.spaced);
+         *parts.last_mut()? = whole;
+         let text = tokenizer::join(&parts, self.spaced);
+@@ -778,7 +803,10 @@ impl<'a> Call<'a> {
+         // One token more than anybody can say is enough to know.
+         let most = MOST + MOST * self.speech() / 100;
+         let new = (most + 1).saturating_sub(self.settled);
+-        let (tokens, _) = session.answer(&[&self.encoded, &self.open], tokens, new, &NEVER)?;
++        let mut guesses = Guesses::new(self.likely(), session.guesses);
++        guesses.see(&self.said);
++        guesses.see(&self.tokens[..self.settled]);
++        let (tokens, _) = session.answer(&[&self.encoded, &self.open], tokens, guesses, new, &NEVER)?;
+         let tokens = strip(tokens, self.prompt.len(), self.model.config.end_token);
+         if tokens.len() > most {
+             // It goes round in circles. The last text is better.
+@@ -786,7 +814,7 @@ impl<'a> Call<'a> {
+         }
+         let starts = |token| self.spaced == Some(false) || self.model.tokenizer.starts_word(token);
+         self.settled = agreed(&self.tokens, &tokens, self.settled, starts);
+-        self.tokens = tokens;
++        (self.tokens, self.newer) = (tokens, false);
+         Some(())
+     }
+ 
+diff --git a/src/main.rs b/src/main.rs
+index 799a84e..84f8e27 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -27,6 +27,7 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
+   --pause 0.4       live: seconds a pause has to last before the final text is prepared
+   --whole           live: take the final text from a full pass over the turn
+   --trim            live: leave out the quiet before the first sound of a turn and after its last speech (a trial)
++  --guesses 7       live: check up to so many tokens of the text so far in one step. 0 is slower and gives the same texts
+   --steps 24,12,24,100  live, in frames of 80 ms: how many become final at once, how many are heard after them, how often
+                     early words come in between, and how far they go back before they start afresh in a pause
+   --profile         print the CPU time of every part
+@@ -42,6 +43,7 @@ struct Options {
+     wait: bool,
+     steady: bool,
+     steps: Steps,
++    guesses: Option<usize>,
+     profile: bool,
+     trace: Option<PathBuf>,
+     pack: Option<PathBuf>,
+@@ -61,6 +63,7 @@ fn options() -> Result<Options> {
+         wait: false,
+         steady: false,
+         steps: Steps::default(),
++        guesses: None,
+         profile: false,
+         trace: None,
+         pack: None,
+@@ -101,6 +104,7 @@ fn options() -> Result<Options> {
+                 };
+             }
+             "--pause" => o.steps.pause = (value()?.parse::<f64>()? * 100.).round() as usize,
++            "--guesses" => o.guesses = Some(value()?.parse()?),
+             "--steps" => {
+                 let numbers = value()?;
+                 let numbers: Vec<usize> = numbers
+@@ -155,6 +159,7 @@ fn run() -> Result<()> {
+         return Err("--share is only for finished clips".into());
+     }
+     session.share = o.share;
++    session.guesses = o.guesses.unwrap_or(session.guesses);
+     if o.live && o.clips.is_empty() {
+         serve::serve(&model, &mut session, &o.request, o.steps, o.steady)?;
+     }
+@@ -203,6 +208,8 @@ fn run() -> Result<()> {
+             eprintln!("  {:<20} {spent:8.3} s {share:5.1} %", format!("{part:?}"));
+         }
+         eprintln!("  {:<20} {all:8.3} s, {:.2} times real time", "all", seconds / all);
++        let [steps, tokens] = session.workers[0].steps;
++        eprintln!("  the decoder wrote {tokens} tokens in {steps} steps");
+         let [left, rows] = session.workers[0].rows;
+         if rows > 0 {
+             eprintln!("  feed-forward rows left: {:.1} %", 100. * left as f64 / rows as f64);
+diff --git a/src/worker.rs b/src/worker.rs
+index 669ddaa..b87c879 100644
+--- a/src/worker.rs
++++ b/src/worker.rs
+@@ -46,6 +46,8 @@ pub struct Worker {
+     pub trace: Option<Trace>,
+     /// Rows that went through the feed-forward when frames share them, and rows there were.
+     pub rows: [usize; 2],
++    /// Steps of the decoder, and the tokens they gave.
++    pub steps: [usize; 2],
+ }
+ 
+ impl Worker {
+diff --git a/examples/digest/main.rs b/examples/digest/main.rs
+new file mode 100644
+index 0000000..c605d4d
+--- /dev/null
++++ b/examples/digest/main.rs
+@@ -0,0 +1,69 @@
++//! One line per kernel, shape and kind of input, with a hash of the exact result. Two builds compute the same if and only if
++//! their lines are the same (up to chance collisions of 64 bits): `diff <(old/digest) <(new/digest)`.
++//!
++//! `cargo run --release --example digest [FOLDER OF THE CHECKPOINT]`
++//!
++//! It uses the backend the program would use, so `QUILL_KERNELS` works. With the checkpoint, all 48 feed-forwards of the
++//! encoder run with their real weights too, and are compared with `scalar` on the way.
++
++#[allow(dead_code)]
++#[path = "../../tests/strict/cases.rs"]
++mod cases;
++#[allow(dead_code)]
++#[path = "../../tests/strict/guard.rs"]
++mod guard;
++
++use cases::{Rng, Weights, bits, hash};
++use quill::kernels::{Format, Packed, Scratch, best, matmul, quantize, scalar};
++use quill::weights::Checkpoint;
++
++fn run(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>) -> Vec<u32> {
++    let mut y = vec![7.0; n * w.rows()];
++    matmul(w, x, n, bias, &mut y, &mut Scratch::new());
++    bits(&y)
++}
++
++fn main() -> quill::Result<()> {
++    let b = best();
++    eprintln!("backend {}, layout {}", b.name, b.layout);
++    let print = |p: cases::Product| {
++        let w = match &p.weights {
++            Weights::Plain(w) => Packed::from_f32_with(b, w, p.rows, p.cols, Format::F32),
++            Weights::Integers(q) => Packed::from_integers_with(b, q),
++        };
++        println!("{:016x} {}", hash(&run(&w, &p.x, p.n, p.bias.as_deref())), p.name);
++    };
++    cases::small_products(print);
++    cases::engine_products(print);
++    cases::helpers(b, |name, values| println!("{:016x} {name}", hash(&values)));
++
++    let Some(folder) = std::env::args().nth(1) else {
++        return Ok(());
++    };
++    let checkpoint = Checkpoint::open(folder.as_ref(), Format::Q4)?;
++    let mut rng = Rng(0x71);
++    let mut wrong = 0;
++    for i in 0..48 {
++        for (part, rows, cols) in [("in", 4608, 768), ("out", 768, 2304)] {
++            let name = format!("enc.{}.ff{}.{part}", i / 2, i % 2 + 1);
++            let q = quantize(&checkpoint.matrix_f32(&name, rows, cols)?, rows, cols, Format::Q4);
++            let bias = checkpoint.vector_f32(&format!("{name}.bias"), rows)?;
++            let packed = Packed::from_integers_with(b, &q);
++            let plain = Packed::from_integers_with(&scalar::BACKEND, &q);
++            // Between them the 48 see every number of rows from 1 to 40.
++            for n in [32, 1 + i % 40] {
++                let x = rng.normals(n * cols, 1.0);
++                let got = run(&packed, &x, n, Some(&bias));
++                println!("{:016x} {name} n={n}", hash(&got));
++                if got != run(&plain, &x, n, Some(&bias)) {
++                    eprintln!("{name} n={n} is not what scalar computes");
++                    wrong += 1;
++                }
++            }
++        }
++    }
++    match wrong {
++        0 => Ok(()),
++        _ => Err(format!("{wrong} products are wrong").into()),
++    }
++}
+diff --git a/tests/asmcheck.py b/tests/asmcheck.py
+new file mode 100644
+index 0000000..7a446ca
+--- /dev/null
++++ b/tests/asmcheck.py
+@@ -0,0 +1,123 @@
++"""asmcheck.py FILE.rs ...: does every `asm!` block declare what it uses?
++
++A register that a block changes without saying so breaks the code around it, but only in the builds where the compiler had put
++something there. No test finds that reliably, so this reads the source. Macros of the same file that the block uses are
++followed. It is a search for words, not a parser: what it reports has to be looked at, and names built from pieces escape it.
++Exit code 1 if something is reported.
++"""
++import re
++import sys
++
++X86 = {"a": "ax", "b": "bx", "c": "cx", "d": "dx"}
++
++
++def body(text, start):
++    """From the bracket at `start` to its partner, strings skipped."""
++    pairs, depth, i = {"(": ")", "{": "}", "[": "]"}, 0, start
++    while i < len(text):
++        c = text[i]
++        if c == '"':
++            i += 1
++            while text[i] != '"':
++                i += 2 if text[i] == "\\" else 1
++        elif text.startswith("//", i):
++            i = text.find("\n", i)
++        elif c in pairs:
++            depth += 1
++        elif c in pairs.values():
++            depth -= 1
++            if depth == 0:
++                return text[start : i + 1]
++        i += 1
++    return text[start:]
++
++
++def strings(text):
++    return [s for s in re.findall(r'"((?:[^"\\]|\\.)*)"', re.sub(r"(?m)^\s*//.*$", "", text))]
++
++
++def registers(line):
++    """The registers a line of assembly names, widths folded together: ymm3 and xmm3 are v3, eax is ax, w9 is x9."""
++    found = set()
++    line = re.sub(r"\{[^}]*\}", " ", line)  # operands
++    for kind, number in re.findall(r"\b([xyz]mm|k|tmm)(\d+)\b", line):
++        found.add(("v" if kind.endswith("mm") and kind != "tmm" else kind) + number)
++    for name in re.findall(r"\b[re]?([abcd])[xlh]\b", line):
++        found.add(X86[name])
++    for name in re.findall(r"\b[re]?(si|di|bp|sp)l?\b", line):
++        found.add(name)
++    for number in re.findall(r"\br(\d+)[dwb]?\b", line):
++        found.add("r" + number)
++    for number in re.findall(r"\b[vqdshb](\d+)\b(?:\.\w+)?", line):
++        found.add("v" + number)
++    for number in re.findall(r"\b[xw](\d+)\b", line):
++        found.add("x" + number)
++    return found
++
++
++def check(path):
++    text = open(path, encoding="utf-8").read()
++    macros = {m[1]: body(text, m.end() - 1) for m in re.finditer(r"macro_rules!\s*(\w+)\s*(\{)", text)}
++    reports = blocks = 0
++
++    def everything(block, seen):
++        """The block and the macros it uses."""
++        parts = [block]
++        for name in re.findall(r"\b(\w+)!", block):
++            if name in macros and name not in seen:
++                seen.add(name)
++                parts += everything(macros[name], seen)
++        return parts
++
++    for m in re.finditer(r"(?<![\w])asm!\s*(\()", text):
++        blocks += 1
++        block = body(text, m.end() - 1)
++        line = text.count("\n", 0, m.start()) + 1
++        parts = everything(block, set())
++        whole = "\n".join(parts)
++        operands = re.findall(r'\b(?:in|out|lateout|inout|inlateout)\(\s*"(\w+)"\s*\)', whole)
++        declared = set().union(*(registers(o) for o in operands)) if operands else set()
++        if "clobber_abi" in whole:
++            declared |= {f"v{i}" for i in (*range(8), *range(16, 32))} | {f"x{i}" for i in range(18)}
++            declared |= {"ax", "cx", "dx", "r8", "r9", "r10", "r11"}
++        declared_words = re.sub(r'\b(?:in|out|lateout|inout|inlateout|clobber_abi)\(\s*"\w+"\s*\)', "", whole)
++        code = [s for s in strings(declared_words)]
++        used = set().union(*(registers(s) for s in code)) if code else set()
++        options = " ".join(re.findall(r"options\(([^)]*)\)", whole))
++        joined = "\n".join(code)
++
++        def report(what):
++            nonlocal reports
++            reports += 1
++            print(f"{path}:{line}: {what}")
++
++        # Operands may have names that look like registers, and macros put their names together from pieces.
++        named = set(re.findall(r"\b(\w+)\s*=\s*(?:in|out|lateout|inout|inlateout|const|sym)\b", whole))
++        missing = sorted(used - declared - named - {"sp"}, key=lambda r: (r[0], len(r), r))
++        if missing:
++            report("not declared: " + ", ".join(missing))
++        if "nostack" in options and re.search(r"\b(push|pop|call|pushfq|popfq)\b|\[(rsp|sp)\b", joined):
++            report("`nostack`, but it uses the stack")
++        if re.search(r"\b(call|bl|blr)\b", joined) and "clobber_abi" not in whole:
++            report("a call without `clobber_abi`")
++        if "preserves_flags" in options and re.search(
++            r"\b(add|sub|dec|inc|cmp|test|xor|and|or|shl|shr|neg|adds|subs|cmn|tst|ucomiss|vucomiss|ptest|vptest)\s", joined
++        ):
++            report("`preserves_flags`, but an instruction may set them (on ARM only those ending in s, cmp, cmn and tst do)")
++        if "nomem" in options and "[" in joined:
++            report("`nomem`, but it has an address")
++        if "readonly" in options and re.search(r"\b(vmov\w*|mov\w*)\s+[^,\n]*\[|\bst[prn1]\w*\s", joined):
++            report("`readonly`, but it stores")
++        if re.search(r"\bstd\b", joined):
++            report("sets the direction flag")
++        if re.search(r"\b(ldmxcsr|vldmxcsr|msr)\b", joined):
++            report("changes the control register")
++        if "x18" in used or "x18" in declared:
++            report("x18 belongs to the system on macOS and Windows")
++        if re.search(r"\b(vmovntdq|vmovntps|movnt\w+|stnp)\b", joined) and "sfence" not in joined:
++            report("non-temporal stores without sfence")
++    print(f"{path}: {blocks} asm! blocks, {reports} reports")
++    return reports
++
++
++sys.exit(1 if sum([check(p) for p in sys.argv[1:]]) else 0)
+diff --git a/tests/strict/abi.rs b/tests/strict/abi.rs
+new file mode 100644
+index 0000000..8b30314
+--- /dev/null
++++ b/tests/strict/abi.rs
+@@ -0,0 +1,423 @@
++//! Does a function give back every register and flag that its caller may rely on?
++//!
++//! [`check`] fills all registers that a callee has to preserve with known values, calls the function, and compares. The rules are
++//! those of the platform the test is built for: System V on Linux and macOS, Microsoft's on Windows (there also `rsi`, `rdi` and
++//! `xmm6` to `xmm15`), AAPCS64 on ARM (`x19` to `x29` and the lower halves of `v8` to `v15`).
++//!
++//! It finds hand-written functions that save too little. It cannot see an `asm!` block that forgets to declare a register:
++//! the compiler then breaks its own code around it, in ways that depend on the build.
++//!
++//! `x18` belongs to the system on macOS and Windows, which may change it at any time. Look for it in a disassembly instead.
++
++use std::arch::naked_asm;
++
++/// Calls `f` with up to six integer or pointer arguments and says what it failed to preserve.
++///
++/// # Safety
++/// `f` must be an `extern "C"` function that takes these arguments.
++pub unsafe fn check(f: *const (), args: [usize; 6]) -> Result<(), String> {
++    let mut after = [0u64; 48];
++    // SAFETY: `probe` saves and restores everything it touches itself, and writes less than 48 values.
++    unsafe { probe(f, &args, after.as_mut_ptr()) };
++    compare(&after)
++}
++
++/// The same for a closure. What it calls directly is tested, as long as the closure itself only passes values on.
++pub fn check_closure(mut f: impl FnMut()) -> Result<(), String> {
++    extern "C" fn call<G: FnMut()>(f: *mut G) {
++        // SAFETY: `check_closure` passes a pointer to a live closure that nobody else uses.
++        unsafe { (*f)() }
++    }
++    let entry: extern "C" fn(*mut _) = call_of(&f, call);
++    // SAFETY: `call` takes one pointer.
++    unsafe { check(entry as *const (), [&raw mut f as usize, 0, 0, 0, 0, 0]) }
++}
++
++/// Helps the compiler to name the type of the closure.
++fn call_of<F>(_: &F, f: extern "C" fn(*mut F)) -> extern "C" fn(*mut F) {
++    f
++}
++
++fn compare_named(names: &[&str], after: &[u64], want: impl Fn(usize) -> u64) -> Vec<String> {
++    let differs = |(i, name): (usize, &&str)| (after[i] != want(i)).then(|| format!("{name} is {:#x}", after[i]));
++    names.iter().enumerate().filter_map(differs).collect()
++}
++
++fn verdict(lost: Vec<String>) -> Result<(), String> {
++    match lost.is_empty() {
++        true => Ok(()),
++        false => Err(format!("not preserved: {}", lost.join(", "))),
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------
++// x86-64, System V
++// ---------------------------------------------------------------------------------------------------------------------------
++
++#[cfg(all(target_arch = "x86_64", not(windows)))]
++fn compare(after: &[u64]) -> Result<(), String> {
++    let mut lost = compare_named(&["rbx", "rbp", "r12", "r13", "r14"], after, |i| {
++        0xa5a5_0000_0000_0001 + i as u64
++    });
++    // r15 held the stack pointer.
++    if after[5] != after[6] {
++        lost.push(format!("rsp or r15: {:#x} and {:#x}", after[6], after[5]));
++    }
++    lost.extend(x86_state(&after[7..]));
++    verdict(lost)
++}
++
++/// Flags, SSE control (default: all exceptions masked, round to nearest, denormals kept) and x87 control.
++#[cfg(target_arch = "x86_64")]
++fn x86_state(after: &[u64]) -> Vec<String> {
++    let mut lost = vec![];
++    if after[0] & 0x400 != 0 {
++        lost.push("the direction flag is set".to_owned());
++    }
++    if after[1] & 0xffc0 != 0x1f80 {
++        lost.push(format!("mxcsr is {:#x}", after[1]));
++    }
++    if after[2] & 0xffff != 0x37f && after[2] & 0xffff != 0x27f {
++        lost.push(format!("the x87 control word is {:#x}", after[2]));
++    }
++    lost
++}
++
++#[cfg(all(target_arch = "x86_64", not(windows)))]
++#[unsafe(naked)]
++unsafe extern "C" fn probe(f: *const (), args: *const [usize; 6], after: *mut u64) {
++    naked_asm!(
++        "push rbx",
++        "push rbp",
++        "push r12",
++        "push r13",
++        "push r14",
++        "push r15",
++        "push rdx", // seven pushes and the return address: the stack is on a 16-byte boundary for the call
++        "mov rax, rdi",
++        "mov r10, rsi",
++        "mov rdi, [r10]",
++        "mov rsi, [r10 + 8]",
++        "mov rdx, [r10 + 16]",
++        "mov rcx, [r10 + 24]",
++        "mov r8, [r10 + 32]",
++        "mov r9, [r10 + 40]",
++        "movabs rbx, 0xa5a5000000000001",
++        "movabs rbp, 0xa5a5000000000002",
++        "movabs r12, 0xa5a5000000000003",
++        "movabs r13, 0xa5a5000000000004",
++        "movabs r14, 0xa5a5000000000005",
++        "mov r15, rsp",
++        "call rax",
++        "mov r10, [rsp]",
++        "mov [r10], rbx",
++        "mov [r10 + 8], rbp",
++        "mov [r10 + 16], r12",
++        "mov [r10 + 24], r13",
++        "mov [r10 + 32], r14",
++        "mov [r10 + 40], r15",
++        "mov [r10 + 48], rsp",
++        "pushfq",
++        "pop rcx",
++        "mov [r10 + 56], rcx",
++        "cld",
++        "stmxcsr [r10 + 64]",
++        "fnstcw [r10 + 72]",
++        "pop rdx",
++        "pop r15",
++        "pop r14",
++        "pop r13",
++        "pop r12",
++        "pop rbp",
++        "pop rbx",
++        "ret",
++    )
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------
++// x86-64, Windows
++// ---------------------------------------------------------------------------------------------------------------------------
++
++#[cfg(all(target_arch = "x86_64", windows))]
++fn compare(after: &[u64]) -> Result<(), String> {
++    let mut lost = compare_named(&["rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14"], after, |i| {
++        0xa5a5_0000_0000_0001 + i as u64
++    });
++    if after[7] != after[8] {
++        lost.push(format!("rsp or r15: {:#x} and {:#x}", after[8], after[7]));
++    }
++    lost.extend(x86_state(&after[9..]));
++    for i in 0..10 {
++        // Every vector register held one of the values above in both halves.
++        let want = 0xa5a5_0000_0000_0001 + (i % 7) as u64;
++        if after[12 + 2 * i..][..2] != [want, want] {
++            lost.push(format!("xmm{}", 6 + i));
++        }
++    }
++    verdict(lost)
++}
++
++#[cfg(all(target_arch = "x86_64", windows))]
++#[unsafe(naked)]
++unsafe extern "C" fn probe(f: *const (), args: *const [usize; 6], after: *mut u64) {
++    naked_asm!(
++        "push rbx",
++        "push rbp",
++        "push rsi",
++        "push rdi",
++        "push r12",
++        "push r13",
++        "push r14",
++        "push r15",
++        "sub rsp, 168",
++        "movaps [rsp], xmm6",
++        "movaps [rsp + 16], xmm7",
++        "movaps [rsp + 32], xmm8",
++        "movaps [rsp + 48], xmm9",
++        "movaps [rsp + 64], xmm10",
++        "movaps [rsp + 80], xmm11",
++        "movaps [rsp + 96], xmm12",
++        "movaps [rsp + 112], xmm13",
++        "movaps [rsp + 128], xmm14",
++        "movaps [rsp + 144], xmm15",
++        "mov [rsp + 160], r8",
++        "sub rsp, 48", // room for four register arguments, then two more
++        "mov rax, rcx",
++        "mov r10, rdx",
++        "mov r11, [r10 + 32]",
++        "mov [rsp + 32], r11",
++        "mov r11, [r10 + 40]",
++        "mov [rsp + 40], r11",
++        "mov rcx, [r10]",
++        "mov rdx, [r10 + 8]",
++        "mov r8, [r10 + 16]",
++        "mov r9, [r10 + 24]",
++        "movabs rbx, 0xa5a5000000000001",
++        "movabs rbp, 0xa5a5000000000002",
++        "movabs rsi, 0xa5a5000000000003",
++        "movabs rdi, 0xa5a5000000000004",
++        "movabs r12, 0xa5a5000000000005",
++        "movabs r13, 0xa5a5000000000006",
++        "movabs r14, 0xa5a5000000000007",
++        "mov r15, rsp",
++        "movq xmm6, rbx",
++        "movq xmm7, rbp",
++        "movq xmm8, rsi",
++        "movq xmm9, rdi",
++        "movq xmm10, r12",
++        "movq xmm11, r13",
++        "movq xmm12, r14",
++        "movq xmm13, rbx",
++        "movq xmm14, rbp",
++        "movq xmm15, rsi",
++        "punpcklqdq xmm6, xmm6",
++        "punpcklqdq xmm7, xmm7",
++        "punpcklqdq xmm8, xmm8",
++        "punpcklqdq xmm9, xmm9",
++        "punpcklqdq xmm10, xmm10",
++        "punpcklqdq xmm11, xmm11",
++        "punpcklqdq xmm12, xmm12",
++        "punpcklqdq xmm13, xmm13",
++        "punpcklqdq xmm14, xmm14",
++        "punpcklqdq xmm15, xmm15",
++        "call rax",
++        "mov r10, [rsp + 208]",
++        "mov [r10], rbx",
++        "mov [r10 + 8], rbp",
++        "mov [r10 + 16], rsi",
++        "mov [r10 + 24], rdi",
++        "mov [r10 + 32], r12",
++        "mov [r10 + 40], r13",
++        "mov [r10 + 48], r14",
++        "mov [r10 + 56], r15",
++        "mov [r10 + 64], rsp",
++        "pushfq",
++        "pop rcx",
++        "mov [r10 + 72], rcx",
++        "cld",
++        "stmxcsr [r10 + 80]",
++        "fnstcw [r10 + 88]",
++        "movups [r10 + 96], xmm6",
++        "movups [r10 + 112], xmm7",
++        "movups [r10 + 128], xmm8",
++        "movups [r10 + 144], xmm9",
++        "movups [r10 + 160], xmm10",
++        "movups [r10 + 176], xmm11",
++        "movups [r10 + 192], xmm12",
++        "movups [r10 + 208], xmm13",
++        "movups [r10 + 224], xmm14",
++        "movups [r10 + 240], xmm15",
++        "add rsp, 48",
++        "movaps xmm6, [rsp]",
++        "movaps xmm7, [rsp + 16]",
++        "movaps xmm8, [rsp + 32]",
++        "movaps xmm9, [rsp + 48]",
++        "movaps xmm10, [rsp + 64]",
++        "movaps xmm11, [rsp + 80]",
++        "movaps xmm12, [rsp + 96]",
++        "movaps xmm13, [rsp + 112]",
++        "movaps xmm14, [rsp + 128]",
++        "movaps xmm15, [rsp + 144]",
++        "add rsp, 168",
++        "pop r15",
++        "pop r14",
++        "pop r13",
++        "pop r12",
++        "pop rdi",
++        "pop rsi",
++        "pop rbp",
++        "pop rbx",
++        "ret",
++    )
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------
++// ARM64
++// ---------------------------------------------------------------------------------------------------------------------------
++
++#[cfg(target_arch = "aarch64")]
++fn compare(after: &[u64]) -> Result<(), String> {
++    let names = ["x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28"];
++    let mut lost = compare_named(&names, after, |i| 0xa5a5_0000_0000_0013 + i as u64);
++    if after[10] != after[11] {
++        lost.push(format!("sp or x29: {:#x} and {:#x}", after[11], after[10]));
++    }
++    let names = ["d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"];
++    lost.extend(compare_named(&names, &after[12..], |i| {
++        0xa5a5_0000_0000_0013 + i as u64
++    }));
++    if after[20] != 0 {
++        lost.push(format!("fpcr is {:#x}", after[20]));
++    }
++    verdict(lost)
++}
++
++#[cfg(target_arch = "aarch64")]
++#[unsafe(naked)]
++unsafe extern "C" fn probe(f: *const (), args: *const [usize; 6], after: *mut u64) {
++    naked_asm!(
++        "stp x29, x30, [sp, #-176]!",
++        "stp x19, x20, [sp, #16]",
++        "stp x21, x22, [sp, #32]",
++        "stp x23, x24, [sp, #48]",
++        "stp x25, x26, [sp, #64]",
++        "stp x27, x28, [sp, #80]",
++        "stp d8, d9, [sp, #96]",
++        "stp d10, d11, [sp, #112]",
++        "stp d12, d13, [sp, #128]",
++        "stp d14, d15, [sp, #144]",
++        "str x2, [sp, #160]",
++        "mov x29, sp",
++        "mov x9, x0",
++        "mov x10, x1",
++        "ldp x0, x1, [x10]",
++        "ldp x2, x3, [x10, #16]",
++        "ldp x4, x5, [x10, #32]",
++        "movz x19, #0xa5a5, lsl #48",
++        "add x20, x19, #0x14",
++        "add x21, x19, #0x15",
++        "add x22, x19, #0x16",
++        "add x23, x19, #0x17",
++        "add x24, x19, #0x18",
++        "add x25, x19, #0x19",
++        "add x26, x19, #0x1a",
++        "add x27, x19, #0x1b",
++        "add x28, x19, #0x1c",
++        "add x19, x19, #0x13",
++        "fmov d8, x19",
++        "fmov d9, x20",
++        "fmov d10, x21",
++        "fmov d11, x22",
++        "fmov d12, x23",
++        "fmov d13, x24",
++        "fmov d14, x25",
++        "fmov d15, x26",
++        "blr x9",
++        "ldr x10, [sp, #160]",
++        "stp x19, x20, [x10]",
++        "stp x21, x22, [x10, #16]",
++        "stp x23, x24, [x10, #32]",
++        "stp x25, x26, [x10, #48]",
++        "stp x27, x28, [x10, #64]",
++        "mov x11, sp",
++        "stp x29, x11, [x10, #80]",
++        "stp d8, d9, [x10, #96]",
++        "stp d10, d11, [x10, #112]",
++        "stp d12, d13, [x10, #128]",
++        "stp d14, d15, [x10, #144]",
++        "mrs x11, fpcr",
++        "str x11, [x10, #160]",
++        "ldp x19, x20, [sp, #16]",
++        "ldp x21, x22, [sp, #32]",
++        "ldp x23, x24, [sp, #48]",
++        "ldp x25, x26, [sp, #64]",
++        "ldp x27, x28, [sp, #80]",
++        "ldp d8, d9, [sp, #96]",
++        "ldp d10, d11, [sp, #112]",
++        "ldp d12, d13, [sp, #128]",
++        "ldp d14, d15, [sp, #144]",
++        "ldp x29, x30, [sp], #176",
++        "ret",
++    )
++}
++
++/// Functions that break the rules on purpose: a check that never fails proves nothing.
++pub mod broken {
++    use std::arch::naked_asm;
++
++    #[cfg(target_arch = "x86_64")]
++    #[unsafe(naked)]
++    pub extern "C" fn general_register() {
++        naked_asm!("xor ebx, ebx", "ret")
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    #[unsafe(naked)]
++    pub extern "C" fn control_state() {
++        naked_asm!(
++            "push rax",
++            "mov dword ptr [rsp], 0x9fc0", // flush denormals to zero, and treat them as zero
++            "ldmxcsr [rsp]",
++            "pop rax",
++            "ret"
++        )
++    }
++
++    /// Puts the default back after the test.
++    #[cfg(target_arch = "x86_64")]
++    #[unsafe(naked)]
++    pub extern "C" fn repair_control_state() {
++        naked_asm!(
++            "push rax",
++            "mov dword ptr [rsp], 0x1f80",
++            "ldmxcsr [rsp]",
++            "pop rax",
++            "ret"
++        )
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[unsafe(naked)]
++    pub extern "C" fn general_register() {
++        naked_asm!("mov x19, #0", "ret")
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[unsafe(naked)]
++    pub extern "C" fn vector_register() {
++        naked_asm!("movi v15.16b, #0", "ret")
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[unsafe(naked)]
++    pub extern "C" fn control_state() {
++        naked_asm!("mov x9, #0x1000000", "msr fpcr, x9", "ret")
++    }
++
++    /// Puts the default back after the test.
++    #[cfg(target_arch = "aarch64")]
++    #[unsafe(naked)]
++    pub extern "C" fn repair_control_state() {
++        naked_asm!("msr fpcr, xzr", "ret")
++    }
++}
+diff --git a/tests/strict/cases.rs b/tests/strict/cases.rs
+new file mode 100644
+index 0000000..7e911e8
+--- /dev/null
++++ b/tests/strict/cases.rs
+@@ -0,0 +1,489 @@
++//! Inputs for every kernel that are meant to hurt, the same on every machine and in every build.
++//!
++//! Used twice: by the test, which compares each backend with `scalar`, and by `examples/digest`, which prints one hash per
++//! case so that two builds can be compared with each other. The second is the stricter one for helpers such as `silu`, where a
++//! backend may differ from `scalar` in the last digit but a new version must not differ from the old one.
++
++use quill::kernels::{Backend, Format, Q4_SW_MAX, Q8_SW_MAX, Quantized, Scratch, X_BLOCK, w_group};
++
++/// xorshift64*
++pub struct Rng(pub u64);
++
++impl Rng {
++    pub fn next(&mut self) -> u64 {
++        self.0 ^= self.0 >> 12;
++        self.0 ^= self.0 << 25;
++        self.0 ^= self.0 >> 27;
++        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
++    }
++    pub fn below(&mut self, n: usize) -> usize {
++        (((self.next() >> 32) * n as u64) >> 32) as usize
++    }
++    fn sign(&mut self) -> f32 {
++        if self.below(2) == 0 { 1.0 } else { -1.0 }
++    }
++    /// Roughly normal.
++    pub fn normal(&mut self) -> f32 {
++        let unit = |v: u64| (v >> 40) as f32 / (1u64 << 24) as f32;
++        (0..12).map(|_| unit(self.next())).sum::<f32>() - 6.0
++    }
++    pub fn normals(&mut self, n: usize, scale: f32) -> Vec<f32> {
++        (0..n).map(|_| self.normal() * scale).collect()
++    }
++}
++
++/// The bits of some values. Every NaN counts as the same one: which of two NaNs survives an addition is not a result.
++pub fn bits(values: &[f32]) -> Vec<u32> {
++    values
++        .iter()
++        .map(|v| if v.is_nan() { 0x7fc0_0000 } else { v.to_bits() })
++        .collect()
++}
++
++/// FNV-1a over whole words.
++pub fn hash(values: &[u32]) -> u64 {
++    values.iter().fold(0xcbf2_9ce4_8422_2325, |h, v| {
++        (h ^ *v as u64).wrapping_mul(0x0100_0000_01b3)
++    })
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------
++// Products with constant weights
++// ---------------------------------------------------------------------------------------------------------------------------
++
++pub enum Weights {
++    Plain(Vec<f32>),
++    Integers(Quantized),
++}
++
++pub struct Product {
++    pub name: String,
++    pub rows: usize,
++    pub cols: usize,
++    pub n: usize,
++    pub weights: Weights,
++    pub x: Vec<f32>,
++    pub bias: Option<Vec<f32>>,
++}
++
++const WEIGHT_KINDS: usize = 8;
++/// Sixteen bits hold every sum of 64 products `q * w` as long as the sizes of the 64 weights add up to at most this.
++const LANE_MAX: usize = i16::MAX as usize / 127;
++const INPUT_KINDS: usize = 14;
++
++/// For weights of kind 7: the only row that breaks the limit of [`LANE_MAX`], in one place.
++fn heavy_row(rows: usize, kind: usize) -> usize {
++    kind / WEIGHT_KINDS * 7 % rows
++}
++
++/// Weights for a kernel that adds up a whole block in 16 bits. Such a kernel has two inputs per lane and 24 outputs or so per
++/// panel, and needs another way as soon as one lane is too heavy. So here every lane weighs exactly the most that fits, and for
++/// kind 7 a single one weighs one more.
++fn full_lanes(rng: &mut Rng, rows: usize, cols: usize, kind: usize) -> Vec<i8> {
++    let mut w = vec![0i8; rows * cols];
++    let (heavy, heavy_block, heavy_lane) = (heavy_row(rows, kind), rng.below(cols.div_ceil(X_BLOCK)), rng.below(2));
++    for r in 0..rows {
++        for (b, block) in w[r * cols..][..cols].chunks_mut(X_BLOCK).enumerate() {
++            for lane in 0..2 {
++                let places: Vec<usize> = (0..block.len()).filter(|j| j % 4 / 2 == lane).collect();
++                let one_more = kind % WEIGHT_KINDS == 7 && (r, b, lane) == (heavy, heavy_block, heavy_lane);
++                let mut left = (LANE_MAX + one_more as usize).min(8 * places.len());
++                // A random share for everybody, then the rest wherever there is room.
++                for j in &places {
++                    let size = rng.below(5).min(left);
++                    block[*j] = size as i8;
++                    left -= size;
++                }
++                while left > 0 {
++                    let j = places[rng.below(places.len())];
++                    if block[j] < 8 {
++                        block[j] += 1;
++                        left -= 1;
++                    }
++                }
++                for j in places {
++                    // There is no 8, only -8.
++                    if block[j] == 8 || rng.below(2) == 0 {
++                        block[j] = -block[j];
++                    }
++                }
++            }
++        }
++    }
++    w
++}
++
++/// Whole-number weights at the edges of what `Quantized::check` allows.
++fn integers(rng: &mut Rng, rows: usize, cols: usize, format: Format, kind: usize) -> Quantized {
++    let q4 = format == Format::Q4;
++    let groups = cols.div_ceil(w_group(format));
++    let top = if q4 { Q4_SW_MAX } else { Q8_SW_MAX };
++    let mut w: Vec<i8> = Vec::with_capacity(rows * cols);
++    for _ in 0..rows {
++        // For Q8: which of the four places of a window holds 127, and its sign. The others are 1 and, below zero, -127 and -1.
++        let (place, sign) = (rng.below(4), if rng.below(2) == 0 { 1 } else { -1 });
++        for c in 0..cols {
++            w.push(match (q4, kind % WEIGHT_KINDS) {
++                (true, 0) => rng.below(16) as i8 - 8,
++                (true, 1) => -8,
++                (true, 2) => 7,
++                (true, 3) => [-8, 7][rng.below(2)],
++                (true, 4) => (rng.below(9) == 0) as i8 * -8,
++                (true, _) => (rng.normal() * 2.5).clamp(-8.0, 7.0) as i8,
++                (false, 0) => rng.below(65) as i8 - 32,
++                (false, 1) => 32,
++                (false, 2) => -32,
++                (false, 3) => {
++                    // Places 0 to 3 of a window are the inputs 0, 1, 4 and 5 of eight, or 2, 3, 6 and 7.
++                    let here = c % 2 + c / 4 % 2 * 2;
++                    sign * [127, 1, -127, -1][(here + place) % 4]
++                }
++                (false, 4) => (rng.below(9) == 0) as i8 * 32,
++                (false, _) => (rng.normal() * 9.0).clamp(-32.0, 32.0) as i8,
++            });
++        }
++    }
++    if q4 && kind % WEIGHT_KINDS >= 6 {
++        w = full_lanes(rng, rows, cols, kind);
++    }
++    let kind = kind % WEIGHT_KINDS;
++    let sw = (0..rows * groups)
++        .map(|_| match kind {
++            0 => (rng.below(2 * top as usize + 1) as i32 - top) as i16,
++            1 => top as i16,
++            2 => -top as i16,
++            3 | 6 | 7 => [top as i16, -top as i16][rng.below(2)],
++            4 => [0, 1, -1, top as i16][rng.below(4)],
++            _ => (top / 2 + rng.below(top as usize / 2) as i32) as i16,
++        })
++        .collect();
++    let base = (0..rows)
++        .map(|r| match (kind, r % 7) {
++            (4, 0) => 0.0,
++            (4, 1) => 1e-30,
++            (4, 2) => -1e20,
++            _ => rng.normal() * 1e-6,
++        })
++        .collect();
++    let q = Quantized {
++        rows,
++        cols,
++        format,
++        w,
++        sw,
++        base,
++    };
++    q.check().expect("these weights are within the limits");
++    q
++}
++
++/// One row of inputs. `w` holds the signs of the weights of one output, for sums as large as they get.
++fn input_row(rng: &mut Rng, kind: usize, cols: usize, w: impl Fn(usize) -> f32) -> Vec<f32> {
++    let mut x = rng.normals(cols, 1.0);
++    match kind {
++        1 => x.fill(0.0),
++        2 => x[rng.below(cols)] = 4800.0,
++        3 => x.fill(3.5),
++        4 => x.fill(-3.5),
++        5 => x.iter_mut().for_each(|v| *v = v.signum()),
++        6 => x.iter_mut().for_each(|v| *v *= 1e-38),
++        7 => x.iter_mut().for_each(|v| *v *= 1e30),
++        // Exactly between two whole numbers, with 127 as the largest: the scale is 1 and every value a tie.
++        8 => {
++            x.iter_mut().for_each(|v| *v = rng.below(253) as f32 - 126.5);
++            x.chunks_mut(X_BLOCK).for_each(|b| b[0] = 127.0);
++        }
++        // Every product has the same sign, and is as large as it can be.
++        9 => x.iter_mut().enumerate().for_each(|(j, v)| *v = 1.0f32.copysign(w(j))),
++        10 => x
++            .iter_mut()
++            .enumerate()
++            .for_each(|(j, v)| *v = -(1.0f32.copysign(w(j)))),
++        11 => x[rng.below(cols)] = f32::NAN,
++        // Around the size where a block starts to count as silence.
++        12 => {
++            for (b, block) in x.chunks_mut(X_BLOCK).enumerate() {
++                let size = [1e-30f32, 1e-30f32.next_down(), 1e-30f32.next_up(), -0.0][b % 4];
++                block.iter_mut().for_each(|v| *v = size.copysign(*v));
++            }
++        }
++        13 => x[cols - 1] = [f32::INFINITY, f32::NEG_INFINITY][rng.below(2)],
++        _ => {}
++    }
++    x
++}
++
++fn product(rng: &mut Rng, format: Format, rows: usize, cols: usize, n: usize, kind: usize) -> Product {
++    let weights = match format {
++        Format::F32 => Weights::Plain(rng.normals(rows * cols, 0.02)),
++        _ => Weights::Integers(integers(rng, rows, cols, format, kind)),
++    };
++    let mut x = Vec::with_capacity(n * cols);
++    for i in 0..n {
++        // The output whose weights the kinds 9 and 10 below follow.
++        let output = match i % 4 {
++            0 | 1 => heavy_row(rows, kind),
++            3 => rng.below(rows),
++            _ => i % rows,
++        };
++        let sign = |j: usize| match &weights {
++            Weights::Plain(w) => w[output * cols + j],
++            Weights::Integers(q) => {
++                q.w[output * cols + j] as f32 * q.sw[output * q.groups() + j / w_group(format)] as f32
++            }
++        };
++        // Full lanes overflow only when all products have the same sign.
++        let input = match kind % WEIGHT_KINDS >= 6 && i % 5 != 4 {
++            true => 9 + i / 2 % 2,
++            false => (i + kind) % INPUT_KINDS,
++        };
++        x.extend(input_row(rng, input, cols, sign));
++    }
++    Product {
++        name: format!("{format:?} {cols}->{rows} n={n} weights {}", kind % WEIGHT_KINDS),
++        rows,
++        cols,
++        n,
++        weights,
++        x,
++        bias: (kind % 3 != 0).then(|| rng.normals(rows, 0.5)),
++    }
++}
++
++/// Every number of rows from 1 to 40, each with small odd shapes and all kinds of weights and inputs.
++pub fn small_products(mut f: impl FnMut(Product)) {
++    let mut rng = Rng(0x51);
++    let mut kind = 0;
++    for format in [Format::Q4, Format::Q8, Format::F32] {
++        for n in 1..=40 {
++            let odd = [
++                (1 + rng.below(80), 1 + rng.below(700)),
++                (1 + rng.below(80), 1 + rng.below(300)),
++                (1 + rng.below(30), 1 + rng.below(40)),
++            ];
++            for (rows, cols) in [(24, 128), (48, 256), (17, 384), (33, 2304)].into_iter().chain(odd) {
++                f(product(&mut rng, format, rows, cols, n, kind));
++                kind += 1;
++            }
++        }
++    }
++}
++
++/// The shapes of the model itself, with the numbers of rows the engine uses and those around the borders of the kernels.
++pub fn engine_products(mut f: impl FnMut(Product)) {
++    const ENCODER: &[usize] = &[1, 5, 6, 7, 8, 9, 12, 16, 31, 32, 33, 40];
++    let shapes: [(Format, usize, usize, &[usize]); 17] = [
++        (Format::Q4, 4608, 768, ENCODER),
++        (Format::Q4, 768, 2304, ENCODER),
++        (Format::Q8, 4608, 768, &[1, 8, 32]),
++        (Format::Q8, 768, 2304, &[1, 8, 32]),
++        (Format::Q4, 2304, 768, &[1, 12, 32]),
++        (Format::Q4, 1536, 768, &[1, 12, 32]),
++        (Format::Q4, 768, 768, &[1, 12, 32]),
++        (Format::Q4, 768, 4096, &[1, 12, 32]),
++        (Format::Q4, 256, 256, &[1, 32, 40]),
++        (Format::F32, 256, 9, &[1, 32, 40]),
++        (Format::Q4, 2048, 1024, &[1, 2, 4, 6]),
++        (Format::Q4, 1024, 1024, &[1, 2, 4, 6]),
++        (Format::Q4, 1024, 768, &[1, 12, 32]),
++        (Format::Q4, 6144, 1024, &[1, 2, 4, 6]),
++        (Format::Q4, 1024, 3072, &[1, 2, 4, 6]),
++        (Format::Q4, 16384, 1024, &[1, 2, 3, 4]),
++        (Format::Q8, 16384, 1024, &[1]),
++    ];
++    let mut rng = Rng(0x52);
++    let mut kind = 0;
++    for (format, rows, cols, ns) in shapes {
++        for n in ns {
++            f(product(&mut rng, format, rows, cols, *n, kind));
++            kind += 1;
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------
++// Everything else
++// ---------------------------------------------------------------------------------------------------------------------------
++
++/// Values for a helper of one input.
++fn values(rng: &mut Rng, n: usize, kind: usize) -> Vec<f32> {
++    let mut x = rng.normals(n, [0.1, 1.0, 10.0, 100.0][kind % 4]);
++    if kind % 2 == 1 {
++        let special = [
++            0.0, -0.0, 88.0, -87.0, 88.37, -87.33, -104.0, 200.0, -2000.0, 1e-30, 3e4, 1e-40, -20.79, 65504.0, 65520.0,
++        ];
++        for v in x.iter_mut() {
++            if rng.below(3) == 0 {
++                *v = special[rng.below(special.len())];
++            }
++        }
++    }
++    x
++}
++
++/// Whether every backend has to agree with `scalar` on this case to the last bit.
++pub fn exact(name: &str) -> bool {
++    ["gemm", "depthwise", "weighted_sum", "add_scaled", "rotate", "f16"]
++        .iter()
++        .any(|n| name.starts_with(n))
++}
++
++/// Calls `out` with a name and the bits of the result, for every kernel but `matmul`.
++pub fn helpers(b: &Backend, mut out: impl FnMut(String, Vec<u32>)) {
++    let mut rng = Rng(0x53);
++    let lengths = (0..=100).chain([127, 128, 129, 767, 768, 769, 2304, 3001]);
++    for n in lengths {
++        for kind in 0..4 {
++            let x = values(&mut rng, n, kind);
++            let up = rng.normals(n, 1.0);
++            let mut run = |what: &str, f: &dyn Fn(&mut Vec<f32>)| {
++                let mut y = x.clone();
++                f(&mut y);
++                out(format!("{what} n={n} kind {kind}"), bits(&y));
++            };
++            run("silu", &|y| (b.silu)(y));
++            run("swiglu", &|y| b.swiglu(&x, &up, y));
++            run("glu", &|y| b.glu(&up, &x, y));
++            run("add_scaled", &|y| b.add_scaled(y, &up, 0.37));
++            run("exp", &|y| {
++                y.iter_mut().for_each(|v| *v = v.min(88.3));
++                (b.exp)(y)
++            });
++            run("log", &|y| {
++                y.iter_mut().for_each(|v| *v = v.abs().max(1.2e-38));
++                (b.log)(y)
++            });
++            if n > 0 {
++                run("softmax", &|y| b.softmax_rows(y, n));
++                run("rms_norm", &|y| b.rms_norm(&x, &up, 2.44e-10, y));
++            }
++            if n % 2 == 0 {
++                let (cos, sin): (Vec<f32>, Vec<f32>) = (0..n / 2).map(|i| (i as f32).sin_cos()).unzip();
++                run("rotate", &|y| b.rotate(y, &cos, &sin));
++            }
++            run("f16 there and back", &|y| {
++                let mut half = vec![0u16; n];
++                b.f32_to_f16(&x, &mut half);
++                b.f16_to_f32(&half, y)
++            });
++        }
++    }
++    several_rows(b, &mut rng, &mut out);
++    gemm(b, &mut rng, &mut out);
++    depthwise(b, &mut rng, &mut out);
++    attention(b, &mut rng, &mut out);
++}
++
++fn several_rows(b: &Backend, rng: &mut Rng, out: &mut impl FnMut(String, Vec<u32>)) {
++    for rows in 1..=40 {
++        for cols in [96, 128, 768, 1 + rng.below(200)] {
++            let x = rng.normals(rows * cols, 3.0);
++            let weight = rng.normals(cols, 1.0);
++            let mut y = x.clone();
++            b.softmax_rows(&mut y, cols);
++            out(format!("softmax {rows} rows of {cols}"), bits(&y));
++            b.rms_norm(&x, &weight, 2.44e-10, &mut y);
++            out(format!("rms_norm {rows} rows of {cols}"), bits(&y));
++        }
++    }
++}
++
++fn gemm(b: &Backend, rng: &mut Rng, out: &mut impl FnMut(String, Vec<u32>)) {
++    for m in 1..=40 {
++        for case in 0..4 {
++            let (n, k) = match case {
++                0 => (96, 125),
++                1 => (125, 96),
++                _ => (1 + rng.below(90), rng.below(600)),
++            };
++            let (sa, sb, sc) = (k + rng.below(5), n + rng.below(5), n + rng.below(5));
++            // As short as allowed: nothing after the last value of the last row.
++            let a = rng.normals(if k > 0 { (m - 1) * sa + k } else { 0 }, 1.0);
++            let w = rng.normals(if k > 0 { (k - 1) * sb + n } else { 0 }, 1.0);
++            let mut c = vec![9.0; (m - 1) * sc + n];
++            b.gemm_f32(m, n, k, &a, sa, &w, sb, &mut c, sc, &mut Scratch::new());
++            for row in c.chunks(sc) {
++                assert!(
++                    row[n..].iter().all(|v| *v == 9.0),
++                    "gemm {m}x{n}x{k} writes between rows"
++                );
++            }
++            out(format!("gemm {m}x{n} depth {k}"), bits(&c));
++        }
++    }
++}
++
++fn depthwise(b: &Backend, rng: &mut Rng, out: &mut impl FnMut(String, Vec<u32>)) {
++    for t in 0..=40 {
++        for ch in [768, 256, 1 + rng.below(100), 1 + rng.below(100)] {
++            let (x, kernel, bias) = (rng.normals(t * ch, 1.0), rng.normals(9 * ch, 1.0), rng.normals(ch, 1.0));
++            let mut y = vec![1.0; t * ch];
++            b.depthwise_9(&x, t, ch, &kernel, &bias, &mut y);
++            out(format!("depthwise {t} frames of {ch}"), bits(&y));
++            let rows: Vec<Vec<f32>> = (0..9).map(|_| rng.normals(ch, 1.0)).collect();
++            let mut y = vec![1.0; ch];
++            b.weighted_sum_9(std::array::from_fn(|i| &rows[i][..]), &kernel, &bias, &mut y);
++            out(format!("weighted_sum of {ch}, {t}"), bits(&y));
++        }
++    }
++}
++
++/// Keys, values and queries of one head, packed for a backend.
++pub struct Head {
++    pub t: usize,
++    pub head: usize,
++    pub stride: usize,
++    pub n: usize,
++    pub packed: Vec<f32>,
++    pub q: Vec<f32>,
++}
++
++impl Head {
++    pub fn new(b: &Backend, rng: &mut Rng, t: usize, head: usize, n: usize, peak: f32) -> Head {
++        let (sk, sv, stride) = (head + rng.below(5), head + rng.below(5), head + rng.below(5));
++        let long = |frames: usize, stride: usize| if frames > 0 { (frames - 1) * stride + head } else { 0 };
++        let k = rng.normals(long(t, sk), peak);
++        let v = rng.normals(long(t, sv), 1.0);
++        let q = rng.normals(long(n, stride), 1.0);
++        let mut packed = vec![f32::NAN; (b.attention_len)(t, head)];
++        b.attention_pack(&k, sk, &v, sv, t, head, &mut packed);
++        Head {
++            t,
++            head,
++            stride,
++            n,
++            packed,
++            q,
++        }
++    }
++
++    /// Rows `from` to `to` of the result, with whatever stands between the rows.
++    pub fn run(&self, b: &Backend, from: usize, to: usize, seen: Option<&mut [f32]>, s: &mut Scratch) -> Vec<f32> {
++        let end = ((to - 1) * self.stride + self.head).max(from * self.stride);
++        let mut q = self.q[from * self.stride..end].to_vec();
++        b.attention(&self.packed, self.t, self.head, &mut q, self.stride, to - from, seen, s);
++        for (row, before) in q
++            .chunks(self.stride)
++            .zip(self.q[from * self.stride..end].chunks(self.stride))
++        {
++            assert_eq!(row[self.head..], before[self.head..], "attention writes between rows");
++        }
++        q
++    }
++}
++
++fn attention(b: &Backend, rng: &mut Rng, out: &mut impl FnMut(String, Vec<u32>)) {
++    for n in 1..=40 {
++        for t in [1, 15, 16, 17, 40, 125, 1 + rng.below(438)] {
++            for head in [96, 128, 1 + rng.below(130)] {
++                let peak = [0.05, 0.3, 4.0][(n + t) % 3];
++                let h = Head::new(b, rng, t, head, n, peak);
++                let mut seen = vec![1.0; t];
++                let q = h.run(b, 0, n, Some(&mut seen), &mut Scratch::new());
++                let what = format!("attention {n} rows, {t} frames of {head}, peak {peak}");
++                out(format!("{what}: seen"), bits(&seen));
++                out(what, bits(&q));
++            }
++        }
++    }
++}
+diff --git a/tests/strict/guard.rs b/tests/strict/guard.rs
+new file mode 100644
+index 0000000..da80df3
+--- /dev/null
++++ b/tests/strict/guard.rs
+@@ -0,0 +1,194 @@
++//! An allocator that puts every allocation of 64 bytes or more between two pages that nobody may touch.
++//!
++//! By default a buffer ends right before the second page, so one byte read or written past its end crashes the test. Its start
++//! then lands on whatever boundary its size gives, so slices of f32 are rarely aligned to a vector. With [`front`] a buffer
++//! starts right behind the first page instead, which catches what reads before the start.
++//! New memory is filled with 0xff (NaN as f32), so values that were never written show up in results.
++//!
++//! What it cannot see: arrays on the stack, reads of up to 63 bytes past a 64-byte aligned buffer whose size is not a multiple
++//! of its alignment (writes there are found when it is freed), and `prefetch`, which never faults.
++
++use std::alloc::{GlobalAlloc, Layout, System};
++use std::cell::Cell;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++pub struct Guard;
++
++#[global_allocator]
++static GUARD: Guard = Guard;
++
++const SMALLEST: usize = 64;
++const FRESH: u8 = 0xff;
++const CANARY: u8 = 0xa5;
++
++static GUARDED: AtomicUsize = AtomicUsize::new(0);
++
++thread_local! {
++    static FRONT: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Where buffers of this thread go from now on: right behind the first forbidden page, or right before the second one.
++pub fn front(yes: bool) {
++    FRONT.with(|f| f.set(yes));
++}
++
++/// How many buffers have been guarded so far. A test that proves nothing would leave it at zero.
++pub fn count() -> usize {
++    GUARDED.load(Ordering::Relaxed)
++}
++
++fn guarded(layout: Layout) -> bool {
++    layout.size() >= SMALLEST && layout.align() <= os::page()
++}
++
++/// The accessible pages of an allocation. Both placements start in the first of them.
++fn pages(p: *mut u8, layout: Layout) -> (*mut u8, usize) {
++    let page = os::page();
++    (p.wrapping_sub(p as usize % page), layout.size().next_multiple_of(page))
++}
++
++// SAFETY: small requests go to the system allocator. Every other one gets pages of its own, large enough for its size and
++// aligned as asked, and `dealloc` finds them again from the pointer and the layout alone.
++unsafe impl GlobalAlloc for Guard {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        if !guarded(layout) {
++            // SAFETY: the caller's promise is passed on.
++            return unsafe { System.alloc(layout) };
++        }
++        // SAFETY: `map` returns `len` fresh accessible bytes or null.
++        unsafe {
++            let p = self.alloc_zeroed(layout);
++            if !p.is_null() {
++                p.write_bytes(FRESH, layout.size());
++            }
++            p
++        }
++    }
++
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        if !guarded(layout) {
++            // SAFETY: the caller's promise is passed on.
++            return unsafe { System.alloc_zeroed(layout) };
++        }
++        let len = layout.size().next_multiple_of(os::page());
++        // SAFETY: all offsets stay inside the `len` bytes just mapped.
++        unsafe {
++            let data = os::map(len);
++            if data.is_null() {
++                return data;
++            }
++            let room = len - layout.size();
++            let at = match FRONT.try_with(Cell::get).unwrap_or(false) {
++                true => 0,
++                false => room / layout.align() * layout.align(),
++            };
++            data.write_bytes(CANARY, at);
++            data.add(at + layout.size()).write_bytes(CANARY, room - at);
++            GUARDED.fetch_add(1, Ordering::Relaxed);
++            data.add(at)
++        }
++    }
++
++    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
++        if !guarded(layout) {
++            // SAFETY: the caller's promise is passed on.
++            return unsafe { System.dealloc(p, layout) };
++        }
++        let (data, len) = pages(p, layout);
++        // SAFETY: these are the pages `alloc_zeroed` mapped.
++        unsafe {
++            let all = std::slice::from_raw_parts(data, len);
++            let at = p as usize - data as usize;
++            let beside = all[..at].iter().chain(&all[at + layout.size()..]);
++            if beside.copied().any(|b| b != CANARY) {
++                eprintln!("a write beside a buffer of {} bytes", layout.size());
++                std::process::abort();
++            }
++            os::unmap(data, len);
++        }
++    }
++}
++
++#[cfg(unix)]
++mod os {
++    use std::ffi::c_void;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    unsafe extern "C" {
++        fn mmap(at: *mut c_void, len: usize, protection: i32, flags: i32, file: i32, offset: i64) -> *mut c_void;
++        fn munmap(at: *mut c_void, len: usize) -> i32;
++        fn mprotect(at: *mut c_void, len: usize, protection: i32) -> i32;
++        fn getpagesize() -> i32;
++    }
++
++    const NONE: i32 = 0;
++    const READ_WRITE: i32 = 3;
++    /// Private and not from a file.
++    const FLAGS: i32 = if cfg!(target_vendor = "apple") { 0x1002 } else { 0x22 };
++
++    pub fn page() -> usize {
++        static PAGE: AtomicUsize = AtomicUsize::new(0);
++        match PAGE.load(Ordering::Relaxed) {
++            0 => {
++                // SAFETY: no conditions.
++                let page = unsafe { getpagesize() } as usize;
++                PAGE.store(page, Ordering::Relaxed);
++                page
++            }
++            page => page,
++        }
++    }
++
++    /// `len` accessible bytes (whole pages) with a forbidden page on both sides, or null.
++    pub unsafe fn map(len: usize) -> *mut u8 {
++        // SAFETY: a new mapping at an address the system chooses; only its inner pages are opened.
++        unsafe {
++            let all = mmap(std::ptr::null_mut(), len + 2 * page(), NONE, FLAGS, -1, 0);
++            if all as isize == -1 {
++                return std::ptr::null_mut();
++            }
++            let data = all.cast::<u8>().add(page());
++            if mprotect(data.cast(), len, READ_WRITE) != 0 {
++                return std::ptr::null_mut();
++            }
++            data
++        }
++    }
++
++    pub unsafe fn unmap(data: *mut u8, len: usize) {
++        // SAFETY: the caller hands back what `map` gave out.
++        unsafe { munmap(data.sub(page()).cast(), len + 2 * page()) };
++    }
++}
++
++#[cfg(windows)]
++mod os {
++    use std::ffi::c_void;
++
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn VirtualAlloc(at: *mut c_void, len: usize, kind: u32, protection: u32) -> *mut c_void;
++        fn VirtualFree(at: *mut c_void, len: usize, kind: u32) -> i32;
++    }
++
++    pub fn page() -> usize {
++        4096
++    }
++
++    /// `len` accessible bytes (whole pages) with a forbidden page on both sides, or null.
++    pub unsafe fn map(len: usize) -> *mut u8 {
++        // SAFETY: reserves address space, then opens its inner pages.
++        unsafe {
++            let all = VirtualAlloc(std::ptr::null_mut(), len + 2 * page(), 0x2000, 1).cast::<u8>();
++            if all.is_null() {
++                return all;
++            }
++            VirtualAlloc(all.add(page()).cast(), len, 0x1000, 4).cast()
++        }
++    }
++
++    pub unsafe fn unmap(data: *mut u8, _len: usize) {
++        // SAFETY: the caller hands back what `map` gave out.
++        unsafe { VirtualFree(data.sub(page()).cast(), 0, 0x8000) };
++    }
++}
+diff --git a/tests/strict/main.rs b/tests/strict/main.rs
+new file mode 100644
+index 0000000..4333d69
+--- /dev/null
++++ b/tests/strict/main.rs
+@@ -0,0 +1,330 @@
++//! The strictest cheap answer to "does it still compute the same?", for every backend this CPU can run.
++//!
++//! Unit tests next to the kernels ask whether results are right. These ask what those miss: does a kernel touch memory that is
++//! not its own (every buffer ends at a page that crashes the test), does it work from any address, with every number of rows
++//! from 1 to 40 and with the largest values the format allows, does it keep the caller's registers, and do threads get the same.
++//!
++//! `cargo test --release --test strict`. A crash (SIGSEGV or SIGBUS) is a finding too: run again with `STRICT_SHOW=1` and
++//! `-- --nocapture --test-threads=1`, and the last line names the case. `STRICT_EXPECT=avx2` fails unless that backend is the
++//! one the program would use.
++
++mod abi;
++mod cases;
++mod guard;
++
++use cases::{Head, Product, Rng, Weights, bits};
++use quill::kernels::{Backend, Format, Packed, Scratch, available, best, matmul, scalar};
++use std::process::Command;
++
++fn others() -> Vec<&'static Backend> {
++    let mut all = available();
++    assert_eq!(all.pop().map(|b| b.name), Some("scalar"));
++    assert!(!all.is_empty(), "no fast backend to test on this CPU");
++    all
++}
++
++fn show(what: &str) {
++    if std::env::var_os("STRICT_SHOW").is_some() {
++        eprintln!("{what}");
++    }
++}
++
++fn same(got: &[u32], want: &[u32], what: &str) {
++    assert_eq!(got.len(), want.len(), "{what}");
++    if let Some(i) = (0..got.len()).find(|i| got[*i] != want[*i]) {
++        let wrong = got.iter().zip(want).filter(|(a, b)| a != b).count();
++        let (a, b) = (f32::from_bits(got[i]), f32::from_bits(want[i]));
++        panic!("{what}: value {i} is {a:e}, not {b:e}; {wrong} of {} differ", got.len());
++    }
++}
++
++fn pack(b: &'static Backend, p: &Product) -> Packed {
++    match &p.weights {
++        Weights::Plain(w) => Packed::from_f32_with(b, w, p.rows, p.cols, Format::F32),
++        Weights::Integers(q) => Packed::from_integers_with(b, q),
++    }
++}
++
++fn product(w: &Packed, p: &Product, s: &mut Scratch) -> Vec<u32> {
++    let mut y = vec![7.0; p.n * p.rows];
++    matmul(w, &p.x, p.n, p.bias.as_deref(), &mut y, s);
++    bits(&y)
++}
++
++fn check_product(b: &'static Backend, p: &Product, used: &mut Scratch) {
++    let what = format!("{} {}", b.name, p.name);
++    show(&what);
++    let want = product(&pack(&scalar::BACKEND, p), p, &mut Scratch::new());
++    let w = pack(b, p);
++    // New working memory is exactly as large as this case asks for, so a write past its end is caught. Used memory is larger
++    // and full of old numbers.
++    same(&product(&w, p, &mut Scratch::new()), &want, &what);
++    same(&product(&w, p, used), &want, &format!("{what}, used working memory"));
++}
++
++#[test]
++fn small_products_are_exact_and_stay_inside_their_memory() {
++    let before = guard::count();
++    for b in others() {
++        for front in [false, true] {
++            guard::front(front);
++            let mut used = Scratch::new();
++            cases::small_products(|p| check_product(b, &p, &mut used));
++        }
++    }
++    assert!(guard::count() > before + 1000, "nothing was guarded");
++}
++
++#[test]
++fn the_shapes_of_the_model_are_exact() {
++    for b in others() {
++        let mut used = Scratch::new();
++        cases::engine_products(|p| check_product(b, &p, &mut used));
++    }
++}
++
++#[test]
++fn everything_else_stays_inside_its_memory() {
++    let mut want = vec![];
++    cases::helpers(&scalar::BACKEND, |name, values| want.push((name, values)));
++    for b in others() {
++        for front in [false, true] {
++            guard::front(front);
++            let mut i = 0;
++            cases::helpers(b, |name, values| {
++                show(&format!("{} {name}", b.name));
++                assert_eq!(name, want[i].0);
++                if cases::exact(&name) {
++                    same(&values, &want[i].1, &format!("{} {name}", b.name));
++                }
++                i += 1;
++            });
++            assert_eq!(i, want.len());
++        }
++    }
++}
++
++/// A value must not depend on where it stands or on what stands beside it, or threads would change the text.
++#[test]
++fn a_value_does_not_depend_on_its_place() {
++    let mut rng = Rng(0x61);
++    for b in others() {
++        for n in 1..=70 {
++            let (x, up) = (rng.normals(n, 5.0), rng.normals(n, 1.0));
++            type Helper = fn(&Backend, &[f32], &[f32], &mut [f32]);
++            let all: [(&str, Helper); 6] = [
++                ("silu", |b, x, _, y| {
++                    y.copy_from_slice(x);
++                    (b.silu)(y)
++                }),
++                ("exp", |b, x, _, y| {
++                    y.copy_from_slice(x);
++                    (b.exp)(y)
++                }),
++                ("log", |b, x, _, y| {
++                    y.iter_mut().zip(x).for_each(|(y, x)| *y = x.abs().max(1e-30));
++                    (b.log)(y)
++                }),
++                ("swiglu", |b, x, up, y| b.swiglu(x, up, y)),
++                ("glu", |b, x, up, y| b.glu(up, x, y)),
++                ("add_scaled", |b, x, up, y| {
++                    y.copy_from_slice(up);
++                    b.add_scaled(y, x, 0.37)
++                }),
++            ];
++            for (name, f) in all {
++                let mut together = vec![0.0; n];
++                f(b, &x, &up, &mut together);
++                let mut alone = vec![0.0; n];
++                for i in 0..n {
++                    f(b, &x[i..=i], &up[i..=i], &mut alone[i..=i]);
++                }
++                same(&bits(&alone), &bits(&together), &format!("{} {name} n={n}", b.name));
++            }
++        }
++    }
++}
++
++/// Splits rows among threads as the engine does. Every thread has its own working memory; the weights are shared.
++fn split<T: Send>(threads: usize, rows: usize, work: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
++    std::thread::scope(|scope| {
++        let handles: Vec<_> = (0..threads)
++            .map(|i| (i * rows / threads, (i + 1) * rows / threads))
++            .filter(|(from, to)| from < to)
++            .map(|(from, to)| {
++                let work = &work;
++                scope.spawn(move || work(from, to))
++            })
++            .collect();
++        handles.into_iter().map(|h| h.join().unwrap()).collect()
++    })
++}
++
++#[test]
++fn one_two_and_six_threads_get_the_same() {
++    let mut rng = Rng(0x62);
++    for b in others() {
++        for case in 0..12 {
++            let (rows, cols, n) = [(768, 768, 40), (61, 2304, 33), (4608, 768, 13)][case % 3];
++            let format = [Format::Q4, Format::Q4, Format::Q8, Format::F32][case % 4];
++            let w = Packed::from_f32_with(b, &rng.normals(rows * cols, 0.02), rows, cols, format);
++            let x = rng.normals(n * cols, 1.0);
++            let run = |from: usize, to: usize| {
++                let mut y = vec![0.0; (to - from) * rows];
++                matmul(
++                    &w,
++                    &x[from * cols..to * cols],
++                    to - from,
++                    None,
++                    &mut y,
++                    &mut Scratch::new(),
++                );
++                bits(&y)
++            };
++            let one = run(0, n);
++            for threads in [1, 2, 6, 6, 6] {
++                let what = format!("{} {format:?} {cols}->{rows} n={n}, {threads} threads", b.name);
++                same(&split(threads, n, run).concat(), &one, &what);
++            }
++        }
++        for n in 1..=40 {
++            let h = Head::new(b, &mut rng, 125, 96, n, 0.3);
++            let run = |from: usize, to: usize| {
++                let q = h.run(b, from, to, None, &mut Scratch::new());
++                q.chunks(h.stride)
++                    .flat_map(|row| bits(&row[..h.head]))
++                    .collect::<Vec<u32>>()
++            };
++            let one = run(0, n);
++            for threads in [2, 6, n] {
++                let what = format!("{} attention, {n} rows, {threads} threads", b.name);
++                same(&split(threads, h.n, run).concat(), &one, &what);
++            }
++        }
++    }
++}
++
++#[test]
++fn kernels_keep_the_registers_and_flags_of_their_caller() {
++    let mut rng = Rng(0x63);
++    let (rows, cols) = (53, 300);
++    let kept = |what: String, result: Result<(), String>| {
++        if let Err(e) = result {
++            panic!("{what}: {e}");
++        }
++    };
++    for b in others() {
++        let w = rng.normals(rows * cols, 0.02);
++        for n in 1..=40 {
++            let x = rng.normals(n * cols, 1.0);
++            let mut y = vec![0.0; n * rows];
++            let mut s = Scratch::new();
++            for format in [Format::F32, Format::Q8, Format::Q4] {
++                let p = Packed::from_f32_with(b, &w, rows, cols, format);
++                kept(
++                    format!("{} matmul {format:?} n={n}", b.name),
++                    abi::check_closure(|| (b.matmul)(&p, &x, n, None, &mut y, &mut s)),
++                );
++            }
++            let h = Head::new(b, &mut rng, 77, 96, n, 0.3);
++            let mut q = h.q.clone();
++            kept(
++                format!("{} attention n={n}", b.name),
++                abi::check_closure(|| (b.attention)(&h.packed, h.t, h.head, &mut q, h.stride, n, None, &mut s)),
++            );
++            let (m, k) = (n, 77);
++            let (a, c) = (rng.normals(m * k, 1.0), rng.normals(k * 50, 1.0));
++            let mut d = vec![0.0; m * 50];
++            kept(
++                format!("{} gemm m={m}", b.name),
++                abi::check_closure(|| (b.gemm_f32)(m, 50, k, &a, k, &c, 50, &mut d, 50, &mut s)),
++            );
++            let (kernel, bias) = (rng.normals(9 * 50, 1.0), rng.normals(50, 1.0));
++            let frames = rng.normals(n * 50, 1.0);
++            let mut to = vec![0.0; n * 50];
++            kept(
++                format!("{} depthwise t={n}", b.name),
++                abi::check_closure(|| (b.depthwise_9)(&frames, n, 50, &kernel, &bias, &mut to)),
++            );
++            let mut v = rng.normals(n, 1.0);
++            let u = v.clone();
++            let mut half = vec![0u16; n];
++            let what = |name: &str| format!("{} {name} n={n}", b.name);
++            kept(what("silu"), abi::check_closure(|| (b.silu)(&mut v)));
++            kept(what("exp"), abi::check_closure(|| (b.exp)(&mut v)));
++            kept(what("log"), abi::check_closure(|| (b.log)(&mut v)));
++            kept(what("swiglu"), abi::check_closure(|| (b.swiglu)(&u, &u, &mut v)));
++            kept(what("glu"), abi::check_closure(|| (b.glu)(&u, &u, &mut v)));
++            kept(what("softmax"), abi::check_closure(|| (b.softmax_rows)(&mut v, n)));
++            kept(
++                what("rms_norm"),
++                abi::check_closure(|| (b.rms_norm)(&u, &u, 1e-9, &mut v)),
++            );
++            kept(
++                what("add_scaled"),
++                abi::check_closure(|| (b.add_scaled)(&mut v, &u, 0.5)),
++            );
++            kept(what("f32_to_f16"), abi::check_closure(|| (b.f32_to_f16)(&u, &mut half)));
++            kept(what("f16_to_f32"), abi::check_closure(|| (b.f16_to_f32)(&half, &mut v)));
++        }
++    }
++}
++
++/// The checks above are worth something only if they fail when they should.
++#[test]
++fn broken_functions_are_noticed() {
++    let check = |f: extern "C" fn()| {
++        // SAFETY: these functions take nothing and disturb only what `check` puts back.
++        unsafe { abi::check(f as *const (), [0; 6]) }
++    };
++    extern "C" fn fine() {}
++    assert_eq!(check(fine), Ok(()));
++    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
++    {
++        assert!(check(abi::broken::general_register).is_err());
++        let state = check(abi::broken::control_state);
++        abi::broken::repair_control_state();
++        assert!(state.is_err());
++    }
++    #[cfg(target_arch = "aarch64")]
++    assert!(check(abi::broken::vector_register).is_err());
++}
++
++const BITE: &str = "STRICT_BITE";
++
++/// Reads one byte beside a buffer, in a process of its own, and expects it to die.
++#[test]
++fn forbidden_pages_bite() {
++    if let Ok(how) = std::env::var(BITE) {
++        guard::front(how == "before");
++        let buffer = vec![1u8; 300];
++        let p = buffer.as_ptr();
++        let at = match how.as_str() {
++            "before" => p.wrapping_sub(1),
++            "after" => p.wrapping_add(300),
++            _ => p,
++        };
++        // SAFETY: none. This is the mistake that has to crash.
++        std::hint::black_box(unsafe { at.read_volatile() });
++        return;
++    }
++    for (how, survives) in [("inside", true), ("before", false), ("after", false)] {
++        let run = Command::new(std::env::current_exe().unwrap())
++            .args(["--exact", "forbidden_pages_bite"])
++            .env(BITE, how)
++            .output()
++            .unwrap();
++        assert_eq!(run.status.success(), survives, "a read {how} a buffer: {}", run.status);
++    }
++}
++
++#[test]
++fn the_expected_backend_is_in_use() {
++    use std::io::Write;
++    let names: Vec<_> = available().iter().map(|b| b.name).collect();
++    let text = format!("strict: tested {}, in use {}\n", names.join(", "), best().name);
++    std::io::stderr().write_all(text.as_bytes()).unwrap();
++    if let Ok(name) = std::env::var("STRICT_EXPECT") {
++        assert_eq!(best().name, name);
++    }
++}
+diff --git a/tests/trap.py b/tests/trap.py
+new file mode 100644
+index 0000000..24e3c7e
+--- /dev/null
++++ b/tests/trap.py
+@@ -0,0 +1,161 @@
++"""Does a program really run the code that somebody says it runs?
++
++    trap.py OLD NEW                              do the two programs hold different machine code at all?
++    trap.py PROGRAM --function REGEX -- ARGS...  which functions with such a name are reached when it runs with ARGS?
++    trap.py PROGRAM --instruction REGEX -- ARGS...  the same for functions that hold such an instruction (vpdpbusd, smmla)
++
++For the last two, a copy of the program gets a breakpoint instruction in the first place of the function, or over every such
++instruction in it. If the copy dies of that breakpoint, the code is in use; if it ends as usual, it is not. That needs no
++profiler and no debugger. Inlined functions have no name of their own: look for an instruction then.
++Exit code: 0 different code or something reached, 1 the same code or nothing reached, 2 it could not be tested.
++Needs `objdump`. Linux, and macOS with the command line tools.
++"""
++import argparse
++import hashlib
++import os
++import re
++import shutil
++import signal
++import struct
++import subprocess
++import sys
++import tempfile
++
++MOST = 60
++
++
++def segments(data):
++    """(address, offset in the file, size, holds code) for everything that is loaded."""
++    if data[:4] == b"\x7fELF":
++        start, size, count = struct.unpack_from("<Q", data, 32)[0], *struct.unpack_from("<HH", data, 54)
++        for i in range(count):
++            kind, flags, offset, address, _, length = struct.unpack_from("<IIQQQQ", data, start + i * size)
++            if kind == 1:
++                yield address, offset, length, bool(flags & 1)
++    elif data[:4] == b"\xcf\xfa\xed\xfe":
++        at = 32
++        for _ in range(struct.unpack_from("<I", data, 16)[0]):
++            kind, size = struct.unpack_from("<II", data, at)
++            if kind == 0x19:
++                address, _, offset, length = struct.unpack_from("<QQQQ", data, at + 24)
++                yield address, offset, length, bool(struct.unpack_from("<I", data, at + 60)[0] & 4)
++            at += size
++    else:
++        sys.exit("neither an ELF nor a 64-bit Mach-O program")
++
++
++def code_section(path):
++    """The machine code alone: names, line tables and build ids may differ without any difference in what runs."""
++    data = open(path, "rb").read()
++    if data[:4] == b"\x7fELF":
++        start = struct.unpack_from("<Q", data, 40)[0]
++        size, count, names = struct.unpack_from("<HHH", data, 58)
++        rows = [struct.unpack_from("<IIQQQQ", data, start + i * size) for i in range(count)]
++        text = rows[names][4]
++        for name, _, _, _, offset, length in rows:
++            if data[text + name :].startswith(b".text\0"):
++                return data[offset : offset + length]
++    else:
++        at = 32
++        for _ in range(struct.unpack_from("<I", data, 16)[0]):
++            kind, size = struct.unpack_from("<II", data, at)
++            if kind == 0x19:
++                for i in range(struct.unpack_from("<I", data, at + 64)[0]):
++                    s = at + 72 + i * 80
++                    if data[s : s + 16].rstrip(b"\0") == b"__text":
++                        length, offset = struct.unpack_from("<QI", data, s + 40)
++                        return data[offset : offset + length]
++            at += size
++    sys.exit(f"{path}: no code section")
++
++
++def places(path, function, instruction):
++    """name -> addresses where a breakpoint goes."""
++    tool = subprocess.Popen(["objdump", "-d", "--demangle", path], stdout=subprocess.PIPE, text=True, errors="replace")
++    found, name, start = {}, None, None
++    for line in tool.stdout:
++        head = re.match(r"^([0-9a-f]+) <(.*)>:$", line.rstrip())
++        if head:
++            name, start = head[2], int(head[1], 16)
++            if function and re.search(function, name):
++                found[f"{name} at {start:#x}"] = [start]
++        elif instruction and name:
++            one = re.match(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{2,8} ?)+\s+(\S.*)$", line)
++            if one and re.search(instruction, one[2]):
++                found.setdefault(f"{name} at {start:#x}", []).append(int(one[1], 16))
++    if tool.wait():
++        sys.exit("objdump failed")
++    return found
++
++
++def offset_of(parts, address):
++    for start, offset, length, code in parts:
++        if code and start <= address < start + length:
++            return offset + address - start
++    sys.exit(f"{address:#x} is not in the code")
++
++
++def main():
++    p = argparse.ArgumentParser(usage=__doc__)
++    p.add_argument("program")
++    p.add_argument("other", nargs="?")
++    p.add_argument("--function")
++    p.add_argument("--instruction")
++    own, args = sys.argv[1:], []
++    if "--" in own:
++        args = own[own.index("--") + 1 :]
++        own = own[: own.index("--")]
++    o = p.parse_args(own)
++
++    if o.other:
++        a, b = (code_section(f) for f in (o.program, o.other))
++        for path, code in ((o.program, a), (o.other, b)):
++            print(f"{hashlib.sha256(code).hexdigest()[:16]} {len(code):>9} bytes of code  {path}")
++        print("the code is THE SAME" if a == b else "the code differs")
++        return int(a == b)
++
++    data = open(o.program, "rb").read()
++    parts = list(segments(data))
++    arm = (data[18] == 183) if data[:4] == b"\x7fELF" else struct.unpack_from("<I", data, 4)[0] == 0x0100000C
++    trap = b"\x00\x00\x20\xd4" if arm else b"\xcc"
++    found = places(o.program, o.function, o.instruction)
++    if not found:
++        print("nothing in the program matches")
++        return 1
++    print(f"{len(found)} functions match" + (f", the first {MOST} are tried" if len(found) > MOST else ""))
++    folder = tempfile.mkdtemp()
++    reached = 0
++    try:
++        copy = os.path.join(folder, "copy")
++
++        def run(addresses):
++            changed = bytearray(data)
++            for address in addresses:
++                at = offset_of(parts, address)
++                changed[at : at + len(trap)] = trap
++            with open(copy, "wb") as f:
++                f.write(changed)
++            os.chmod(copy, 0o755)
++            if data[:4] != b"\x7fELF":
++                subprocess.run(["codesign", "-f", "-s", "-", copy], check=True, stderr=subprocess.DEVNULL)
++            return subprocess.run([copy, *args], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
++
++        clean = run([])
++        if clean.returncode:
++            print(f"warning: without any change it ends with {clean.returncode}: {clean.stderr.decode(errors='replace')[:200]}")
++        if clean.returncode < 0:
++            print(f"the program dies without any change: {clean.returncode}\n{clean.stderr.decode(errors='replace')[-800:]}")
++            return 2
++        for name, addresses in list(found.items())[:MOST]:
++            code = run(addresses).returncode
++            hit = code == -signal.SIGTRAP
++            reached += hit
++            what = "REACHED" if hit else "not reached" if code == clean.returncode else f"ended with {code}"
++            print(f"  {what:<12} {len(addresses):>4} places  {name[:150]}")
++    finally:
++        shutil.rmtree(folder)
++    print(f"{reached} reached")
++    return int(reached == 0)
++
++
++sys.exit(main())
