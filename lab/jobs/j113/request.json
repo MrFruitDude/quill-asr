@@ -1,0 +1,50 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [
+  "lint",
+  "tests",
+  "tokens",
+  "live",
+  "speed"
+ ],
+ "copies": 6,
+ "rounds": 14,
+ "base": "v1",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {},
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {},
+   "patch": "p2.patch"
+  },
+  {
+   "name": "v3",
+   "env": {},
+   "patch": "p3.patch"
+  },
+  {
+   "name": "v4",
+   "env": {
+    "QUILL_KERNELS": "avx512-mixed"
+   },
+   "patch": "p4.patch"
+  },
+  {
+   "name": "v5",
+   "env": {
+    "QUILL_KERNELS": "avx2"
+   },
+   "patch": "p1.patch"
+  }
+ ]
+}
