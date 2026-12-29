@@ -79,6 +79,13 @@ impl Model {
         })
     }
 
+    /// For computers with little memory: every layer of the encoder gives its weights back to the system as soon as it has run.
+    /// Then only the decoder's stay, a fifth of all. The next clip gets the others from the system's cache, or from the disk if
+    /// there was no room for them. The texts are the same. It needs a file made by [`Model::pack`].
+    pub fn keep_small(&mut self) {
+        self.encoder.small = true;
+    }
+
     /// The tokens every text starts with.
     fn prompt(&self, request: &Request) -> Result<Vec<u32>> {
         let mode = if request.clean { "<|clean|>" } else { "<|verbatim|>" };
@@ -132,7 +139,7 @@ pub struct Transcript {
 /// For work that nobody will stop.
 static NEVER: AtomicBool = AtomicBool::new(false);
 
-/// How many pieces of a long recording are written at the same time.
+/// How many pieces of a long recording are written at the same time, unless [`Session::together`] says something else.
 const TOGETHER: usize = 4;
 
 /// The working memory for one clip at a time. Keep it for the next clip.
@@ -141,8 +148,11 @@ pub struct Session<'a> {
     pub workers: Vec<Worker>,
     /// Finished clips: neighbouring frames at least this similar (cosine) share their feed-forward in the encoder.
     pub share: Option<f32>,
+    /// Finished clips: how many pieces of a long recording are written at the same time, at least 1. More need more memory, and
+    /// less time, because they read the decoder's weights together. The texts are the same.
+    pub together: usize,
     rotary: encoder::Rotary,
-    /// One for a short clip, up to [`TOGETHER`] for a long one.
+    /// One for a short clip, up to `together` for a long one.
     pieces: Vec<Piece>,
     logits: Vec<f32>,
 }
@@ -192,6 +202,7 @@ impl<'a> Session<'a> {
             model,
             workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
             share: None,
+            together: TOGETHER,
             rotary: encoder::Rotary::new(&model.config.encoder),
             pieces: Vec::new(),
             logits: Vec::new(),
@@ -203,7 +214,7 @@ impl<'a> Session<'a> {
         let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
         while at < wav.len {
             let mut count = 0;
-            while at < wav.len && count < TOGETHER {
+            while at < wav.len && count < self.together.max(1) {
                 at += self.listen(count, wav, at, &prompt)?;
                 count += 1;
             }

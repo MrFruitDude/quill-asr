@@ -335,6 +335,14 @@ mod tests {
                 }
             }
         }
+        // Pages that were given back hold the same when they are read again.
+        let [a, b] = ["a", "b"].map(|name| packed.matrix(name, 2, 128).unwrap());
+        let both = b.bytes().reach(a.bytes()).unwrap();
+        assert!(both.len() >= a.bytes().len() + b.bytes().len());
+        let before = both.as_slice().to_vec();
+        both.release();
+        assert!(both.as_slice() == before);
+        assert!(both.reach(&Bytes::from_slice(&before)).is_none());
         std::fs::remove_file(from).unwrap();
         std::fs::remove_file(to).unwrap();
     }

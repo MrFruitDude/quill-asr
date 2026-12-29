@@ -64,6 +64,30 @@ impl Bytes {
         })
     }
 
+    /// Everything from the first of these bytes to the last of `other`, or the other way round, if both are in one file.
+    pub fn reach(&self, other: &Bytes) -> Option<Bytes> {
+        match (&self.owner, &other.owner) {
+            (Owner::File(a), Owner::File(b)) if Arc::ptr_eq(a, b) => Some(Bytes {
+                owner: self.owner.clone(),
+                range: self.range.start.min(other.range.start)..self.range.end.max(other.range.end),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Gives the pages of a mapped file back to the system. Whoever reads them next gets them again, from the system's cache or
+    /// from the file. This is only advice: a system that does not follow it keeps the pages. Memory of our own stays.
+    pub fn release(&self) {
+        #[cfg(unix)]
+        if let Owner::File(map) = &self.owner {
+            // SAFETY: the map is shared and read-only, and the file never changes (see `map`). So a page that comes back holds the
+            // same bytes, and nobody who holds a slice of it can tell.
+            let _ = unsafe {
+                map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, self.range.start, self.range.len())
+            };
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.range.len()
     }

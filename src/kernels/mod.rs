@@ -466,6 +466,11 @@ impl Packed {
         self.data.as_slice()
     }
 
+    /// The same bytes with their owner.
+    pub fn bytes(&self) -> &Bytes {
+        &self.data
+    }
+
     /// The real weights of one output, for a token embedding that shares its matrix with the output layer.
     pub fn row(&self, row: usize, out: &mut [f32]) {
         assert!(row < self.rows, "there is no row {row}");

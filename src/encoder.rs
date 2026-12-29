@@ -28,6 +28,8 @@ pub struct Encoder {
     subsampling: Subsampling,
     layers: Vec<Layer>,
     norm: Bytes,
+    /// Give the weights of every layer back to the system once it has run.
+    pub small: bool,
 }
 
 struct Layer {
@@ -382,6 +384,7 @@ impl Encoder {
             subsampling: Subsampling::load(source, config)?,
             layers: layers.collect::<Result<_>>()?,
             norm: source.vector("enc.norm", size.width)?,
+            small: false,
             size,
         })
     }
@@ -461,6 +464,9 @@ impl Encoder {
         );
         // From here on that is the place for the input of the depthwise convolution.
         let g = &mut rest[..t * width];
+        if self.small && count > 0 {
+            self.subsampling.release();
+        }
         // Groups may reach across blocks, so all frames go through one step before any goes on.
         let ask = |i: usize, x: &mut [f32], [q, k, v]: [&mut [f32]; 3], workers: &mut [Worker]| {
             share(workers, t, width, [x, q, k, v], |worker, range, [x, q, k, v]| {
@@ -539,6 +545,9 @@ impl Encoder {
             }
             if let Some((past, keep)) = &mut past {
                 past.keep_conv(i, &g[..*keep * width]);
+            }
+            if self.small {
+                self.layers[i].release();
             }
         }
         if let Some((past, keep)) = &mut past {
@@ -695,6 +704,15 @@ impl Layer {
             conv_out: source.linear_with_bias(&name("conv.out"), d, d)?,
         })
     }
+
+    /// Gives back the pages of all weights, which lie in the file in the order in which they are loaded above. Should another
+    /// file have another order, pages that are still needed go too and simply come back.
+    fn release(&self) {
+        let last = self.conv_out.bias.as_ref();
+        if let Some(all) = last.and_then(|last| self.ff1.norm.reach(last)) {
+            all.release();
+        }
+    }
 }
 
 /// Walks through `range` in blocks and hands out the matching rows of every buffer.
@@ -761,6 +779,14 @@ impl Subsampling {
             ],
             out: source.linear_with_bias("sub.out", config.encoder.width, inputs)?,
         })
+    }
+
+    /// As [`Layer::release`].
+    fn release(&self) {
+        let last = self.out.bias.as_ref();
+        if let Some(all) = last.and_then(|last| self.conv.weight.bytes().reach(last)) {
+            all.release();
+        }
     }
 
     /// Encoder frames `range` of the features `mel`, into `out`.

@@ -18,6 +18,8 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --threads 1       threads for the encoder
   --bits 32         32, 8 or 4 bits per weight, for a folder
   --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
+  --small           give the encoder's weights back to the system after every layer: a quarter of the memory, slightly slower
+  --together 4      pieces of a long recording that are written at once: fewer need less memory and more time
   --json            one line of JSON per clip
   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
                     Without clips: serve calls over standard input and output (src/serve.rs)
@@ -36,6 +38,8 @@ struct Options {
     model: PathBuf,
     threads: usize,
     share: Option<f32>,
+    small: bool,
+    together: Option<usize>,
     format: Format,
     json: bool,
     live: bool,
@@ -55,6 +59,8 @@ fn options() -> Result<Options> {
         model: PathBuf::new(),
         threads: 1,
         share: None,
+        small: false,
+        together: None,
         format: Format::F32,
         json: false,
         live: false,
@@ -86,6 +92,8 @@ fn options() -> Result<Options> {
                 }
             }
             "--share" => o.share = Some(value()?.parse()?),
+            "--small" => o.small = true,
+            "--together" => o.together = Some(value()?.parse()?),
             "--json" => o.json = true,
             "--live" => o.live = true,
             "--wait" => o.wait = true,
@@ -139,7 +147,10 @@ fn run() -> Result<()> {
         return Model::pack(&o.model, o.format, file);
     }
     let start = Instant::now();
-    let model = Model::open(&o.model, o.format)?;
+    let mut model = Model::open(&o.model, o.format)?;
+    if o.small {
+        model.keep_small();
+    }
     let loaded = start.elapsed().as_secs_f64();
     let mut session = Session::new(&model, if o.trace.is_some() { 1 } else { o.threads });
     if o.profile {
@@ -155,6 +166,9 @@ fn run() -> Result<()> {
         return Err("--share is only for finished clips".into());
     }
     session.share = o.share;
+    if let Some(together) = o.together {
+        session.together = together;
+    }
     if o.live && o.clips.is_empty() {
         serve::serve(&model, &mut session, &o.request, o.steps, o.steady)?;
     }
