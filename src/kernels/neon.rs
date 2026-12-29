@@ -23,6 +23,8 @@ use std::arch::aarch64::*;
 use std::arch::is_aarch64_feature_detected;
 use std::sync::OnceLock;
 
+mod four;
+
 /// Outputs per panel.
 const PANEL: usize = 8;
 /// Most rows of `x` that one kernel call works on.
@@ -73,6 +75,7 @@ const fn backend<const STEP: usize>(name: &'static str) -> Backend {
                 let steps = [w.cols * PANEL, PANEL];
                 panels_f32(w.data.as_f32(), steps, n, w.rows, w.cols, x, w.cols, bias, y, w.rows);
             }
+            _ if STEP == 4 && four::fits(w, n) => four::matmul(w, x, n, bias, y, &mut s.neon.four),
             Format::Q8 | Format::Q4 => {
                 let shape = Shape::new(w.rows, w.cols, w.format, STEP);
                 let choice = Choice::best(STEP, w.format);
@@ -117,6 +120,7 @@ pub struct Buffers {
     /// Which groups of 8 frames got any weight.
     used: Vec<u16>,
     eights: Vec<usize>,
+    four: four::Buffers,
 }
 
 /// Which of the variants with equal results to use.
