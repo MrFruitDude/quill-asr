@@ -280,9 +280,9 @@ fn neon_attention() {
             }
             let mut packed = vec![f32::NAN; attention_len_as(t, head, half)];
             if half {
-                pack_half(&k, stride, &v, stride, t, head, &mut packed);
+                pack_half(&k, stride, &v, stride, 0..t, t, head, &mut packed);
             } else {
-                pack_full(&k, stride, &v, stride, t, head, &mut packed);
+                pack_full(&k, stride, &v, stride, 0..t, t, head, &mut packed);
             }
             let (mut all, mut seen) = (q.clone(), vec![1f32; t]);
             attention_as(
@@ -413,8 +413,8 @@ fn attention_speed(random: &mut Random, buffers: &mut Buffers) {
             // For the decoder the clip is prepared once and used for every token, so preparing is not counted there.
             let once = what == "cross";
             let prepare = |packed: &mut [f32]| match half {
-                true => pack_half(&k, stride, &v, stride, t, head, packed),
-                false => pack_full(&k, stride, &v, stride, t, head, packed),
+                true => pack_half(&k, stride, &v, stride, 0..t, t, head, packed),
+                false => pack_full(&k, stride, &v, stride, 0..t, t, head, packed),
             };
             prepare(&mut packed);
             report(&format!("{name}: {kind}"), work, 0., || {

@@ -210,6 +210,15 @@ enum Pass {
     Uncut,
 }
 
+/// Where a text ends.
+#[derive(Clone, Copy)]
+enum Until {
+    /// Before this sample of the turn.
+    Sample(usize),
+    /// Before this row of the energy.
+    Row(usize),
+}
+
 /// The work for a final text, separate from the call, so that another thread can do it while the call goes on listening.
 pub struct Job {
     work: Work,
@@ -267,10 +276,12 @@ impl Job {
             trace.put("live.encoded", width, 0, &encoded);
         }
         let partly = matches!(self.work, Work::Upper(_));
+        // The words need only the encoded frames.
+        drop(self.work);
         // One token more than allowed is enough to know.
         let most = if partly { self.most + 1 } else { usize::MAX };
         let guesses = Guesses::new(self.likely, session.guesses);
-        let (tokens, farthest) = session.answer(&[&encoded], self.prompt.clone(), guesses, most, stop)?;
+        let (tokens, farthest) = session.answer(encoded, self.prompt.clone(), guesses, most, stop)?;
         done.tokens = strip(tokens, self.prompt.len(), model.config.end_token);
         let unheard = self.after.get(farthest).copied().unwrap_or(0);
         if partly && done.tokens.len() > self.most {
@@ -373,6 +384,10 @@ impl<'a> Call<'a> {
         let (done, whole) = (self.energy.len() / bands, complete(self.heard));
         if whole > done {
             let mut rows = std::mem::take(&mut self.energy);
+            if rows.capacity() < whole * bands {
+                // For another second. Doubling would leave up to half of it unused.
+                rows.reserve_exact((whole + RATE / mel::HOP) * bands - rows.len());
+            }
             rows.resize(whole * bands, 0.);
             self.log_energy(self.heard, done..whole, &mut rows[done * bands..]);
             let changed = |row: &[f32]| row.iter().zip(&rows).any(|(a, b)| (a - b).abs() > 1e-3);
@@ -547,7 +562,7 @@ impl<'a> Call<'a> {
     pub fn cut(&mut self, session: &mut Session) {
         let from = chunk::EARLIEST - self.start;
         let end = chunk::EARLIEST + chunk::quietest(&self.samples[from..from + chunk::LONGEST - chunk::EARLIEST]);
-        let tokens = self.pass(self.energy_until(end), false, session);
+        let tokens = self.pass(Until::Sample(end), false, session);
         let rest = self.samples.split_off(end - self.start);
         self.clear();
         self.parts.push(self.model.tokenizer.decode(&tokens));
@@ -562,7 +577,7 @@ impl<'a> Call<'a> {
         }
         let last = match self.ready.take() {
             Some(tokens) => tokens,
-            None => self.pass(self.energy_until(self.end()), true, session),
+            None => self.pass(Until::Sample(self.end()), true, session),
         };
         self.clear();
         self.onset = self.steps.onset();
@@ -571,12 +586,25 @@ impl<'a> Call<'a> {
         tokenizer::join(&parts, self.spaced)
     }
 
-    /// The text of these rows of energy, at once and in every way it takes. `last` if the turn ends with them.
-    fn pass(&mut self, mut energy: Vec<f32>, last: bool, session: &mut Session) -> Vec<u32> {
+    /// The text of the turn up to there, at once and in every way it takes. `last` if the turn ends there.
+    fn pass(&mut self, until: Until, last: bool, session: &mut Session) -> Vec<u32> {
         let mut pass = self.first();
         loop {
+            // Made anew for every way, because a second one is rare and a copy would be there all the time.
+            let end = if pass == Pass::Uncut && last {
+                Until::Sample(self.heard)
+            } else {
+                until
+            };
+            let mut energy = match end {
+                Until::Sample(end) => self.energy_until(end),
+                Until::Row(rows) => self.energy[..rows * self.model.config.mels].to_vec(),
+            };
+            if pass == Pass::Uncut {
+                energy = self.uncut(energy);
+            }
             let done = self
-                .job_for(energy.clone(), pass, session, &NEVER)
+                .job_for(energy, pass, session, &NEVER)
                 .and_then(|job| job.run(session, &NEVER));
             let Some(done) = done else { return Vec::new() };
             (self.passed, self.newer) = (done.tokens.clone(), true);
@@ -585,9 +613,6 @@ impl<'a> Call<'a> {
             };
             self.alarmed(alarm);
             pass = self.next;
-            if pass == Pass::Uncut {
-                energy = self.uncut(if last { self.energy_until(self.heard) } else { energy });
-            }
         }
     }
 
@@ -602,11 +627,12 @@ impl<'a> Call<'a> {
         self.flat = true;
         self.ready = None;
         self.passed.clear();
-        self.lower.restart(0);
+        self.lower.release();
         self.middle = Vec::new();
         self.said.clear();
         self.missed = None;
         self.refresh(0);
+        self.upper.release();
     }
 
     /// Starts the early words afresh at `frame`.
@@ -712,6 +738,7 @@ impl<'a> Call<'a> {
             &NEVER,
         )?;
         let width = self.model.encoder.size.width;
+        self.middle.reserve_exact(keep * width);
         self.middle.extend_from_slice(&open[..keep * width]);
         self.seen = seen;
         Some(open)
@@ -741,10 +768,7 @@ impl<'a> Call<'a> {
             } = self.fresh();
             self.said = match tokens {
                 Some(tokens) => tokens,
-                None => {
-                    let rows = frame * MELS * self.model.config.mels;
-                    self.pass(self.energy[..rows].to_vec(), false, session)
-                }
+                None => self.pass(Until::Row(frame * MELS), false, session),
             };
             self.refresh(frame);
             // What was said since then has been on the screen already.
@@ -766,6 +790,7 @@ impl<'a> Call<'a> {
                 let skip = from.saturating_sub(first) * width;
                 let past = Some((&mut self.upper, kept));
                 let x = session.climb(&rows[skip..], lower..all, past, &NEVER)?;
+                self.encoded.reserve_exact(kept * width);
                 self.encoded.extend_from_slice(&x[..kept * width]);
                 self.open.extend_from_slice(&x[kept * width..]);
             }
@@ -806,7 +831,8 @@ impl<'a> Call<'a> {
         let mut guesses = Guesses::new(self.likely(), session.guesses);
         guesses.see(&self.said);
         guesses.see(&self.tokens[..self.settled]);
-        let (tokens, _) = session.answer(&[&self.encoded, &self.open], tokens, guesses, new, &NEVER)?;
+        let encoded = [&self.encoded[..], &self.open].concat();
+        let (tokens, _) = session.answer(encoded, tokens, guesses, new, &NEVER)?;
         let tokens = strip(tokens, self.prompt.len(), self.model.config.end_token);
         if tokens.len() > most {
             // It goes round in circles. The last text is better.

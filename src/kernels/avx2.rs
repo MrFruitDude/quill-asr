@@ -26,6 +26,8 @@ use super::*;
 use std::arch::asm;
 use std::arch::x86_64::*;
 
+pub mod half;
+
 pub static BACKEND: Backend = TABLE;
 
 /// The same as a constant, so that other backends can take over what they do not do themselves.
@@ -82,8 +84,8 @@ pub(super) const TABLE: Backend = Backend {
         }
     },
     attention_len,
-    attention_pack: |k, k_stride, v, v_stride, t, head, packed| unsafe {
-        attention_pack(k, k_stride, v, v_stride, t, head, packed)
+    attention_pack: |k, k_stride, v, v_stride, part, t, head, packed| unsafe {
+        attention_pack(k, k_stride, v, v_stride, part, t, head, packed)
     },
     attention: |packed, t, head, q, q_stride, n, seen, s| unsafe {
         attention(packed, t, head, q, q_stride, n, seen, s)
@@ -1591,15 +1593,23 @@ unsafe fn attention_pack(
     k_stride: usize,
     v: &[f32],
     v_stride: usize,
+    part: Range<usize>,
     t: usize,
     head: usize,
     packed: &mut [f32],
 ) {
+    const { assert!(PACK_FRAMES.is_multiple_of(NR_F), "a part has whole panels") };
     let (keys, values) = packed.split_at_mut(t.next_multiple_of(NR_F) * head);
-    for (p, panel) in keys.chunks_exact_mut((NR_F * head).max(1)).enumerate() {
+    // Frames are counted from the start of the part, as k and v are.
+    let n = part.len();
+    let panels = keys
+        .chunks_exact_mut((NR_F * head).max(1))
+        .skip(part.start / NR_F)
+        .take(n.div_ceil(NR_F));
+    for (p, panel) in panels.enumerate() {
         for half in 0..2 {
             let first = p * NR_F + half * 8;
-            let whole = if first + 8 <= t { head / 8 * 8 } else { 0 };
+            let whole = if first + 8 <= n { head / 8 * 8 } else { 0 };
             for d in (0..whole).step_by(8) {
                 let (from, to) = (&k[first * k_stride + d..], &mut panel[d * NR_F + half * 8..]);
                 // SAFETY: frames first to first + 7 exist, with 8 more values each, and so do 8 rows of the panel.
@@ -1608,7 +1618,7 @@ unsafe fn attention_pack(
             for d in whole..head {
                 for j in 0..8 {
                     let frame = first + j;
-                    panel[d * NR_F + half * 8 + j] = if frame < t { k[frame * k_stride + d] } else { 0.0 };
+                    panel[d * NR_F + half * 8 + j] = if frame < n { k[frame * k_stride + d] } else { 0.0 };
                 }
             }
         }
@@ -1616,7 +1626,7 @@ unsafe fn attention_pack(
     for (p, panel) in values.chunks_exact_mut((NR_F * t).max(1)).enumerate() {
         let from = p * NR_F;
         let width = head.saturating_sub(from).min(NR_F);
-        for (i, to) in panel.as_chunks_mut::<NR_F>().0.iter_mut().enumerate() {
+        for (i, to) in panel.as_chunks_mut::<NR_F>().0[part.clone()].iter_mut().enumerate() {
             to[..width].copy_from_slice(&v[i * v_stride + from..][..width]);
             to[width..].fill(0.0);
         }
@@ -1733,17 +1743,51 @@ unsafe fn attention(
     q: &mut [f32],
     q_stride: usize,
     n: usize,
+    seen: Option<&mut [f32]>,
+    s: &mut Scratch,
+) {
+    let (frames, outputs) = (t.next_multiple_of(NR_F), head.next_multiple_of(NR_F));
+    let (keys, values) = packed.split_at(frames * head);
+    let (keys, values) = (keys.as_ptr(), values.as_ptr());
+    // SAFETY: `Backend::attention` checked packed, q and seen.
+    unsafe {
+        attend(
+            t,
+            head,
+            q,
+            q_stride,
+            n,
+            seen,
+            s,
+            |m, a, stride, to| through_panels(m, a, stride, keys, head, frames / NR_F, None, to),
+            |m, a, stride, used, to| through_panels(m, a, stride, values, t, outputs / NR_F, used, to),
+        );
+    }
+}
+
+/// Attention without the two products. `score` takes rows, where they are and how far apart, through the keys, `sum` takes the
+/// softmax weights through the values, with a list of those that are not zero if there is just one row. Both write whole panels.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend(
+    t: usize,
+    head: usize,
+    q: &mut [f32],
+    q_stride: usize,
+    n: usize,
     mut seen: Option<&mut [f32]>,
     s: &mut Scratch,
+    score: impl Fn(usize, *const f32, usize, Out),
+    sum: impl Fn(usize, *const f32, usize, Option<&[u32]>, Out),
 ) {
     if t == 0 || head == 0 {
         (0..n).for_each(|r| q[r * q_stride..][..head].fill(0.0));
         return;
     }
     let (frames, outputs) = (t.next_multiple_of(NR_F), head.next_multiple_of(NR_F));
-    let (keys, values) = packed.split_at(frames * head);
     let rows = ATTENTION_ROWS.min(n);
-    // SAFETY: `Backend::attention` checked packed, q and seen. The scores hold `rows` x frames values, `wide` rows x outputs
+    // SAFETY: the caller checked q and seen. The scores hold `rows` x frames values, `wide` rows x outputs
     // and `used` t indices. Products write whole panels: straight to q where the head is whole panels, else to `wide`.
     unsafe {
         let scores = s.acc.reserve(rows * frames * 4).cast::<f32>();
@@ -1756,7 +1800,7 @@ unsafe fn attention(
                 t: scores,
                 stride: frames,
             };
-            through_panels(m, q, q_stride, keys.as_ptr(), head, frames / NR_F, None, to);
+            score(m, q, q_stride, to);
             for r in 0..m {
                 attention_weights(std::slice::from_raw_parts_mut(scores.add(r * frames), t));
             }
@@ -1783,7 +1827,7 @@ unsafe fn attention(
                     stride: outputs,
                 }
             };
-            through_panels(m, scores, frames, values.as_ptr(), t, outputs / NR_F, list, to);
+            sum(m, scores, frames, list, to);
             if outputs != head {
                 for r in 0..m {
                     std::ptr::copy_nonoverlapping(wide.add(r * outputs), q.add(r * q_stride), head);

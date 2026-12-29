@@ -28,7 +28,7 @@
 mod bytes;
 pub mod scalar;
 
-pub use bytes::Bytes;
+pub use bytes::{Bytes, return_large_blocks};
 
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
@@ -52,6 +52,8 @@ use std::sync::OnceLock;
 
 /// Inputs that share one input scale.
 pub const X_BLOCK: usize = 128;
+/// Keys and values can be prepared in parts of whole multiples of this many frames.
+pub const PACK_FRAMES: usize = 16;
 /// Largest `|sw|` for each quantized format.
 pub const Q4_SW_MAX: i32 = 16384;
 pub const Q8_SW_MAX: i32 = 2048;
@@ -201,8 +203,17 @@ pub struct Backend {
     pub f32_to_f16: fn(from: &[f32], to: &mut [u16]),
     pub f16_to_f32: fn(from: &[u16], to: &mut [f32]),
     pub attention_len: fn(t: usize, head: usize) -> usize,
-    pub attention_pack:
-        fn(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]),
+    /// Frames `part` of `t`: a multiple of [`PACK_FRAMES`] is before them, and they are one too or go up to `t`.
+    pub attention_pack: fn(
+        k: &[f32],
+        k_stride: usize,
+        v: &[f32],
+        v_stride: usize,
+        part: Range<usize>,
+        t: usize,
+        head: usize,
+        packed: &mut [f32],
+    ),
     pub attention: fn(&[f32], usize, usize, &mut [f32], usize, usize, Option<&mut [f32]>, &mut Scratch),
 }
 
@@ -273,6 +284,23 @@ fn choose(layout: Option<&str>) -> &'static Backend {
         }
         None => all[0],
     }
+}
+
+/// The backend for keys and values that are made once and read many times, as the decoder's from the encoder. With
+/// `QUILL_ATTENTION=half` x86 keeps them in half precision: half the memory, slightly other results. ARM does that anyway
+/// where it can, for all attention.
+fn keeper() -> &'static Backend {
+    static KEEPER: OnceLock<&'static Backend> = OnceLock::new();
+    KEEPER.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        if best().name != "scalar"
+            && avx2::half::supported()
+            && std::env::var("QUILL_ATTENTION").is_ok_and(|v| v == "half")
+        {
+            return &avx2::half::BACKEND;
+        }
+        best()
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -496,6 +524,11 @@ impl Packed {
 
     pub fn as_bytes(&self) -> &[u8] {
         self.data.as_slice()
+    }
+
+    /// The same bytes with their owner.
+    pub fn bytes(&self) -> &Bytes {
+        &self.data
     }
 
     /// The real weights of one output, for a token embedding that shares its matrix with the output layer.
@@ -769,6 +802,44 @@ pub fn attention_pack(
     best().attention_pack(k, k_stride, v, v_stride, t, head, packed);
 }
 
+/// [`attention_len`] for keys and values that are kept: made once and read many times. They may have another form, so they go
+/// only to [`kept_attention`].
+pub fn kept_len(t: usize, head: usize) -> usize {
+    (keeper().attention_len)(t, head)
+}
+
+/// [`attention_pack`] for keys and values that are kept, and for frames `part` of `t` alone, so that nobody has to hold all of
+/// them at once. `k` and `v` start with the first frame of the part. It starts at a multiple of [`PACK_FRAMES`], and only the
+/// last part may end elsewhere.
+#[allow(clippy::too_many_arguments)]
+pub fn kept_pack(
+    k: &[f32],
+    k_stride: usize,
+    v: &[f32],
+    v_stride: usize,
+    part: Range<usize>,
+    t: usize,
+    head: usize,
+    packed: &mut [f32],
+) {
+    keeper().attention_pack_part(k, k_stride, v, v_stride, part, t, head, packed);
+}
+
+/// [`attention`] over keys and values that are kept.
+#[allow(clippy::too_many_arguments)]
+pub fn kept_attention(
+    packed: &[f32],
+    t: usize,
+    head: usize,
+    q: &mut [f32],
+    q_stride: usize,
+    n: usize,
+    seen: Option<&mut [f32]>,
+    scratch: &mut Scratch,
+) {
+    keeper().attention(packed, t, head, q, q_stride, n, seen, scratch);
+}
+
 /// q = softmax(q * k^T) * v for n rows, in place. A row does not depend on the other rows of the call.
 /// `seen` (t values for each of the last rows, one row or more) gets their softmax weights added. No rows change nothing; with
 /// t = 0 the result is zero.
@@ -799,22 +870,45 @@ impl Backend {
         head: usize,
         packed: &mut [f32],
     ) {
+        self.attention_pack_part(k, k_stride, v, v_stride, 0..t, t, head, packed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_pack_part(
+        &self,
+        k: &[f32],
+        k_stride: usize,
+        v: &[f32],
+        v_stride: usize,
+        part: Range<usize>,
+        t: usize,
+        head: usize,
+        packed: &mut [f32],
+    ) {
         assert_eq!(
             packed.len(),
             (self.attention_len)(t, head),
             "packed is not attention_len long"
         );
-        if t > 0 {
+        assert!(
+            part.start <= part.end
+                && part.end <= t
+                && part.start.is_multiple_of(PACK_FRAMES)
+                && (part.end == t || part.end.is_multiple_of(PACK_FRAMES)),
+            "{part:?} is not a part of {t} frames"
+        );
+        let n = part.len();
+        if n > 0 {
             assert!(
-                k_stride >= head && k.len() >= (t - 1) * k_stride + head,
+                k_stride >= head && k.len() >= (n - 1) * k_stride + head,
                 "k is too small"
             );
             assert!(
-                v_stride >= head && v.len() >= (t - 1) * v_stride + head,
+                v_stride >= head && v.len() >= (n - 1) * v_stride + head,
                 "v is too small"
             );
         }
-        (self.attention_pack)(k, k_stride, v, v_stride, t, head, packed);
+        (self.attention_pack)(k, k_stride, v, v_stride, part, t, head, packed);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -859,7 +953,7 @@ pub(crate) fn last_rows(seen: usize, scores: usize, after: usize) -> (Range<usiz
 
 /// Attention made of a backend's own product and softmax: turned keys, then the values.
 pub(crate) mod portable {
-    use super::{Backend, Scratch, last_rows};
+    use super::{Backend, Range, Scratch, last_rows};
 
     const BLOCK: usize = 32;
 
@@ -867,13 +961,23 @@ pub(crate) mod portable {
         2 * t * head
     }
 
-    pub fn pack(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack(
+        k: &[f32],
+        k_stride: usize,
+        v: &[f32],
+        v_stride: usize,
+        part: Range<usize>,
+        t: usize,
+        head: usize,
+        packed: &mut [f32],
+    ) {
         let (keys, values) = packed.split_at_mut(t * head);
-        for i in 0..t {
+        for (i, frame) in part.enumerate() {
             for (d, x) in k[i * k_stride..][..head].iter().enumerate() {
-                keys[d * t + i] = *x;
+                keys[d * t + frame] = *x;
             }
-            values[i * head..][..head].copy_from_slice(&v[i * v_stride..][..head]);
+            values[frame * head..][..head].copy_from_slice(&v[i * v_stride..][..head]);
         }
     }
 

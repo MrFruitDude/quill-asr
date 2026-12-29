@@ -1,11 +1,12 @@
 //! Token numbers to text. Transcribing never needs the other direction, except for the few words of the prompt.
 use crate::Result;
+use crate::kernels::Bytes;
 use serde_json::Value;
 
 pub struct Tokenizer {
-    /// All pieces one after the other, and where each one ends.
-    text: String,
-    ends: Vec<u32>,
+    /// All pieces one after the other in UTF-8, and where each one ends (u32).
+    text: Bytes,
+    ends: Bytes,
     /// Tokens below this number are special and never printed.
     special: u32,
 }
@@ -36,19 +37,25 @@ impl Tokenizer {
         let (mut text, mut ends) = (String::new(), Vec::new());
         for piece in pieces {
             text.push_str(piece);
-            ends.push(text.len() as u32);
+            ends.extend((text.len() as u32).to_le_bytes());
         }
         Tokenizer {
-            text,
-            ends,
+            text: Bytes::from_slice(text.as_bytes()),
+            ends: Bytes::from_slice(&ends),
             special: special as u32,
         }
     }
 
-    /// From the three things [`Tokenizer::text`], [`Tokenizer::ends`] and [`Tokenizer::special`] return.
-    pub fn from_parts(text: String, ends: Vec<u32>, special: usize) -> Result<Tokenizer> {
-        let fits = |&e: &u32| text.is_char_boundary(e as usize);
-        if !ends.iter().all(fits) || !ends.is_sorted() {
+    /// From the three things [`Tokenizer::text`], [`Tokenizer::ends`] and [`Tokenizer::special`] return. Copies nothing.
+    pub fn from_parts(text: Bytes, ends: Bytes, special: usize) -> Result<Tokenizer> {
+        let all = std::str::from_utf8(text.as_slice())?;
+        let places = ends
+            .as_slice()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| u32::from_le_bytes(b));
+        if !places.clone().all(|e| all.is_char_boundary(e as usize)) || !places.is_sorted() {
             return Err("a damaged vocabulary".into());
         }
         Ok(Tokenizer {
@@ -58,11 +65,11 @@ impl Tokenizer {
         })
     }
 
-    pub fn text(&self) -> &str {
+    pub fn text(&self) -> &Bytes {
         &self.text
     }
 
-    pub fn ends(&self) -> &[u32] {
+    pub fn ends(&self) -> &Bytes {
         &self.ends
     }
 
@@ -70,10 +77,23 @@ impl Tokenizer {
         self.special as usize
     }
 
-    pub fn piece(&self, id: u32) -> &str {
+    fn len(&self) -> usize {
+        self.ends.len() / 4
+    }
+
+    fn end(&self, id: usize) -> usize {
+        u32::from_le_bytes(self.ends.as_slice().as_chunks::<4>().0[id]) as usize
+    }
+
+    fn bytes(&self, id: u32) -> &[u8] {
         let id = id as usize;
-        let start = if id == 0 { 0 } else { self.ends[id - 1] as usize };
-        &self.text[start..self.ends[id] as usize]
+        let start = if id == 0 { 0 } else { self.end(id - 1) };
+        &self.text.as_slice()[start..self.end(id)]
+    }
+
+    pub fn piece(&self, id: u32) -> &str {
+        // Every piece was checked when the vocabulary was opened.
+        std::str::from_utf8(self.bytes(id)).unwrap_or_default()
     }
 
     /// The token begins with a space, so whatever is before it is complete.
@@ -82,7 +102,7 @@ impl Tokenizer {
     }
 
     pub fn find(&self, piece: &str) -> Option<u32> {
-        (0..self.ends.len() as u32).find(|&id| self.piece(id) == piece)
+        (0..self.len() as u32).find(|&id| self.bytes(id) == piece.as_bytes())
     }
 
     pub fn decode(&self, tokens: &[u32]) -> String {

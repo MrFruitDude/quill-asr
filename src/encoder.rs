@@ -28,6 +28,8 @@ pub struct Encoder {
     subsampling: Subsampling,
     layers: Vec<Layer>,
     norm: Bytes,
+    /// Give the weights of every layer back to the system once it has run.
+    pub small: bool,
 }
 
 struct Layer {
@@ -264,6 +266,7 @@ struct PastLayer {
 }
 
 /// One row per frame, with one scale for every head.
+#[derive(Default)]
 struct Rows {
     data: Vec<i8>,
     scales: Vec<f32>,
@@ -278,6 +281,9 @@ impl Rows {
         let stay = held.min(Past::MOST - new);
         self.data.copy_within((held - stay) * width..held * width, 0);
         self.scales.copy_within((held - stay) * heads..held * heads, 0);
+        // All the room there will ever be, at once. Growing by doubling would end at half as much again.
+        self.data.reserve_exact(Past::MOST * width - self.data.len());
+        self.scales.reserve_exact(Past::MOST * heads - self.scales.len());
         self.data.resize((stay + new) * width, 0);
         self.scales.resize((stay + new) * heads, 0.);
         let parts = x
@@ -310,13 +316,9 @@ impl Past {
     pub const MOST: usize = 125;
 
     pub fn new(size: &Stack, layers: Range<usize>) -> Past {
-        let rows = || Rows {
-            data: Vec::new(),
-            scales: Vec::new(),
-        };
         let layer = |_| PastLayer {
-            keys: rows(),
-            values: rows(),
+            keys: Rows::default(),
+            values: Rows::default(),
             conv: vec![0.; REACH * size.width],
         };
         Past {
@@ -351,6 +353,14 @@ impl Past {
         }
     }
 
+    /// Gives the memory of its rows back until there are final frames again: between two turns a call needs none.
+    pub fn release(&mut self) {
+        self.restart(0);
+        for layer in &mut self.layers {
+            (layer.keys, layer.values) = (Rows::default(), Rows::default());
+        }
+    }
+
     /// Adds rows of keys and values of layer `i`. They count only once `frames` and `held` are moved on.
     fn keep(&mut self, i: usize, k: &[f32], v: &[f32]) {
         let layer = &mut self.layers[i - self.first_layer];
@@ -369,11 +379,12 @@ impl Past {
     }
 }
 
-/// What the encoder starts from.
-pub enum Input<'a> {
-    /// Rows of one value per band.
-    Mel(&'a [f32]),
-    /// That many frames which the layers before have already written to the start of the working space.
+/// What the encoder starts from. It is in the working space already.
+#[derive(Clone, Copy)]
+pub enum Input {
+    /// That many rows of features, at [`Encoder::features`].
+    Mel(usize),
+    /// That many frames which the layers before have written, at the start.
     Ready(usize),
 }
 
@@ -390,13 +401,20 @@ impl Encoder {
             subsampling: Subsampling::load(source, config)?,
             layers: layers.collect::<Result<_>>()?,
             norm: source.vector("enc.norm", size.width)?,
+            small: false,
             size,
         })
     }
 
-    /// Values that `run` works with for `t` frames.
-    pub fn space(&self, t: usize) -> usize {
-        5 * t * self.size.width
+    /// Values that `run` works with for `t` new frames, made from `count` rows of features if it starts from those.
+    pub fn space(&self, t: usize, count: usize) -> usize {
+        self.features(t) + (t * self.size.width).max(count * self.subsampling.bands)
+    }
+
+    /// Where in that space the features have to be. Once the first layer has begun nobody needs them, and their place is used
+    /// for something else.
+    pub fn features(&self, t: usize) -> usize {
+        4 * t * self.size.width
     }
 
     /// The number of layers that a live call runs while somebody speaks. The others need the whole turn.
@@ -427,22 +445,24 @@ impl Encoder {
         stop: &AtomicBool,
     ) -> bool {
         let width = self.size.width;
-        // Position of the first new frame, and how many frames at the start of `mel` are only there for the subsampling.
+        // Position of the first new frame, and how many frames at the start of the features are only there for the subsampling.
         let start = past.as_ref().map_or(0, |(p, _)| p.frames);
         let skip = past.as_ref().map_or(0, |(p, _)| p.frames - p.first());
-        let t = match input {
-            Input::Mel(mel) => frames(mel.len() / self.subsampling.bands) - skip,
-            Input::Ready(t) => t,
+        let (t, count) = match input {
+            Input::Mel(count) => (frames(count) - skip, count),
+            Input::Ready(t) => (t, 0),
         };
         rotary.reserve(start + t);
         let rotary = &*rotary;
         if let Some((past, keep)) = &mut past {
             assert!(*keep <= t && past.first_layer == layers.start && past.layers.len() == layers.len());
         }
-        let mut parts = space[..self.space(t)].chunks_exact_mut((t * width).max(1));
-        // `q` holds the queries and then the result of the attention. `g` holds the input of the depthwise convolution.
-        let [x, q, k, v, g] = std::array::from_fn(|_| parts.next().unwrap_or_default());
+        let (space, rest) = space[..self.space(t, count)].split_at_mut(self.features(t));
+        let mut parts = space.chunks_exact_mut((t * width).max(1));
+        // `q` holds the queries and then the result of the attention.
+        let [x, q, k, v] = std::array::from_fn(|_| parts.next().unwrap_or_default());
 
+        let mel = &rest[..count * self.subsampling.bands];
         share(
             workers,
             t,
@@ -450,7 +470,7 @@ impl Encoder {
             [&mut *x, &mut *q, &mut *k, &mut *v],
             |worker, range, [x, q, k, v]| {
                 for (b, [x, q, k, v]) in rows(range, width, [x, q, k, v]) {
-                    if let Input::Mel(mel) = input {
+                    if let Input::Mel(_) = input {
                         self.subsampling.run(mel, b.start + skip..b.end + skip, x, worker);
                     }
                     if share_least.is_none() {
@@ -459,6 +479,11 @@ impl Encoder {
                 }
             },
         );
+        // From here on that is the place for the input of the depthwise convolution.
+        let g = &mut rest[..t * width];
+        if self.small && count > 0 {
+            self.subsampling.release();
+        }
         // Groups may reach across blocks, so all frames go through one step before any goes on.
         let ask = |i: usize, x: &mut [f32], [q, k, v]: [&mut [f32]; 3], workers: &mut [Worker]| {
             share(workers, t, width, [x, q, k, v], |worker, range, [x, q, k, v]| {
@@ -537,6 +562,9 @@ impl Encoder {
             }
             if let Some((past, keep)) = &mut past {
                 past.keep_conv(i, &g[..*keep * width]);
+            }
+            if self.small {
+                self.layers[i].release();
             }
         }
         if let Some((past, keep)) = &mut past {
@@ -693,6 +721,15 @@ impl Layer {
             conv_out: source.linear_with_bias(&name("conv.out"), d, d)?,
         })
     }
+
+    /// Gives back the pages of all weights, which lie in the file in the order in which they are loaded above. Should another
+    /// file have another order, pages that are still needed go too and simply come back.
+    fn release(&self) {
+        let last = self.conv_out.bias.as_ref();
+        if let Some(all) = last.and_then(|last| self.ff1.norm.reach(last)) {
+            all.release();
+        }
+    }
 }
 
 /// Walks through `range` in blocks and hands out the matching rows of every buffer.
@@ -759,6 +796,14 @@ impl Subsampling {
             ],
             out: source.linear_with_bias("sub.out", config.encoder.width, inputs)?,
         })
+    }
+
+    /// As [`Layer::release`].
+    fn release(&self) {
+        let last = self.out.bias.as_ref();
+        if let Some(all) = last.and_then(|last| self.conv.weight.bytes().reach(last)) {
+            all.release();
+        }
     }
 
     /// Encoder frames `range` of the features `mel`, into `out`.
@@ -929,6 +974,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// Working space for `t` new frames with these features in their place, and what to tell the encoder.
+    fn space_with(encoder: &Encoder, mel: &[f32], t: usize) -> (Vec<f32>, Input) {
+        let count = mel.len() / encoder.subsampling.bands;
+        let mut space = vec![f32::NAN; encoder.space(t, count)];
+        space[encoder.features(t)..][..mel.len()].copy_from_slice(mel);
+        (space, Input::Mel(count))
+    }
+
     /// Runs `cuts`, pairs of (frames that are final afterwards, frames heard). Returns the final frames.
     fn steps(encoder: &Encoder, mel: &[f32], cuts: &[(usize, usize)], threads: usize) -> Vec<f32> {
         let (bands, never) = (16, AtomicBool::new(false));
@@ -939,9 +992,9 @@ pub(crate) mod tests {
             let keep = last - past.frames();
             let end = (heard * 8 * bands).min(mel.len());
             let part = &mel[past.first() * 8 * bands..end];
-            let mut space = vec![f32::NAN; encoder.space(heard - past.frames())];
+            let (mut space, input) = space_with(encoder, part, heard - past.frames());
             encoder.run(
-                Input::Mel(part),
+                input,
                 0..3,
                 None,
                 Some((&mut past, keep)),
@@ -965,31 +1018,14 @@ pub(crate) mod tests {
         // 90 frames, the last of them not complete.
         let mel = Random::numbers("mel", (90 * 8 - 3) * 16);
         let never = AtomicBool::new(false);
-        let (mut rotary, mut space) = (Rotary::new(&encoder.size), vec![f32::NAN; encoder.space(90)]);
+        let mut rotary = Rotary::new(&encoder.size);
+        let (mut space, input) = space_with(&encoder, &mel, 90);
         let mut workers = [Worker::default()];
-        assert!(encoder.run(
-            Input::Mel(&mel),
-            0..3,
-            None,
-            None,
-            &mut rotary,
-            &mut space,
-            &mut workers,
-            &never
-        ));
+        assert!(encoder.run(input, 0..3, None, None, &mut rotary, &mut space, &mut workers, &never));
         let whole = space[..90 * 16].to_vec();
         // Two parts of the layers, one after the other, are the same as all at once.
-        space.fill(f32::NAN);
-        assert!(encoder.run(
-            Input::Mel(&mel),
-            0..1,
-            None,
-            None,
-            &mut rotary,
-            &mut space,
-            &mut workers,
-            &never
-        ));
+        let (mut space, input) = space_with(&encoder, &mel, 90);
+        assert!(encoder.run(input, 0..1, None, None, &mut rotary, &mut space, &mut workers, &never));
         assert!(encoder.run(
             Input::Ready(90),
             1..3,
@@ -1098,19 +1134,11 @@ pub(crate) mod tests {
         let encoder = Encoder::load(&Random::new()).unwrap();
         let mel = Random::numbers("mel", (90 * 8 - 3) * 16);
         let run = |least: Option<f32>, threads: usize| {
-            let (mut rotary, mut space) = (Rotary::new(&encoder.size), vec![f32::NAN; encoder.space(90)]);
+            let mut rotary = Rotary::new(&encoder.size);
+            let (mut space, input) = space_with(&encoder, &mel, 90);
             let mut workers: Vec<Worker> = (0..threads).map(|_| Worker::default()).collect();
             let never = AtomicBool::new(false);
-            assert!(encoder.run(
-                Input::Mel(&mel),
-                0..3,
-                least,
-                None,
-                &mut rotary,
-                &mut space,
-                &mut workers,
-                &never
-            ));
+            assert!(encoder.run(input, 0..3, least, None, &mut rotary, &mut space, &mut workers, &never));
             space.truncate(90 * 16);
             (space, workers[0].rows)
         };

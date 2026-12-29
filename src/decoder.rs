@@ -6,10 +6,10 @@ use crate::kernels::{self, Bytes, Packed};
 use crate::weights::Source;
 use crate::worker::{Part, Worker, blocks, room, share};
 
-/// Encoder frames that go through the matrices together.
-const BLOCK: usize = 32;
+/// Encoder frames that go through the matrices together: whole parts for [`kernels::kept_pack`].
+const BLOCK: usize = 2 * kernels::PACK_FRAMES;
 /// The cache of past tokens grows by this many.
-const GROWTH: usize = 64;
+const GROWTH: usize = 32;
 /// The last layers show best which sound a token stands for.
 const LOOKING: usize = 2;
 
@@ -94,19 +94,19 @@ impl Cache {
             return;
         }
         let (old, new) = (self.capacity, tokens.next_multiple_of(GROWTH));
-        let heads = size.layers * size.kv_heads;
-        let mut keys = vec![0.; heads * size.head * new];
-        for (to, from) in keys.chunks_exact_mut(new).zip(self.keys.chunks_exact(old.max(1))) {
-            to[..self.length].copy_from_slice(&from[..self.length]);
-        }
-        let mut values = vec![0.; heads * size.head * new];
-        for (to, from) in values
-            .chunks_exact_mut(new * size.head)
-            .zip(self.values.chunks_exact((old * size.head).max(1)))
-        {
-            to[..self.length * size.head].copy_from_slice(&from[..self.length * size.head]);
-        }
-        (self.keys, self.values, self.capacity) = (keys, values, new);
+        let (length, all) = (self.length, size.layers * size.kv_heads * size.head * new);
+        // Rows of `from` values become rows of `to`. The first `used` of them count.
+        let grow = |rows: &mut Vec<f32>, from: usize, to: usize, used: usize| {
+            let mut wide = vec![0.; all];
+            for (to, from) in wide.chunks_exact_mut(to).zip(rows.chunks_exact(from.max(1))) {
+                to[..used].copy_from_slice(&from[..used]);
+            }
+            *rows = wide;
+        };
+        // One after the other, so that only one of them is there twice for a moment.
+        grow(&mut self.keys, old, new, length);
+        grow(&mut self.values, old * size.head, new * size.head, length * size.head);
+        self.capacity = new;
     }
 }
 
@@ -140,7 +140,7 @@ impl Decoder {
 
     /// Values that `begin` writes for `t` encoder frames.
     pub fn space(&self, t: usize) -> usize {
-        self.layers.len() * self.size.heads * kernels::attention_len(t, self.size.head)
+        self.layers.len() * self.size.heads * kernels::kept_len(t, self.size.head)
     }
 
     /// Starts a clip: prepares the keys and values of its encoder frames once for all tokens. `memory` gets them for every
@@ -150,7 +150,7 @@ impl Decoder {
         let width = self.size.heads * head;
         let from = self.layers[0].memory.cols();
         let t = encoded.len() / from;
-        let size = kernels::attention_len(t, head);
+        let size = kernels::kept_len(t, head);
         let layers = self.layers.len();
         share(
             workers,
@@ -158,24 +158,25 @@ impl Decoder {
             self.size.heads * size,
             [memory],
             |worker, range, [memory]| {
+                let most = blocks(0..t, BLOCK).map(|b| b.len()).max().unwrap_or(0);
                 for (layer, memory) in self.layers[range]
                     .iter()
                     .zip(memory.chunks_exact_mut(self.size.heads * size))
                 {
-                    // Rows of keys and then values, for all heads.
-                    let (both, k) = room(&mut worker.space, (2 * t + 1) * width).split_at_mut(2 * t * width);
+                    // Rows of keys and then values, for all heads. A block goes where it belongs before the next one is made.
+                    let (both, k) = room(&mut worker.space, (2 * most + 1) * width).split_at_mut(2 * most * width);
                     for b in blocks(0..t, BLOCK) {
                         let encoded = &encoded[b.start * from..b.end * from];
-                        let both = &mut both[b.start * 2 * width..b.end * 2 * width];
+                        let both = &mut both[..b.len() * 2 * width];
                         kernels::matmul(&layer.memory, encoded, b.len(), None, both, &mut worker.scratch);
                         for both in both.chunks_exact_mut(2 * width) {
                             kernels::rms_norm(&both[..width], layer.cross_k_norm.as_f32(), self.eps, k);
                             both[..width].copy_from_slice(k);
                         }
-                    }
-                    for (at, packed) in (0..width).step_by(head).zip(memory.chunks_exact_mut(size)) {
-                        let (k, v) = (&both[at..], &both[width + at..]);
-                        kernels::attention_pack(k, 2 * width, v, 2 * width, t, head, packed);
+                        for (at, packed) in (0..width).step_by(head).zip(memory.chunks_exact_mut(size)) {
+                            let (k, v) = (&both[at..], &both[width + at..]);
+                            kernels::kept_pack(k, 2 * width, v, 2 * width, b.clone(), t, head, packed);
+                        }
                     }
                 }
                 worker.lap(Part::DecoderMemory);
@@ -334,13 +335,13 @@ impl Decoder {
         let mut row = 0;
         for s in sequences {
             let (n, t) = (s.tokens.len(), s.frames);
-            let size = kernels::attention_len(t, head);
+            let size = kernels::kept_len(t, head);
             let memory = &s.memory[i * self.size.heads * size..];
             s.cache.look.resize((1 + s.guesses) * t, 0.);
             for (at, packed) in (0..heads).step_by(head).zip(memory.chunks_exact(size)) {
                 let seen = looking.then_some(&mut s.cache.look[..]);
                 let q = &mut q[row * heads + at..];
-                kernels::attention(packed, t, head, q, heads, n, seen, &mut w.scratch);
+                kernels::kept_attention(packed, t, head, q, heads, n, seen, &mut w.scratch);
             }
             row += n;
         }
@@ -379,4 +380,49 @@ pub fn largest(x: &[f32]) -> usize {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::tests::Random;
+    use crate::kernels::Scratch;
+
+    /// However the frames are cut into blocks, the keys and values are those of all frames at once. The lengths are those around
+    /// which the last block changes its size.
+    #[test]
+    fn the_memory_does_not_depend_on_blocks() {
+        let decoder = Decoder::load(&Random::new()).unwrap();
+        let (head, width) = (decoder.size.head, decoder.size.heads * decoder.size.head);
+        for t in [1, 2, 15, 31, 32, 33, 39, 40, 41, 64, 71, 72, 73, 90] {
+            let from = decoder.layers[0].memory.cols();
+            let encoded = Random::numbers("encoded", t * from);
+            let mut got = vec![f32::NAN; decoder.space(t)];
+            // Both with fresh workers, whose space has to grow, and with fewer layers for each.
+            for threads in [1, 3] {
+                let mut workers: Vec<Worker> = (0..threads).map(|_| Worker::default()).collect();
+                got.fill(f32::NAN);
+                decoder.begin(&encoded, &mut got, &mut workers);
+                let size = kernels::kept_len(t, head);
+                let mut want = vec![f32::NAN; size];
+                for (i, layer) in decoder.layers.iter().enumerate() {
+                    let (mut both, mut k) = (vec![0.; 2 * t * width], vec![0.; t * width]);
+                    kernels::matmul(&layer.memory, &encoded, t, None, &mut both, &mut Scratch::new());
+                    for (both, k) in both.chunks_exact(2 * width).zip(k.chunks_exact_mut(width)) {
+                        kernels::rms_norm(&both[..width], layer.cross_k_norm.as_f32(), decoder.eps, k);
+                    }
+                    for j in 0..decoder.size.heads {
+                        let (k, v) = (&k[j * head..], &both[width + j * head..]);
+                        kernels::kept_pack(k, width, v, 2 * width, 0..t, t, head, &mut want);
+                        let at = (i * decoder.size.heads + j) * size;
+                        let same = want
+                            .iter()
+                            .zip(&got[at..at + size])
+                            .all(|(a, b)| a.to_bits() == b.to_bits());
+                        assert!(same, "{t} frames, layer {i}, head {j}, {threads} threads");
+                    }
+                }
+            }
+        }
+    }
 }
