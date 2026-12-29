@@ -79,9 +79,12 @@ impl Model {
         })
     }
 
-    /// For computers with little memory: every layer of the encoder gives its weights back to the system as soon as it has run.
-    /// Then only the decoder's stay, a fifth of all. The next clip gets the others from the system's cache, or from the disk if
-    /// there was no room for them. The texts are the same. It needs a file made by [`Model::pack`].
+    /// Takes the weights of every encoder layer out of this process as soon as the layer has run. Then only the decoder's stay
+    /// resident, a fifth of all. The next clip gets the others back from the system's cache. The texts are the same.
+    ///
+    /// The weights are pages of a file, which the system drops by itself when memory is short. So this does not make a computer
+    /// with little memory faster. It is for limits and alarms that count resident pages. Linux only, and only with a file made by
+    /// [`Model::pack`]: macOS keeps the pages.
     pub fn keep_small(&mut self) {
         self.encoder.small = true;
     }

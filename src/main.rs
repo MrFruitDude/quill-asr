@@ -18,7 +18,8 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --threads 1       threads for the encoder
   --bits 32         32, 8 or 4 bits per weight, for a folder
   --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
-  --small           give the encoder's weights back to the system after every layer: a quarter of the memory, slightly slower
+  --small           take the encoder's weights out of this process after every layer (Linux): a quarter of the resident memory.
+                    The system may drop them under pressure anyway, so this is for limits and alarms that count them
   --together 4      pieces of a long recording that are written at once: fewer need less memory and more time
   --json            one line of JSON per clip
   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
@@ -142,6 +143,7 @@ fn options() -> Result<Options> {
 }
 
 fn run() -> Result<()> {
+    quill::kernels::return_large_blocks();
     let o = options()?;
     if let Some(file) = &o.pack {
         return Model::pack(&o.model, o.format, file);

@@ -28,7 +28,7 @@
 mod bytes;
 pub mod scalar;
 
-pub use bytes::Bytes;
+pub use bytes::{Bytes, return_large_blocks};
 
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;

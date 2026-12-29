@@ -24,6 +24,22 @@ enum Owner {
 #[repr(C, align(64))]
 struct Line([u8; 64]);
 
+/// For a program, not a library: from now on every block of 64 KB or more goes straight back to the system when it is freed.
+/// The allocator of Linux (glibc) would raise that limit to the largest block it has seen, and keep the holes: 7 MB for a long
+/// recording, and nearly everything that live calls give back between two turns.
+pub fn return_large_blocks() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn mallopt(parameter: i32, value: i32) -> i32;
+        }
+        const M_MMAP_THRESHOLD: i32 = -3;
+        // SAFETY: this is the function's signature in malloc.h. It takes the allocator's own lock, and blocks that exist already
+        // are freed the way they were made.
+        let _ = unsafe { mallopt(M_MMAP_THRESHOLD, 64 << 10) };
+    }
+}
+
 impl Bytes {
     pub fn map(file: &File) -> std::io::Result<Bytes> {
         // SAFETY: the map is read-only. Changing or cutting the file while it is mapped would be undefined behaviour, so

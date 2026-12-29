@@ -54,7 +54,7 @@ Useful options:
 | `--language en` | one of `ar de el en es fr it ja ko nl pl pt vi zh`, or `auto` |
 | `--clean` | leaves out hesitations and repetitions |
 | `--threads 4` | faster, at the price of more processor time in total |
-| `--small` | for computers with little memory: weights that have done their part of a recording are given back to the system |
+| `--small` | Linux: a quarter of the resident memory. Weights that have done their part of a recording leave the process. The system can take them away under pressure anyway |
 | `--together 1` | long recordings: less memory, more processor time |
 | `--json`, `--profile` | details per recording, processor time per part |
 | `--live` | plays recordings as live calls. Without recordings it serves calls over standard input and output, see [src/serve.rs](src/serve.rs) |
