@@ -258,9 +258,11 @@ impl Job {
             trace.put("live.encoded", width, 0, &encoded);
         }
         let partly = matches!(self.work, Work::Upper(_));
+        // The words need only the encoded frames.
+        drop(self.work);
         // One token more than allowed is enough to know.
         let most = if partly { self.most + 1 } else { usize::MAX };
-        let (tokens, farthest) = session.answer(&[&encoded], self.prompt.clone(), most, stop)?;
+        let (tokens, farthest) = session.answer(encoded, self.prompt.clone(), most, stop)?;
         done.tokens = strip(tokens, self.prompt.len(), model.config.end_token);
         let unheard = self.after.get(farthest).copied().unwrap_or(0);
         if partly && done.tokens.len() > self.most {
@@ -778,7 +780,8 @@ impl<'a> Call<'a> {
         // One token more than anybody can say is enough to know.
         let most = MOST + MOST * self.speech() / 100;
         let new = (most + 1).saturating_sub(self.settled);
-        let (tokens, _) = session.answer(&[&self.encoded, &self.open], tokens, new, &NEVER)?;
+        let encoded = [&self.encoded[..], &self.open].concat();
+        let (tokens, _) = session.answer(encoded, tokens, new, &NEVER)?;
         let tokens = strip(tokens, self.prompt.len(), self.model.config.end_token);
         if tokens.len() > most {
             // It goes round in circles. The last text is better.

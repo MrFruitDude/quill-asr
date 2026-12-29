@@ -149,12 +149,11 @@ pub struct Session<'a> {
 
 /// At most 35 s of sound on its way to text.
 struct Piece {
-    /// One block for everything whose size follows from the length of the piece. First it holds the encoder's buffers, the
-    /// features and the samples. Then only the encoded frames are still needed, and what the decoder keeps of them takes
-    /// the rest.
+    /// One block for everything whose size follows from the length of the piece. First it holds the samples and the features,
+    /// then the encoder's buffers, and at last what the decoder keeps of the encoded frames.
     arena: Vec<f32>,
-    /// Where that is, and for how many frames.
-    memory: Range<usize>,
+    /// How many values that are, and for how many frames.
+    memory: usize,
     frames: usize,
     cache: Cache,
     tokens: Vec<u32>,
@@ -171,7 +170,7 @@ impl Piece {
         if i == pieces.len() {
             pieces.push(Piece {
                 arena: Vec::new(),
-                memory: 0..0,
+                memory: 0,
                 frames: 0,
                 cache: Cache::new(&model.config.decoder),
                 tokens: Vec::new(),
@@ -232,40 +231,39 @@ impl<'a> Session<'a> {
         let mut taken = (wav.len - at).min(chunk::LONGEST);
         let longest = mel::frames(taken);
         let t = encoder::frames(longest);
-        let work = model.encoder.space(t);
-        let size = (work + longest * mels + taken).max(t * width + model.decoder.space(t));
+        let size = model.encoder.space(t, longest).max(model.decoder.space(t)).max(taken);
         let arena = room(&mut piece.arena, size);
 
         workers[0].start();
-        let (work, rest) = arena.split_at_mut(work);
-        let (features, samples) = rest.split_at_mut(longest * mels);
-        let samples = &mut samples[..taken];
-        wav.read(at, samples)?;
+        wav.read(at, &mut arena[..taken])?;
         if wav.len - at > taken {
-            taken = chunk::cut(samples);
+            taken = chunk::cut(&arena[..taken]);
         }
         let frames = mel::frames(taken);
         // The deviation of a single frame does not exist.
         if frames < 2 {
             return Ok(taken);
         }
+        // The samples lie where the first layer will write its results. Nobody needs them by then.
+        let t = encoder::frames(frames);
+        let (samples, features) = arena.split_at_mut(model.encoder.features(t));
         let features = &mut features[..frames * mels];
         model.mel.run(&mut samples[..taken], features);
         workers[0].lap(Part::Mel);
         if let Some(trace) = &mut workers[0].trace {
             trace.put("mel", mels, 0, features);
         }
-        let (input, layers) = (Input::Mel(features), 0..model.encoder.size.layers);
+        let (input, layers) = (Input::Mel(frames), 0..model.encoder.size.layers);
         let rotary = &mut self.rotary;
         model
             .encoder
-            .run(input, layers, self.share, None, rotary, work, workers, &NEVER);
+            .run(input, layers, self.share, None, rotary, arena, workers, &NEVER);
 
-        let t = encoder::frames(frames);
-        let (encoded, memory) = arena.split_at_mut(t * width);
+        // A copy for a moment is a tenth of the decoder's memory. Without it every piece would keep its frames to the end.
+        let encoded = arena[..t * width].to_vec();
         let size = model.decoder.space(t);
-        model.decoder.begin(encoded, &mut memory[..size], workers);
-        (piece.memory, piece.frames, piece.done) = (t * width..t * width + size, t, false);
+        model.decoder.begin(&encoded, &mut arena[..size], workers);
+        (piece.memory, piece.frames, piece.done) = (size, t, false);
         Ok(taken)
     }
 
@@ -282,18 +280,16 @@ impl<'a> Session<'a> {
         let piece = Piece::fresh(&mut self.pieces, 0, model);
         let skip = past.as_ref().map_or(0, |(p, _)| p.frames() - p.first());
         let new = encoder::frames(count) - skip;
-        let (work, features) = (model.encoder.space(new), count * model.config.mels);
-        let arena = room(&mut piece.arena, work + features);
+        let arena = room(&mut piece.arena, model.encoder.space(new, count));
         workers[0].start();
-        let (work, features) = arena.split_at_mut(work);
-        fill(features);
+        fill(&mut arena[model.encoder.features(new)..][..count * model.config.mels]);
         workers[0].lap(Part::Mel);
-        let input = Input::Mel(features);
+        let (input, rotary) = (Input::Mel(count), &mut self.rotary);
         let whole = model
             .encoder
-            .run(input, layers, None, past, &mut self.rotary, work, workers, stop);
+            .run(input, layers, None, past, rotary, arena, workers, stop);
         if whole {
-            Some(&work[..new * model.config.encoder.width])
+            Some(&arena[..new * model.config.encoder.width])
         } else {
             None
         }
@@ -310,7 +306,7 @@ impl<'a> Session<'a> {
         let model = self.model;
         let piece = Piece::fresh(&mut self.pieces, 0, model);
         let t = x.len() / model.config.encoder.width;
-        let arena = room(&mut piece.arena, model.encoder.space(t));
+        let arena = room(&mut piece.arena, model.encoder.space(t, 0));
         arena[..x.len()].copy_from_slice(x);
         let (rotary, workers) = (&mut self.rotary, &mut self.workers);
         let whole = model
@@ -319,30 +315,26 @@ impl<'a> Session<'a> {
         if whole { Some(&arena[..x.len()]) } else { None }
     }
 
-    /// Goes on writing after `tokens` about encoder frames, which may come in several parts. Returns all tokens and the latest
-    /// frame that one of the new ones looked at most, or nothing if it was stopped. It writes at most `most` new ones.
+    /// Goes on writing after `tokens` about encoder frames, which are given back to the system before the first word. Returns
+    /// all tokens and the latest frame that one of the new ones looked at most, or nothing if it was stopped. It writes at most
+    /// `most` new ones.
     fn answer(
         &mut self,
-        encoded: &[&[f32]],
+        encoded: Vec<f32>,
         tokens: Vec<u32>,
         most: usize,
         stop: &AtomicBool,
     ) -> Option<(Vec<u32>, usize)> {
         let model = self.model;
         let piece = Piece::fresh(&mut self.pieces, 0, model);
-        let known: usize = encoded.iter().map(|x| x.len()).sum();
-        piece.frames = known / model.config.encoder.width;
+        piece.frames = encoded.len() / model.config.encoder.width;
         let size = model.decoder.space(piece.frames);
-        let (x, memory) = room(&mut piece.arena, known + size).split_at_mut(known);
-        let mut at = 0;
-        for part in encoded {
-            x[at..at + part.len()].copy_from_slice(part);
-            at += part.len();
-        }
         self.workers[0].start();
-        model.decoder.begin(x, memory, &mut self.workers);
+        let memory = room(&mut piece.arena, size);
+        model.decoder.begin(&encoded, memory, &mut self.workers);
+        drop(encoded);
         piece.limit = piece.limit.min(tokens.len().saturating_add(most));
-        (piece.memory, piece.tokens, piece.done) = (known..known + size, tokens, false);
+        (piece.memory, piece.tokens, piece.done) = (size, tokens, false);
         if !self.write(1, stop) {
             return None;
         }
@@ -361,7 +353,7 @@ impl<'a> Session<'a> {
                 .filter(|p| !p.done)
                 .map(|p| Sequence {
                     tokens: &p.tokens[p.seen..],
-                    memory: &p.arena[p.memory.clone()],
+                    memory: &p.arena[..p.memory],
                     frames: p.frames,
                     cache: &mut p.cache,
                 })
