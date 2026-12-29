@@ -8,26 +8,27 @@
 //! What the shifted weights add too much is the same for all outputs, 8 or 128 times the sum of the inputs, and the sums start
 //! from its negative.
 //!
-//! The kernel takes 12 rows. With 512 bits it takes two vectors of outputs, one from each of two panels (from 8 rows on; a few
-//! rows wait for memory, and there one stream of weights is faster than two), with 256 bits one. For
-//! 128 inputs, 32 outputs and 12 rows of Q4 that is 768 products of 64 bytes, 96 operations to split nibbles and 76 to apply
-//! the scales. With two 512-bit ports that is 104 multiply-adds per cycle on Intel, where all of it goes through these ports,
-//! and 117 on Zen 5. With one port (or two of 256 bits) it is 59.
+//! The kernel takes 12 rows. With 512 bits it takes two vectors of outputs at once, so two products share the load of an input:
+//! AMD can load no more vectors than it can multiply. With 256 bits there are registers for only one. For 128 inputs, 32 outputs
+//! and 12 rows of Q4 that is 768 products of 64 bytes, 96 operations to split nibbles and 76 to apply the scales. With two
+//! 512-bit ports that is 104 multiply-adds per cycle on Intel, where all of it goes through these ports, and 117 on Zen 5. With
+//! one port (or two of 256 bits) it is 59.
 //!
 //! The rows of such a group are stored interleaved, 4 inputs of each in turn, so the kernel reads them as one stream.
 //!
 //! # Memory layout
 //!
-//! Panels of 16 outputs, the same for both widths, so a packed file fits every CPU with VNNI. Each panel: 16 x f32 `base`, then
-//! the group scales (16 x i16 per group), then on a 64-byte boundary the weights: per step of 4 inputs, 16 outputs x 4 weights.
-//! Q4 puts step 2k in the low nibbles and step 2k + 1 in the high nibbles.
+//! Panels of 32 outputs, the same for both widths, so a packed file fits every CPU with VNNI. A panel starts with its `base`
+//! values (32 x f32). Then comes one group of inputs after the other: its scales (32 x i16), then its weights, per step of 4
+//! inputs 32 outputs x 4 weights. Q4 puts step 2k in the low nibbles and step 2k + 1 in the high nibbles. So a product reads a
+//! panel from front to back, which counts when a single row waits for memory.
 
 use super::avx2::{self, Ahead, CHUNK};
 use super::*;
 use std::arch::x86_64::*;
 
 /// Names the packing of both backends.
-const LAYOUT: &str = "vnni-2";
+const LAYOUT: &str = "vnni-4";
 
 pub static AVX512: Backend = Backend {
     name: "avx512-vnni",
@@ -75,8 +76,8 @@ pub fn avx_supported() -> bool {
     avx2::supported() && is_x86_feature_detected!("avxvnni")
 }
 
-/// Whether the 512-bit backend is faster than AVX2 on this CPU: only where the whole program was measured and took at least 10%
-/// less CPU time. A CPU can have the instructions and still lose with them: the first Intel generation that has them is known
+/// Whether the 512-bit backend is faster than AVX2 on this CPU: only where the whole program was measured and took clearly less
+/// CPU time, 12 to 49% on these servers. A CPU can have the instructions and still lose with them: the first Intel generation that has them is known
 /// to lower its clock a lot for 512-bit multiplications.
 pub fn avx512_is_faster() -> bool {
     // SAFETY: every x86-64 CPU has this leaf. Newer compilers call the function safe.
@@ -101,7 +102,8 @@ fn measured(vendor: [u8; 12], version: u32) -> bool {
     match &vendor {
         // Servers with Zen 4 and with Zen 5. Desktops and laptops have other models, and some have narrower units.
         b"AuthenticAMD" => matches!((family, model), (0x19, 0x10..=0x1f) | (0x1a, 0..=0x0f)),
-        // Ice Lake, Emerald Rapids and Granite Rapids servers.
+        // Ice Lake, Emerald Rapids and Granite Rapids servers. Ice Lake was only compared with older AVX2 kernels; against
+        // today's its gain is calculated, 9 to 16%.
         b"GenuineIntel" => family == 6 && matches!(model, 0x6a | 0xcf | 0xad),
         _ => false,
     }
@@ -112,38 +114,37 @@ fn measured(vendor: [u8; 12], version: u32) -> bool {
 // ---------------------------------------------------------------------------------------------------------------------------
 
 /// Outputs per panel.
-const NR: usize = 16;
+const NR: usize = 32;
 
-/// Byte offsets inside one panel. `base` comes first.
-struct PanelLayout {
-    scales: usize,
-    weights: usize,
-    size: usize,
+/// Bytes of the `base` values, with which a panel starts.
+pub(super) const BASE_BYTES: usize = NR * 4;
+/// Bytes of the scales, with which a group starts.
+pub(super) const SCALE_BYTES: usize = NR * 2;
+
+/// Bytes of one group of inputs of one panel.
+const fn group_bytes(format: Format) -> usize {
+    let weights = w_group(format) * NR;
+    SCALE_BYTES
+        + if matches!(format, Format::Q4) {
+            weights / 2
+        } else {
+            weights
+        }
 }
 
-/// Bytes of weights for one block of one panel.
-const fn block_bytes(format: Format) -> usize {
-    match format {
-        Format::Q4 => X_BLOCK * NR / 2,
-        _ => X_BLOCK * NR,
-    }
+/// The same for one block. Inputs are filled up to whole blocks.
+pub(super) const fn block_bytes(format: Format) -> usize {
+    X_BLOCK / w_group(format) * group_bytes(format)
 }
 
-fn panel_layout(cols: usize, format: Format) -> PanelLayout {
-    let blocks = cols.div_ceil(X_BLOCK);
-    let scales = NR * 4;
-    let weights = (scales + blocks * (X_BLOCK / w_group(format)) * NR * 2).next_multiple_of(64);
-    PanelLayout {
-        scales,
-        weights,
-        size: weights + blocks * block_bytes(format),
-    }
+pub(super) fn panel_bytes(cols: usize, format: Format) -> usize {
+    BASE_BYTES + cols.div_ceil(X_BLOCK) * block_bytes(format)
 }
 
 fn byte_len(rows: usize, cols: usize, format: Format) -> usize {
     match format {
         Format::F32 => (avx2::TABLE.byte_len)(rows, cols, format),
-        _ => rows.div_ceil(NR) * panel_layout(cols, format).size,
+        _ => rows.div_ceil(NR) * panel_bytes(cols, format),
     }
 }
 
@@ -155,28 +156,34 @@ const fn offset(format: Format) -> i32 {
     }
 }
 
-/// Where the weight of output `o` and input `c` stands among the weights of its panel, and how far it is shifted up.
+/// Where the scale of output `o` for input `c` stands in its panel.
+fn scale_place(format: Format, o: usize, c: usize) -> usize {
+    BASE_BYTES + c / w_group(format) * group_bytes(format) + o * 2
+}
+
+/// Where the weight of output `o` and input `c` stands in its panel, and how far it is shifted up.
 fn place(format: Format, o: usize, c: usize) -> (usize, u32) {
-    let (step, i) = (c / 4, c % 4);
+    let (step, i) = (c % w_group(format) / 4, c % 4);
+    let start = scale_place(format, 0, c) + SCALE_BYTES + o * 4 + i;
     match format {
-        Format::Q4 => (step / 2 * NR * 4 + o * 4 + i, step as u32 % 2 * 4),
-        _ => (step * NR * 4 + o * 4 + i, 0),
+        Format::Q4 => (start + step / 2 * NR * 4, step as u32 % 2 * 4),
+        _ => (start + step * NR * 4, 0),
     }
 }
 
 fn pack(q: &Quantized, out: &mut [u8]) {
-    let l = panel_layout(q.cols, q.format);
+    let size = panel_bytes(q.cols, q.format);
     // Places for outputs and inputs that only fill up a panel keep zero scales, or meet inputs of zero.
     out.fill(0);
     for r in 0..q.rows {
-        let (panel, o) = (&mut out[r / NR * l.size..][..l.size], r % NR);
+        let (panel, o) = (&mut out[r / NR * size..][..size], r % NR);
         panel[o * 4..][..4].copy_from_slice(&q.base[r].to_le_bytes());
         for (g, sw) in q.sw[r * q.groups()..][..q.groups()].iter().enumerate() {
-            panel[l.scales + (g * NR + o) * 2..][..2].copy_from_slice(&sw.to_le_bytes());
+            panel[scale_place(q.format, o, g * w_group(q.format))..][..2].copy_from_slice(&sw.to_le_bytes());
         }
         for (c, w) in q.w[r * q.cols..][..q.cols].iter().enumerate() {
             let (at, shift) = place(q.format, o, c);
-            panel[l.weights + at] |= ((*w as i32 + offset(q.format)) as u8) << shift;
+            panel[at] |= ((*w as i32 + offset(q.format)) as u8) << shift;
         }
     }
 }
@@ -186,16 +193,16 @@ fn unpack_row(w: &Packed, row: usize, out: &mut [f32]) {
     if format == Format::F32 {
         return (avx2::TABLE.unpack_row)(w, row, out);
     }
-    let l = panel_layout(w.cols(), format);
-    let (panel, o) = (&w.as_bytes()[row / NR * l.size..][..l.size], row % NR);
+    let size = panel_bytes(w.cols(), format);
+    let (panel, o) = (&w.as_bytes()[row / NR * size..][..size], row % NR);
     let base = f32::from_le_bytes(panel[o * 4..][..4].try_into().unwrap());
     for (c, v) in out.iter_mut().enumerate() {
-        let at = l.scales + (c / w_group(format) * NR + o) * 2;
+        let at = scale_place(format, o, c);
         let sw = i16::from_le_bytes([panel[at], panel[at + 1]]);
         let (at, shift) = place(format, o, c);
         let stored = match format {
-            Format::Q4 => panel[l.weights + at] >> shift & 15,
-            _ => panel[l.weights + at],
+            Format::Q4 => panel[at] >> shift & 15,
+            _ => panel[at],
         };
         *v = (stored as i32 - offset(format)) as f32 * (sw as f32 * base);
     }
@@ -348,18 +355,12 @@ const ROWS: usize = 12;
 /// Blocks of inputs that stay in the first-level cache while all outputs pass by, from 8 rows on: 6 blocks of 32 rows are
 /// 24 KB. The sums of the outputs wait in `y` until the next blocks.
 const BLOCKS: usize = 6;
-/// How far ahead of the kernel weights are fetched when only one or two rows use them, in bytes.
-const FAR: usize = 16384;
-
 /// Weights of one panel for the blocks in use, and what belongs to them.
 #[derive(Clone, Copy)]
 struct Weights {
-    weights: *const u8,
-    scales: *const i16,
+    blocks: *const u8,
     /// `base` and bias, applied with the last store.
     end: Option<(*const f32, *const f32)>,
-    /// Bytes from one panel to the next.
-    size: usize,
 }
 
 /// Where the outputs of a panel go: row i starts at `t + i * stride`.
@@ -372,24 +373,23 @@ struct Out {
 /// The product, written once for both widths. The including module provides the vector operations.
 macro_rules! product {
     ($features:tt) => {
-        /// One block of inputs for `R` rows and one vector of outputs from each of `P` panels: the sums I of the module text
-        /// above, as f32. Every sum adds up in `U` registers in turn, because one can only take a new product every 3 to 6 cycles.
+        /// One block of inputs for `R` rows and `V` vectors of outputs: the sums I of the module text above, as f32. Every sum
+        /// adds up in `U` registers in turn, because one can only take a new product every 3 to 6 cycles.
         #[inline]
         #[target_feature(enable = $features)]
-        unsafe fn block<const R: usize, const P: usize, const U: usize, const Q4: bool>(
+        unsafe fn block<const R: usize, const V: usize, const U: usize, const Q4: bool>(
             q: *const i32,
             starts: *const i32,
             w: *const u8,
-            scales: *const i16,
-            size: usize,
-        ) -> [[Floats; P]; R] {
-            // SAFETY: the caller provides a block of R interleaved rows, the start values of its groups, and weights and scales
-            // of one block of P panels, `size` bytes apart. Prefetching never faults.
+            o: usize,
+        ) -> [[Floats; V]; R] {
+            // SAFETY: the caller provides a block of R interleaved rows, the start values of its groups, and one block of
+            // one panel, of which the vectors from output o on are used.
             unsafe {
-                let mut out = [[zero_f32(); P]; R];
+                let mut out = [[zero_f32(); V]; R];
                 if Q4 {
                     let low = low_halves();
-                    let mut sums = [[[zero(); U]; P]; R];
+                    let mut sums = [[[zero(); U]; V]; R];
                     for (i, sums) in sums.iter_mut().enumerate() {
                         for sums in sums {
                             sums[0] = set_i32(*starts.add(i));
@@ -399,42 +399,38 @@ macro_rules! product {
                     for k in 0..X_BLOCK / 16 {
                         for half in 0..2 {
                             let k = k * 2 + half;
-                            let (mut even, mut odd) = ([zero(); P], [zero(); P]);
-                            for p in 0..P {
-                                let w = w.add(k * NR * 4 + p * size);
-                                if R <= 2 {
-                                    _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(FAR).cast());
-                                }
-                                let both = load(w);
-                                even[p] = and(both, low);
-                                odd[p] = and(shift_4(both), low);
+                            let (mut even, mut odd) = ([zero(); V], [zero(); V]);
+                            for v in 0..V {
+                                let both = load(w.add(SCALE_BYTES + (k * NR + o + v * LANES) * 4));
+                                even[v] = and(both, low);
+                                odd[v] = and(shift_4(both), low);
                             }
-                            let (u, v) = (half * 2 % U, (half * 2 + 1) % U);
+                            let (a, b) = (half * 2 % U, (half * 2 + 1) % U);
                             for (i, sums) in sums.iter_mut().enumerate() {
                                 let x = set_i32(*q.add(k * 2 * R + i));
                                 for (sums, w) in sums.iter_mut().zip(even) {
-                                    sums[u] = add_products(sums[u], w, x);
+                                    sums[a] = add_products(sums[a], w, x);
                                 }
                                 let x = set_i32(*q.add((k * 2 + 1) * R + i));
                                 for (sums, w) in sums.iter_mut().zip(odd) {
-                                    sums[v] = add_products(sums[v], w, x);
+                                    sums[b] = add_products(sums[b], w, x);
                                 }
                             }
                         }
                     }
                     // Both factors are whole numbers below 2^24, so this rounds once, as the conversion of their product does.
-                    for p in 0..P {
-                        let scales = to_f32(load_i16(scales.byte_add(p * size)));
+                    for v in 0..V {
+                        let scales = to_f32(load_i16(w.cast::<i16>().add(o + v * LANES)));
                         for (out, sums) in out.iter_mut().zip(&sums) {
-                            let mut sum = sums[p][0];
-                            for more in &sums[p][1..] {
+                            let mut sum = sums[v][0];
+                            for more in &sums[v][1..] {
                                 sum = add(sum, *more);
                             }
-                            out[p] = multiply_f32(to_f32(sum), scales);
+                            out[v] = multiply_f32(to_f32(sum), scales);
                         }
                     }
                 } else {
-                    const { assert!(Q4 || P == 1) };
+                    const { assert!(Q4 || V == 1) };
                     let mut sums = [zero(); R];
                     let steps = w_group(Format::Q8) / 4;
                     for g in 0..X_BLOCK / w_group(Format::Q8) {
@@ -442,13 +438,14 @@ macro_rules! product {
                         for (i, part) in parts.iter_mut().enumerate() {
                             *part = set_i32(*starts.add(g * R + i));
                         }
-                        for k in g * steps..(g + 1) * steps {
-                            let w = load(w.add(k * NR * 4));
+                        let w = w.add(g * group_bytes(Format::Q8));
+                        for k in 0..steps {
+                            let w = load(w.add(SCALE_BYTES + (k * NR + o) * 4));
                             for (i, part) in parts.iter_mut().enumerate() {
-                                *part = add_products(*part, w, set_i32(*q.add(k * R + i)));
+                                *part = add_products(*part, w, set_i32(*q.add((g * steps + k) * R + i)));
                             }
                         }
-                        let scales = load_i16(scales.add(g * NR));
+                        let scales = load_i16(w.cast::<i16>().add(o));
                         for (sum, part) in sums.iter_mut().zip(parts) {
                             *sum = add(*sum, multiply(part, scales));
                         }
@@ -461,17 +458,17 @@ macro_rules! product {
             }
         }
 
-        /// The rows of one group through blocks `from..to` of `P` panels.
+        /// The rows of one group through blocks `from..to` of one panel, `V` vectors of outputs at a time.
         #[target_feature(enable = $features)]
         #[allow(clippy::too_many_arguments)]
-        unsafe fn rows<const R: usize, const P: usize, const U: usize, const Q4: bool>(
+        unsafe fn rows<const R: usize, const V: usize, const U: usize, const Q4: bool>(
             x: Inputs,
             first: usize,
             w: Weights,
             from: usize,
             to: usize,
             out: Out,
-            ahead: &mut [Ahead; 2],
+            ahead: &mut Ahead,
         ) {
             let format = if Q4 { Format::Q4 } else { Format::Q8 };
             let groups = X_BLOCK / w_group(format);
@@ -479,22 +476,21 @@ macro_rules! product {
             unsafe {
                 let q = x.q.add(first * x.blocks * X_BLOCK).cast::<i32>();
                 let starts = x.starts.add(first * x.blocks * groups);
-                for v in (0..NR).step_by(LANES) {
-                    let mut t = [[zero_f32(); P]; R];
+                for o in (0..NR).step_by(LANES * V) {
+                    let mut t = [[zero_f32(); V]; R];
                     if from > 0 {
                         for (i, t) in t.iter_mut().enumerate() {
-                            for (p, t) in t.iter_mut().enumerate() {
-                                *t = load_f32(out.t.add(i * out.stride + p * NR + v));
+                            for (v, t) in t.iter_mut().enumerate() {
+                                *t = load_f32(out.t.add(i * out.stride + o + v * LANES));
                             }
                         }
                     }
                     for b in from..to {
-                        let sums = block::<R, P, U, Q4>(
+                        let sums = block::<R, V, U, Q4>(
                             q.add(b * X_BLOCK / 4 * R),
                             starts.add(b * groups * R),
-                            w.weights.add((b - from) * block_bytes(format) + v * 4),
-                            w.scales.add(b * groups * NR + v),
-                            w.size,
+                            w.blocks.add((b - from) * block_bytes(format)),
+                            o,
                         );
                         for (i, (t, sums)) in t.iter_mut().zip(sums).enumerate() {
                             let scale = set_f32(*x.scales.add((first + i) * x.blocks + b));
@@ -502,21 +498,67 @@ macro_rules! product {
                                 *t = multiply_add(sum, scale, *t);
                             }
                         }
-                        if R > 2 || !Q4 {
-                            ahead[0].fetch();
-                            ahead[1].fetch();
-                        }
+                        ahead.fetch();
                     }
                     for (i, t) in t.into_iter().enumerate() {
-                        for (p, t) in t.into_iter().enumerate() {
+                        for (v, t) in t.into_iter().enumerate() {
+                            let o = o + v * LANES;
                             let y = match w.end {
-                                Some((base, bias)) => {
-                                    let base = load_f32(base.byte_add(p * w.size).add(v));
-                                    multiply_add(t, base, load_f32(bias.add(p * NR + v)))
-                                }
+                                Some((base, bias)) => multiply_add(t, load_f32(base.add(o)), load_f32(bias.add(o))),
                                 None => t,
                             };
-                            store_f32(out.t.add(i * out.stride + p * NR + v), y);
+                            store_f32(out.t.add(i * out.stride + o), y);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// One or two rows of Q4 through a whole panel, two vectors of outputs at a time. They mostly wait for weights from
+        /// memory, and on AMD this plain loop with one sum per output takes less time then than `rows`.
+        #[target_feature(enable = $features)]
+        unsafe fn few_rows<const R: usize>(x: Inputs, w: Weights, out: Out, ahead: &mut Ahead) {
+            // SAFETY: `matmul` hands over R rows, the first ones, and all blocks of one panel.
+            unsafe {
+                let low = low_halves();
+                for o in (0..NR).step_by(LANES * 2) {
+                    let mut t = [[zero_f32(); 2]; R];
+                    for b in 0..x.blocks {
+                        let w = w.blocks.add(b * block_bytes(Format::Q4));
+                        let q = x.q.cast::<i32>().add(b * X_BLOCK / 4 * R);
+                        let mut sums = [[zero(); 2]; R];
+                        for (i, sums) in sums.iter_mut().enumerate() {
+                            *sums = [set_i32(*x.starts.add(b * R + i)); 2];
+                        }
+                        for k in 0..X_BLOCK / 8 {
+                            let at = w.add(SCALE_BYTES + (k * NR + o) * 4);
+                            let both = [load(at), load(at.add(LANES * 4))];
+                            let even = [and(both[0], low), and(both[1], low)];
+                            let odd = [and(shift_4(both[0]), low), and(shift_4(both[1]), low)];
+                            for (i, sums) in sums.iter_mut().enumerate() {
+                                let first = set_i32(*q.add(k * 2 * R + i));
+                                let second = set_i32(*q.add((k * 2 + 1) * R + i));
+                                sums[0] = add_products(add_products(sums[0], even[0], first), odd[0], second);
+                                sums[1] = add_products(add_products(sums[1], even[1], first), odd[1], second);
+                            }
+                        }
+                        let scales = w.cast::<i16>().add(o);
+                        let scales = [load_i16(scales), load_i16(scales.add(LANES))];
+                        for (i, (t, sums)) in t.iter_mut().zip(&sums).enumerate() {
+                            let scale = set_f32(*x.scales.add(i * x.blocks + b));
+                            t[0] = multiply_add(to_f32(multiply(sums[0], scales[0])), scale, t[0]);
+                            t[1] = multiply_add(to_f32(multiply(sums[1], scales[1])), scale, t[1]);
+                        }
+                        ahead.fetch();
+                    }
+                    for (i, t) in t.into_iter().enumerate() {
+                        for (v, t) in t.into_iter().enumerate() {
+                            let o = o + v * LANES;
+                            let y = match w.end {
+                                Some((base, bias)) => multiply_add(t, load_f32(base.add(o)), load_f32(bias.add(o))),
+                                None => t,
+                            };
+                            store_f32(out.t.add(i * out.stride + o), y);
                         }
                     }
                 }
@@ -535,11 +577,8 @@ macro_rules! product {
         ) {
             let format = w.format();
             let (outputs, cols) = (w.rows(), w.cols());
-            let l = panel_layout(cols, format);
+            let size = panel_bytes(cols, format);
             let (data, panels) = (w.as_bytes(), outputs.div_ceil(NR));
-            // With 512 bits two products share the load of an input. AMD can load no more vectors than it can multiply. With few
-            // rows the weights come from memory, and one stream of them arrives faster than two.
-            let pairs = Q4 && LANES == NR && n >= 8;
             // Q8 needs a second register for each row.
             let most = if Q4 { ROWS } else { Q8_ROWS };
             // SAFETY: `prepare` reserves what it writes; panels lie inside `data` by `byte_len`; y holds n x outputs values, and
@@ -548,17 +587,13 @@ macro_rules! product {
                 let x = prepare(x, n, cols, format, most, quantize_row, s);
                 let spare = s.acc.reserve(n * NR * 4).cast::<f32>();
                 let step = if n < 8 { x.blocks } else { BLOCKS };
-                let count = groups_of(n, most).count() * (NR / LANES);
+                let count = groups_of(n, most).count() * NR / LANES / if Q4 { VECTORS } else { 1 };
                 for from in (0..x.blocks).step_by(step) {
                     let to = (from + step).min(x.blocks);
-                    let bytes = (to - from) * block_bytes(format);
-                    let mut p = 0;
-                    while p < panels {
-                        let panel = data.as_ptr().add(p * l.size);
-                        let two = pairs && outputs - p * NR >= 2 * NR;
-                        let taken = if two { 2 } else { 1 };
-                        let outs = (outputs - p * NR).min(taken * NR);
-                        let out = if outs == taken * NR {
+                    for p in 0..panels {
+                        let panel = data.as_ptr().add(p * size);
+                        let outs = (outputs - p * NR).min(NR);
+                        let out = if outs == NR {
                             Out {
                                 t: y.as_mut_ptr().add(p * NR),
                                 stride: outputs,
@@ -566,37 +601,37 @@ macro_rules! product {
                         } else {
                             Out { t: spare, stride: NR }
                         };
-                        let mut b = [0.0f32; 2 * NR];
+                        let mut b = [0.0f32; NR];
                         if let Some(bias) = bias {
                             b[..outs].copy_from_slice(&bias[p * NR..][..outs]);
                         }
                         let part = Weights {
-                            weights: panel.add(l.weights + from * block_bytes(format)),
-                            scales: panel.add(l.scales).cast(),
+                            blocks: panel.add(BASE_BYTES + from * block_bytes(format)),
                             end: (to == x.blocks).then_some((panel.cast(), b.as_ptr())),
-                            size: l.size,
                         };
-                        // While these weights are in use, fetch the ones that come next, spread evenly over the work.
-                        let next = if p + taken < panels {
-                            part.weights.wrapping_add(taken * l.size)
-                        } else {
-                            data.as_ptr().wrapping_add(l.weights + to * block_bytes(format))
+                        // While these weights are in use, fetch the ones that come next, spread evenly over the work. What comes
+                        // first in the next panel is its `base`.
+                        let data_end = data.as_ptr_range().end;
+                        let (mut next, skipped) = match p + 1 < panels {
+                            true => (panel.wrapping_add(size), from),
+                            false if to < x.blocks => (data.as_ptr(), to),
+                            false => (data_end, 0),
                         };
-                        let head = panel.wrapping_add(taken * l.size);
-                        let groups = X_BLOCK / w_group(format);
-                        for at in [
-                            0,
-                            l.scales + from * groups * NR * 2,
-                            l.scales + to * groups * NR * 2 - 1,
-                        ] {
-                            _mm_prefetch::<_MM_HINT_T0>(head.wrapping_add(at).cast());
-                            _mm_prefetch::<_MM_HINT_T0>(head.wrapping_add((taken - 1) * l.size + at).cast());
+                        if skipped > 0 {
+                            _mm_prefetch::<_MM_HINT_T0>(next.cast());
+                            _mm_prefetch::<_MM_HINT_T0>(next.wrapping_add(64).cast());
+                            next = next.wrapping_add(BASE_BYTES + skipped * block_bytes(format));
                         }
-                        let (end, calls) = (data.as_ptr_range().end, count * (to - from));
-                        let mut ahead = [
-                            Ahead::new(next, bytes, end, calls),
-                            Ahead::new(next.wrapping_add(l.size), (taken - 1) * bytes, end, calls),
-                        ];
+                        let bytes = (to - from) * block_bytes(format) + BASE_BYTES;
+                        let mut ahead = Ahead::new(next, bytes, data_end, count * (to - from));
+                        // With 256 bits there are too few registers for it.
+                        if Q4 && VECTORS == 2 && n <= 2 {
+                            match n {
+                                1 => few_rows::<1>(x, part, out, &mut ahead),
+                                _ => few_rows::<2>(x, part, out, &mut ahead),
+                            }
+                            continue;
+                        }
                         for group in groups_of(n, most) {
                             let out = Out {
                                 t: out.t.add(group.first * out.stride),
@@ -605,10 +640,10 @@ macro_rules! product {
                             let (first, a) = (group.first, &mut ahead);
                             macro_rules! take {
                                 ($r:literal, $u:literal) => {
-                                    if two {
-                                        rows::<$r, 2, $u, true>(x, first, part, from, to, out, a)
+                                    if Q4 {
+                                        rows::<$r, VECTORS, $u, true>(x, first, part, from, to, out, a)
                                     } else {
-                                        rows::<$r, 1, $u, Q4>(x, first, part, from, to, out, a)
+                                        rows::<$r, 1, 1, false>(x, first, part, from, to, out, a)
                                     }
                                 };
                             }
@@ -621,7 +656,6 @@ macro_rules! product {
                                 _ => take!(12, 1),
                             }
                         }
-                        p += taken;
                     }
                 }
                 let whole = outputs / NR * NR;
@@ -668,6 +702,8 @@ mod wide {
     type Ints = __m512i;
     type Floats = __m512;
     const LANES: usize = 16;
+    /// Vectors of outputs that Q4 takes at once.
+    const VECTORS: usize = 2;
     const Q8_ROWS: usize = 8;
 
     operations! { "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl,avx512vnni";
@@ -701,6 +737,7 @@ mod narrow {
     type Ints = __m256i;
     type Floats = __m256;
     const LANES: usize = 8;
+    const VECTORS: usize = 1;
     const Q8_ROWS: usize = 6;
 
     operations! { "avx2,fma,avxvnni";
