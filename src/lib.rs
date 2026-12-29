@@ -148,8 +148,6 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 const TOGETHER: usize = 4;
 /// What a process takes besides weights, sound and text: its code, small buffers and what the system keeps about it.
 const OWN: usize = 4 << 20;
-/// What a thread of the encoder needs to work in, at most.
-const THREAD: usize = 2 << 20;
 /// For 35 s of speech this many tokens are enough, nearly always.
 const USUAL: usize = 128;
 /// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.
@@ -275,7 +273,7 @@ impl<'a> Session<'a> {
     /// decoder does not fit either, a part of it is read again for every token, so the time depends on the disk. The model has to be
     /// a file made by [`Model::pack`]. What another process holds in the system's cache is used from there.
     ///
-    /// About 32 MiB is the least for this model: two layers of the encoder are always in memory, later the attention matrices of the
+    /// About 32 MiB is the least for the Nano model: two layers of the encoder are always in memory, later the attention matrices of the
     /// decoder. With less it takes what it needs.
     pub fn limit_memory(&mut self, bytes: usize) -> Result<()> {
         let disk = self.model.disk.clone();
@@ -306,7 +304,7 @@ impl<'a> Session<'a> {
         }
         self.logits = Vec::new();
         let others = self.pieces.iter().map(|p| 4 * p.arena.len() + p.cache.memory());
-        let used = OWN + self.workers.len() * THREAD + 4 * space + others.sum::<usize>();
+        let used = OWN + self.workers.len() * self.model.encoder.working() + 4 * space + others.sum::<usize>();
         let three = used + 3 * self.model.encoder.layer() <= limit.bytes;
         limit.shelf.layers = if three { 3 } else { 2 };
     }

@@ -455,6 +455,11 @@ impl Encoder {
         self.layers[0].whole().len()
     }
 
+    /// Bytes that every thread works in: the largest block of frames in the middle of a feed-forward.
+    pub fn working(&self) -> usize {
+        4 * (BLOCK + BLOCK / 4) * (self.size.width + 3 * self.size.inner)
+    }
+
     /// Where in that space the features have to be. Once the first layer has begun nobody needs them, and their place is used
     /// for something else.
     pub fn features(&self, t: usize) -> usize {
