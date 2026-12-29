@@ -1,0 +1,2384 @@
+diff --git i/FORMAT.md w/FORMAT.md
+index 22a824f..23f9003 100644
+--- i/FORMAT.md
++++ w/FORMAT.md
+@@ -33,7 +33,7 @@ All numbers are little-endian. Offsets count from the start of the file. Every t
+    "vocab.ends":        {"type": "u32", "offset": 0, "length": 0}}}
+ ```
+ 
+-- `layout` is `portable`, or what `Packed::layout()` returns on the CPU the file was packed for. A reader refuses any other packed layout.
++- `layout` is `portable`, or what `Packed::layout()` returns on the CPU the file was packed for. A CPU that has several sets of kernels takes the one that reads the file, and says so if another would be faster. A reader refuses a layout that none of its kernels can read.
+ - `config` is the model's published `config.json`, unchanged.
+ - `special`: tokens below this number are never printed.
+ - `vocab.text` is every token's piece, one after the other, in UTF-8. `vocab.ends` holds the end of each piece in it.
+diff --git i/README.md w/README.md
+index 3bfd9dc..1975e55 100644
+--- i/README.md
++++ w/README.md
+@@ -2,7 +2,7 @@
+ 
+ Speech to text on a plain CPU, written in Rust. Quill runs the open model [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (456M parameters, 14 languages) with little processor time and memory, for finished recordings and for live calls.
+ 
+-No GPU, Python, BLAS or ONNX Runtime is needed to run it. The inner loops are Rust and a little assembly for AVX2 (Intel, AMD) and NEON (ARM, Apple).
++No GPU, Python, BLAS or ONNX Runtime is needed to run it. The inner loops are Rust and a little assembly for AVX2, AVX-512 with VNNI and AMX (Intel, AMD) and NEON (ARM, Apple). The program picks the fastest set that was measured on the CPU it finds.
+ 
+ **Early work.** Finished recordings work well. Live mode works, but does not reach its accuracy goal yet. There is no release and no ready-made 4-bit weights file. Options and file formats can still change.
+ 
+@@ -62,7 +62,7 @@ Run `quill --help` for all of them.
+ ## How it works
+ 
+ - **Weights** are stored with 4 or 8 bits and unpacked inside the inner loops. Inputs are rounded to 8 bits, with one scale for every 128 values, because some of them are far larger than the rest.
+-- **The packed file** is mapped into memory and used in place. Nothing is converted at the start. [FORMAT.md](FORMAT.md) describes it.
++- **The packed file** is mapped into memory and used in place. Nothing is converted at the start. It is laid out for one kind of CPU: pack it on the kind of machine that will use it. A server with AVX-512 also reads a file packed for AVX2, only more slowly, and says so. [FORMAT.md](FORMAT.md) describes it.
+ - **Live calls.** The model was trained on whole recordings. The lower half of its encoder runs while somebody speaks, in steps of about two seconds. When the speaker pauses, the upper half and the decoder run over the whole turn and write the final text. No training was needed.
+ 
+ ## Tests
+diff --git i/src/decoder.rs w/src/decoder.rs
+index fdf54ad..7f00c62 100644
+--- i/src/decoder.rs
++++ w/src/decoder.rs
+@@ -4,7 +4,7 @@ use crate::config::Stack;
+ use crate::encoder::{FeedForward, Rotary};
+ use crate::kernels::{self, Bytes, Packed};
+ use crate::weights::Source;
+-use crate::worker::{Part, Worker, blocks, room, share};
++use crate::worker::{Part, Worker, blocks, share};
+ 
+ /// Encoder frames that go through the matrices together.
+ const BLOCK: usize = 32;
+@@ -150,7 +150,7 @@ impl Decoder {
+                     .zip(memory.chunks_exact_mut(self.size.heads * size))
+                 {
+                     // Rows of keys and then values, for all heads.
+-                    let (both, k) = room(&mut worker.space, (2 * t + 1) * width).split_at_mut(2 * t * width);
++                    let (both, k) = worker.space.room((2 * t + 1) * width).split_at_mut(2 * t * width);
+                     for b in blocks(0..t, BLOCK) {
+                         let encoded = &encoded[b.start * from..b.end * from];
+                         let both = &mut both[b.start * 2 * width..b.end * 2 * width];
+@@ -200,7 +200,7 @@ impl Decoder {
+ 
+         // Only the last token of each sequence says something new.
+         let count = sequences.len();
+-        let (last, h) = room(&mut w.space, 2 * count * width).split_at_mut(count * width);
++        let (last, h) = w.space.room(2 * count * width).split_at_mut(count * width);
+         let mut end = 0;
+         for (s, last) in sequences.iter_mut().zip(last.chunks_exact_mut(width)) {
+             end += s.tokens.len();
+@@ -229,7 +229,7 @@ impl Decoder {
+             .iter()
+             .map(|s| s.tokens.len() * (s.cache.length + s.tokens.len()));
+         let most = most.max().unwrap_or(0);
+-        let space = room(&mut w.space, n * (width + all_width + q_width) + kv_width + most);
++        let space = w.space.room(n * (width + all_width + q_width) + kv_width + most);
+         let (h, space) = space.split_at_mut(n * width);
+         let (all, space) = space.split_at_mut(n * all_width);
+         let (q, space) = space.split_at_mut(n * q_width);
+@@ -311,7 +311,7 @@ impl Decoder {
+         let (width, head) = (self.size.width, self.size.head);
+         let heads = self.size.heads * head;
+         let n = x.len() / width;
+-        let space = room(&mut w.space, n * (width + 2 * heads));
++        let space = w.space.room(n * (width + 2 * heads));
+         let (h, space) = space.split_at_mut(n * width);
+         let (raw, q) = space.split_at_mut(n * heads);
+         kernels::rms_norm(x, layer.cross_norm.as_f32(), self.eps, h);
+diff --git i/src/encoder.rs w/src/encoder.rs
+index f0f1ef1..36d1457 100644
+--- i/src/encoder.rs
++++ w/src/encoder.rs
+@@ -15,7 +15,7 @@ use crate::Result;
+ use crate::config::{Config, SUBSAMPLING, Stack, TAPS};
+ use crate::kernels::{self, Bytes, Packed, Scratch};
+ use crate::weights::{Linear, Source};
+-use crate::worker::{Part, Worker, blocks, room, share};
++use crate::worker::{Part, Space, Worker, blocks, share};
+ use std::ops::Range;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+@@ -81,10 +81,10 @@ impl FeedForward {
+     }
+ 
+     /// x += out(silu(gate) * up)
+-    pub fn add(&self, x: &mut [f32], eps: f32, space: &mut Vec<f32>, scratch: &mut Scratch) {
++    pub fn add(&self, x: &mut [f32], eps: f32, space: &mut Space, scratch: &mut Scratch) {
+         let (width, inner) = (self.output.weight.rows(), self.output.weight.cols());
+         let n = x.len() / width;
+-        let space = room(space, n * (width + 3 * inner));
++        let space = space.room(n * (width + 3 * inner));
+         let (h, space) = space.split_at_mut(n * width);
+         let (both, y) = space.split_at_mut(2 * n * inner);
+         kernels::rms_norm(x, self.norm.as_f32(), eps, h);
+@@ -129,7 +129,7 @@ impl FeedForward {
+         let means = &h[..count * width];
+         share(workers, count, width, [&mut y[..count * width]], |w, range, [y]| {
+             for (b, [y]) in rows(range, width, [y]) {
+-                let (both, z) = room(&mut w.space, 3 * b.len() * inner).split_at_mut(2 * b.len() * inner);
++                let (both, z) = w.space.room(3 * b.len() * inner).split_at_mut(2 * b.len() * inner);
+                 self.input
+                     .run(&means[b.start * width..b.end * width], both, &mut w.scratch);
+                 self.activate(both, z);
+@@ -553,7 +553,7 @@ impl Encoder {
+         if let Some(trace) = &mut w.trace {
+             trace.put(&format!("enc.{i}.after_ff1"), width, start, x);
+         }
+-        let (h, all) = room(&mut w.space, 4 * x.len()).split_at_mut(x.len());
++        let (h, all) = w.space.room(4 * x.len()).split_at_mut(x.len());
+         kernels::rms_norm(x, layer.att_norm.as_f32(), eps, h);
+         kernels::matmul(&layer.att_in, h, x.len() / width, None, all, &mut w.scratch);
+         let [q, k, v] = qkv;
+@@ -581,7 +581,7 @@ impl Encoder {
+         let (n, t) = (q.len() / width, old + k.len() / width);
+         let size = kernels::attention_len(t, head);
+         let widened = if past.is_some() { 2 * t * head } else { 0 };
+-        let (packed, joined) = room(&mut w.space, size + widened).split_at_mut(size);
++        let (packed, joined) = w.space.room(size + widened).split_at_mut(size);
+         for (j, at) in (0..width).step_by(head).enumerate() {
+             if let Some(past) = past {
+                 // Keys and values of the past are kept in 8 bits. One head at a time becomes f32 again, followed by the new rows.
+@@ -607,11 +607,11 @@ impl Encoder {
+ 
+     fn after(&self, i: usize, b: Range<usize>, x: &mut [f32], q: &[f32], g: &mut [f32], w: &mut Worker) {
+         let (width, layer) = (self.size.width, &self.layers[i]);
+-        let h = room(&mut w.space, x.len());
++        let h = w.space.room(x.len());
+         layer.att_out.run(q, h, &mut w.scratch);
+         kernels::add_scaled(x, h, 1.);
+         w.lap(Part::AttentionOut);
+-        let (h, u) = room(&mut w.space, 3 * x.len()).split_at_mut(x.len());
++        let (h, u) = w.space.room(3 * x.len()).split_at_mut(x.len());
+         kernels::rms_norm(x, layer.conv_norm.as_f32(), self.eps, h);
+         layer.conv_in.run(h, u, &mut w.scratch);
+         for (u, g) in u.chunks_exact(2 * width).zip(g.chunks_exact_mut(width)) {
+@@ -638,7 +638,7 @@ impl Encoder {
+     /// `before` are the rows that came before `g`, if there were any.
+     fn convolve(&self, i: usize, b: Range<usize>, x: &mut [f32], g: &[f32], before: Option<&[f32]>, w: &mut Worker) {
+         let (width, layer) = (self.size.width, &self.layers[i]);
+-        let space = room(&mut w.space, 2 * x.len() + width);
++        let space = w.space.room(2 * x.len() + width);
+         let (outside, space) = space.split_at_mut(width);
+         outside.fill(0.);
+         let outside = &*outside;
+@@ -761,10 +761,9 @@ impl Subsampling {
+         let lengths = [total.div_ceil(2), total.div_ceil(2).div_ceil(2)];
+         let (start, n) = (range.start, range.len());
+         let sums = sizes[1];
+-        let space = room(
+-            &mut w.space,
+-            4 * sizes[0] + 4 * sizes[1] + n * sizes[2] + sums + 9 * bands / 2 + c,
+-        );
++        let space = w
++            .space
++            .room(4 * sizes[0] + 4 * sizes[1] + n * sizes[2] + sums + 9 * bands / 2 + c);
+         let (first, space) = space.split_at_mut(4 * sizes[0]);
+         let (second, space) = space.split_at_mut(4 * sizes[1]);
+         let (third, space) = space.split_at_mut(n * sizes[2]);
+diff --git i/src/kernels/amx.rs w/src/kernels/amx.rs
+new file mode 100644
+index 0000000..9f4df7a
+--- /dev/null
++++ w/src/kernels/amx.rs
+@@ -0,0 +1,289 @@
++//! Products of 4-bit weights with AMX, the matrix unit of Intel servers since Sapphire Rapids. Same layout and same bits as
++//! `vnni`, which also does everything else on these CPUs.
++//!
++//! One `tdpbssd` multiplies 16 rows of 64 inputs by the weights of 16 outputs, 16,384 multiply-adds, and takes 16 cycles. Two
++//! 512-bit ports manage 2,048 in that time. The unit only knows bytes, so the nibbles are unpacked on the way, for two panels
++//! and up to 32 rows at a time.
++//!
++//! The tiles only do the whole numbers of one block of inputs. What comes out is stored, and AVX-512 applies the scales. A tile
++//! cannot take its rows from stores that are still on their way to the cache, it waits for them. So the weights of a pair of
++//! panels are unpacked while the tiles work on the pair before, and the scales follow when all blocks are done.
++//!
++//! Rust has no stable intrinsics for tiles, so these few instructions are in assembly. Linux wants to be asked once before a
++//! process uses them, because they make its saved state 8 KB larger.
++
++use super::avx2::CHUNK;
++use super::avx512::quantize_row;
++use super::vnni::{NR, block_bytes, panel_layout};
++use super::*;
++use std::arch::asm;
++use std::arch::x86_64::*;
++
++/// Rows of inputs in one tile.
++const TILE: usize = 16;
++/// Bytes of one tile: 16 rows of 64.
++const TILE_BYTES: usize = 1024;
++/// Fewer rows than this are not worth a tile.
++pub(super) const LEAST_ROWS: usize = 4;
++/// Blocks of inputs that stay in the first-level cache while all outputs pass by.
++const BLOCKS: usize = 6;
++static STEP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| tried("QUILL_TRY_AMX_BLOCKS", 3).min(6));
++/// Unpack a pair of panels while the tiles work on the one before.
++static EARLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| tried("QUILL_TRY_AMX_EARLY", 1) == 1);
++fn tried(name: &str, usual: usize) -> usize {
++    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(usual)
++}
++
++pub(super) fn supported() -> bool {
++    static FOUND: OnceLock<bool> = OnceLock::new();
++    *FOUND.get_or_init(|| vnni::avx512_supported() && is_x86_feature_detected!("gfni") && has_tiles() && allowed())
++}
++
++/// The CPU has tiles with products of bytes, and the system saves them when it switches between threads.
++fn has_tiles() -> bool {
++    // SAFETY: every CPU with AVX-512 has leaf 7 and, once the system has switched AVX on, `xgetbv`.
++    #[allow(unused_unsafe)]
++    unsafe {
++        let found = __cpuid_count(7, 0).edx;
++        let saved: u32;
++        asm!("xgetbv", in("ecx") 0, out("eax") saved, out("edx") _, options(nomem, nostack, preserves_flags));
++        found >> 24 & 0b11 == 0b11 && saved >> 17 & 0b11 == 0b11
++    }
++}
++
++/// Asks Linux for the use of tiles, for all threads of this process.
++#[cfg(target_os = "linux")]
++fn allowed() -> bool {
++    const ARCH_PRCTL: i64 = 158;
++    const REQUEST_PERMISSION: i64 = 0x1023;
++    const TILE_DATA: i64 = 18;
++    let answer: i64;
++    // SAFETY: a system call without pointers; the registers it changes are declared.
++    unsafe {
++        asm!("syscall", inlateout("rax") ARCH_PRCTL => answer, in("rdi") REQUEST_PERMISSION, in("rsi") TILE_DATA,
++            out("rcx") _, out("r11") _, options(nostack));
++    }
++    answer == 0
++}
++
++#[cfg(not(target_os = "linux"))]
++fn allowed() -> bool {
++    false
++}
++
++/// Shapes of the tiles, as the CPU wants them: palette 1, and for all eight tiles 64 bytes a row (16 bits each, from byte 16
++/// on) and 16 rows (8 bits each, from byte 48 on).
++static SHAPES: [u8; 64] = {
++    let mut s = [0; 64];
++    s[0] = 1;
++    let mut tile = 0;
++    while tile < 8 {
++        s[16 + tile * 2] = 64;
++        s[48 + tile] = TILE as u8;
++        tile += 1;
++    }
++    s
++};
++
++/// Working memory for the blocks in use, two panels and 32 rows.
++#[repr(C, align(64))]
++struct Work {
++    /// For this pair of panels and the next, per block: first the weights of one panel, two tiles, then those of the other.
++    weights: [[[u8; 4 * TILE_BYTES]; BLOCKS]; 2],
++    /// Per block: rows 0-15 and 16-31 of the first panel, then of the second.
++    sums: [[i32; TILE_BYTES]; BLOCKS],
++}
++
++/// Turns one block of nibbles, two weights in every byte, into two tiles of signed bytes.
++#[inline]
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,gfni")]
++unsafe fn unpack(nibbles: *const u8, soon: *const u8, to: *mut u8) {
++    // Bit by bit: the lower three bits of a nibble stay, and all higher ones become the opposite of its fourth. That takes the
++    // 8 away that was added when the weights were packed.
++    let low = _mm512_set1_epi64(0x0102_0408_0808_0808);
++    let high = _mm512_set1_epi64(0x1020_4080_8080_8080);
++    for k in 0..X_BLOCK / 8 {
++        // SAFETY: the caller provides 1 KB of nibbles and room for 2 KB. Prefetching never faults.
++        unsafe {
++            _mm_prefetch::<_MM_HINT_T0>(soon.wrapping_add(k * 64).cast());
++            let both = _mm512_loadu_si512(nibbles.add(k * 64).cast());
++            let to = to.add(k * 128).cast::<__m512i>();
++            _mm512_storeu_si512(to, _mm512_gf2p8affine_epi64_epi8::<0xf8>(both, low));
++            _mm512_storeu_si512(to.add(1), _mm512_gf2p8affine_epi64_epi8::<0xf8>(both, high));
++        }
++    }
++}
++
++/// One block of inputs, 16 or 32 rows, times the weights of two panels.
++#[inline]
++unsafe fn tiles(two: bool, x: [*const i8; 2], weights: *const u8, sums: *mut i32) {
++    // SAFETY: the caller has loaded `SHAPES` and provides two tiles of inputs per group of rows, four of weights and four of
++    // sums. Tiles hold nothing before or after.
++    unsafe {
++        if two {
++            asm!(
++                "tilezero tmm0",
++                "tilezero tmm1",
++                "tilezero tmm2",
++                "tilezero tmm3",
++                "tileloadd tmm4, [{x0} + {s}*1]",
++                "tileloadd tmm6, [{w} + {s}*1]",
++                "tdpbssd tmm0, tmm4, tmm6",
++                "tileloadd tmm5, [{x1} + {s}*1]",
++                "tdpbssd tmm1, tmm5, tmm6",
++                "tileloadd tmm7, [{w} + {s}*1 + 2048]",
++                "tdpbssd tmm2, tmm4, tmm7",
++                "tdpbssd tmm3, tmm5, tmm7",
++                "tileloadd tmm4, [{x0} + {s}*1 + 1024]",
++                "tileloadd tmm6, [{w} + {s}*1 + 1024]",
++                "tdpbssd tmm0, tmm4, tmm6",
++                "tileloadd tmm5, [{x1} + {s}*1 + 1024]",
++                "tdpbssd tmm1, tmm5, tmm6",
++                "tileloadd tmm7, [{w} + {s}*1 + 3072]",
++                "tdpbssd tmm2, tmm4, tmm7",
++                "tdpbssd tmm3, tmm5, tmm7",
++                "tilestored [{t} + {s}*1], tmm0",
++                "tilestored [{t} + {s}*1 + 1024], tmm1",
++                "tilestored [{t} + {s}*1 + 2048], tmm2",
++                "tilestored [{t} + {s}*1 + 3072], tmm3",
++                x0 = in(reg) x[0],
++                x1 = in(reg) x[1],
++                w = in(reg) weights,
++                t = in(reg) sums,
++                s = in(reg) 64usize,
++                out("tmm0") _, out("tmm1") _, out("tmm2") _, out("tmm3") _,
++                out("tmm4") _, out("tmm5") _, out("tmm6") _, out("tmm7") _,
++                options(nostack, preserves_flags)
++            );
++        } else {
++            asm!(
++                "tilezero tmm0",
++                "tilezero tmm2",
++                "tileloadd tmm4, [{x0} + {s}*1]",
++                "tileloadd tmm6, [{w} + {s}*1]",
++                "tdpbssd tmm0, tmm4, tmm6",
++                "tileloadd tmm7, [{w} + {s}*1 + 2048]",
++                "tdpbssd tmm2, tmm4, tmm7",
++                "tileloadd tmm5, [{x0} + {s}*1 + 1024]",
++                "tileloadd tmm6, [{w} + {s}*1 + 1024]",
++                "tdpbssd tmm0, tmm5, tmm6",
++                "tileloadd tmm7, [{w} + {s}*1 + 3072]",
++                "tdpbssd tmm2, tmm5, tmm7",
++                "tilestored [{t} + {s}*1], tmm0",
++                "tilestored [{t} + {s}*1 + 2048], tmm2",
++                x0 = in(reg) x[0],
++                w = in(reg) weights,
++                t = in(reg) sums,
++                s = in(reg) 64usize,
++                out("tmm0") _, out("tmm2") _, out("tmm4") _, out("tmm5") _, out("tmm6") _, out("tmm7") _,
++                options(nostack, preserves_flags)
++            );
++        }
++    }
++}
++
++/// The lanes of panel `p` that are outputs.
++fn lanes(outputs: usize, p: usize) -> __mmask16 {
++    ((1u32 << (outputs - p * NR).min(NR)) - 1) as __mmask16
++}
++
++/// The product for Q4, for at least one row; rows are filled up to whole tiles.
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,gfni")]
++pub(super) unsafe fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f32], s: &mut Scratch) {
++    let (outputs, cols) = (w.rows(), w.cols());
++    let l = panel_layout(cols, Format::Q4);
++    let (blocks, groups, panels) = (cols.div_ceil(X_BLOCK), n.div_ceil(TILE), outputs.div_ceil(NR));
++    let stride = blocks * X_BLOCK;
++    let data = w.as_bytes().as_ptr();
++    // SAFETY: the inputs take groups x 16 rows of `stride` bytes and one more row aside, the scales n x blocks values. Panels lie
++    // inside `data`; y holds n x outputs values, and masks cut off what a panel has beyond the last output.
++    unsafe {
++        let q = s.x.reserve((groups * TILE + 1) * stride).cast::<i8>();
++        let aside = q.add(groups * TILE * stride);
++        let scales = s.xs.reserve(n * blocks * 4).cast::<f32>();
++        for i in 0..groups * TILE {
++            if i < n {
++                quantize_row(&x[i * cols..][..cols], aside, scales.add(i * blocks));
++                let written = cols.next_multiple_of(CHUNK);
++                std::ptr::write_bytes(aside.add(written), 0, stride - written);
++            } else {
++                std::ptr::write_bytes(aside, 0, stride);
++            }
++            // Tile after tile, 64 inputs of each row in turn.
++            let to = q.add(i / TILE * TILE * stride + i % TILE * 64);
++            for piece in 0..stride / 64 {
++                let v = _mm512_loadu_si512(aside.add(piece * 64).cast());
++                _mm512_storeu_si512(to.add(piece * TILE_BYTES).cast(), v);
++            }
++        }
++        let work = &mut *s.panel.reserve(size_of::<Work>()).cast::<Work>();
++        asm!("ldtilecfg [{}]", in(reg) SHAPES.as_ptr(), options(nostack, preserves_flags, readonly));
++        for from in (0..blocks).step_by(*STEP) {
++            let to = (from + *STEP).min(blocks);
++            // A last panel without a neighbour is done twice.
++            let pair = |p: usize| [p, (p + 1).min(panels - 1)];
++            let prepare = |p: usize, b: usize, to: *mut u8| {
++                for (v, p) in pair(p).into_iter().enumerate() {
++                    let nibbles = data.add(p * l.size + l.weights + b * block_bytes(Format::Q4));
++                    // What the next two panels need here comes soon.
++                    unpack(nibbles, nibbles.wrapping_add(2 * l.size), to.add(v * 2 * TILE_BYTES));
++                }
++            };
++            for p in (0..panels).step_by(2) {
++                let [now, next] = &mut work.weights;
++                let (now, next) = if p % 4 == 0 { (now, next) } else { (next, now) };
++                if p == 0 || !*EARLY {
++                    for b in from..to {
++                        prepare(p, b, now[b - from].as_mut_ptr());
++                    }
++                }
++                for group in (0..groups).step_by(2) {
++                    let (first, two) = (group * TILE, group + 1 < groups);
++                    for b in from..to {
++                        let x0 = q.add(first * stride + b * 2 * TILE_BYTES);
++                        let x1 = x0.wrapping_add(TILE * stride);
++                        tiles(two, [x0, x1], now[b - from].as_ptr(), work.sums[b - from].as_mut_ptr());
++                        if *EARLY && group == 0 && p + 2 < panels {
++                            prepare(p + 2, b, next[b - from].as_mut_ptr());
++                        }
++                    }
++                    let rows = (n - first).min(if two { 2 * TILE } else { TILE });
++                    // But its sums count only once.
++                    for (v, p) in (p..panels.min(p + 2)).enumerate() {
++                        let (some, panel) = (lanes(outputs, p), data.add(p * l.size));
++                        let mut by = [_mm512_setzero_ps(); BLOCKS];
++                        for b in from..to {
++                            let scales = _mm256_loadu_si256(panel.add(l.scales + b * NR * 2).cast());
++                            by[b - from] = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(scales));
++                        }
++                        let base = _mm512_loadu_ps(panel.cast());
++                        let bias = match bias {
++                            Some(bias) => _mm512_maskz_loadu_ps(some, bias.as_ptr().add(p * NR)),
++                            None => _mm512_setzero_ps(),
++                        };
++                        for i in 0..rows {
++                            let y = y.as_mut_ptr().add((first + i) * outputs + p * NR);
++                            let mut t = _mm512_setzero_ps();
++                            if from > 0 {
++                                t = _mm512_maskz_loadu_ps(some, y);
++                            }
++                            for b in from..to {
++                                let sums = work.sums[b - from].as_ptr().add((v * 2 * TILE + i) * NR);
++                                let scale = _mm512_set1_ps(*scales.add((first + i) * blocks + b));
++                                // Two whole numbers below 2^24, so their product rounds once, like the conversion of a whole
++                                // product.
++                                let sum = _mm512_cvtepi32_ps(_mm512_loadu_si512(sums.cast()));
++                                t = _mm512_fmadd_ps(_mm512_mul_ps(sum, by[b - from]), scale, t);
++                            }
++                            if to == blocks {
++                                t = _mm512_fmadd_ps(t, base, bias);
++                            }
++                            _mm512_mask_storeu_ps(y, some, t);
++                        }
++                    }
++                }
++            }
++        }
++        asm!("tilerelease", options(nostack, nomem, preserves_flags));
++    }
++}
+diff --git i/src/kernels/avx2.rs w/src/kernels/avx2.rs
+index 6e2c23c..0a06fe3 100644
+--- i/src/kernels/avx2.rs
++++ w/src/kernels/avx2.rs
+@@ -1893,7 +1893,7 @@ unsafe fn add_scaled(y: &mut [f32], x: &[f32], a: f32) {
+ /// Sum of 8 lanes.
+ #[inline]
+ #[target_feature(enable = "avx2,fma")]
+-fn sum8(v: __m256) -> f32 {
++pub(super) fn sum8(v: __m256) -> f32 {
+     let v = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+     let v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+     _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 1)))
+@@ -1902,7 +1902,7 @@ fn sum8(v: __m256) -> f32 {
+ /// The largest value of a row.
+ #[inline]
+ #[target_feature(enable = "avx2,fma")]
+-fn largest(row: &[f32]) -> f32 {
++pub(super) fn largest(row: &[f32]) -> f32 {
+     let mut top = _mm256_set1_ps(f32::NEG_INFINITY);
+     let (whole, rest) = row.as_chunks::<8>();
+     for v in whole {
+diff --git i/src/kernels/avx512.rs w/src/kernels/avx512.rs
+new file mode 100644
+index 0000000..68c3a50
+--- /dev/null
++++ w/src/kernels/avx512.rs
+@@ -0,0 +1,626 @@
++//! The f32 half of the AVX-512 backend: attention, depthwise convolution and the vector helpers in 512 bits.
++//!
++//! Every function gives the same bits as its AVX2 version. A chain of multiply-adds does not care how many outputs stand beside
++//! each other, and where values are added up across a vector, that still happens in 8 lanes and in the same order. Layouts are
++//! those of AVX2 too: its panels of 16 are one vector here.
++//!
++//! Products of f32 weights and anything not listed in `TABLE` stay with AVX2.
++
++use super::avx2::{self, largest, sum8};
++use super::*;
++use std::arch::x86_64::*;
++
++/// What `vnni` builds its 512-bit backend on.
++pub(super) const TABLE: Backend = Backend {
++    // SAFETY (all below): the backend is only handed out when `supported()` is true, and `Backend`'s methods checked all sizes.
++    gemm_f32: |m, n, k, a, sa, b, sb, c, sc, s| unsafe { gemm(m, n, k, a, sa, b, sb, c, sc, s) },
++    depthwise_9: |x, t, ch, k, b, y| unsafe { depthwise(x, t, ch, k, b, y) },
++    weighted_sum_9: |rows, k, b, y| unsafe { sum_rows(&rows.map(|r| r.as_ptr()), 0, k, b, y) },
++    silu: |x| unsafe { silu(x) },
++    swiglu: |g, u, y| unsafe { swiglu(g, u, y) },
++    glu: |x, g, y| unsafe { glu(x, g, y) },
++    softmax_rows: |x, cols| unsafe { softmax_rows(x, cols) },
++    rms_norm: |x, w, eps, y| unsafe { rms_norm(x, w, eps, y) },
++    add_scaled: |y, x, a| unsafe { add_scaled(y, x, a) },
++    rotate: |x, c, s| unsafe { rotate(x, c, s) },
++    exp: |x| unsafe { exp(x) },
++    attention: |packed, t, head, q, q_stride, n, seen, s| unsafe {
++        attention(packed, t, head, q, q_stride, n, seen, s)
++    },
++    ..avx2::TABLE
++};
++
++pub(super) fn supported() -> bool {
++    avx2::supported()
++        && is_x86_feature_detected!("avx512f")
++        && is_x86_feature_detected!("avx512bw")
++        && is_x86_feature_detected!("avx512dq")
++        && is_x86_feature_detected!("avx512vl")
++}
++
++/// The first `n` lanes, for `n` up to 16.
++fn first(n: usize) -> __mmask16 {
++    ((1u32 << n) - 1) as __mmask16
++}
++
++/// Applies `$f` to 16 values at a time: `y[i] = f(a[i], b[i])`. For the last few, `$fill` stands in the lanes without a value.
++macro_rules! map16 {
++    ($len:expr, $a:expr, $b:expr, $y:expr, $fill:expr, $f:expr) => {{
++        let (len, a, b, y): (usize, *const f32, *const f32, *mut f32) = ($len, $a, $b, $y);
++        let mut i = 0;
++        while i + 16 <= len {
++            _mm512_storeu_ps(y.add(i), $f(_mm512_loadu_ps(a.add(i)), _mm512_loadu_ps(b.add(i))));
++            i += 16;
++        }
++        if i < len {
++            let (some, fill) = (first(len - i), _mm512_set1_ps($fill));
++            let (va, vb) = (
++                _mm512_mask_loadu_ps(fill, some, a.add(i)),
++                _mm512_mask_loadu_ps(fill, some, b.add(i)),
++            );
++            _mm512_mask_storeu_ps(y.add(i), some, $f(va, vb));
++        }
++    }};
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------
++// Inputs of the quantized products
++// ---------------------------------------------------------------------------------------------------------------------------
++
++/// The same as `avx2::quantize_row`.
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++pub(super) unsafe fn quantize_row(x: &[f32], q: *mut i8, xs: *mut f32) {
++    let (blocks, rest) = x.as_chunks::<X_BLOCK>();
++    // SAFETY: the caller provides x.len() rounded up to whole chunks in `q` and one f32 per block in `xs`.
++    unsafe {
++        let abs = _mm512_set1_epi32(0x7fff_ffff);
++        let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
++        for (b, block) in blocks.iter().enumerate() {
++            let load = |i: usize| _mm512_loadu_ps(block.as_ptr().add(i * 16));
++            // Without their sign, floats order like integers, with infinity and then NaN on top.
++            let mut m = [_mm512_setzero_si512(); 2];
++            for i in 0..8 {
++                m[i % 2] = _mm512_max_epi32(m[i % 2], _mm512_and_si512(abs, _mm512_castps_si512(load(i))));
++            }
++            let m = f32::from_bits(_mm512_reduce_max_epi32(_mm512_max_epi32(m[0], m[1])) as u32);
++            let q = q.add(b * X_BLOCK);
++            if !m.is_finite() || m < 1e-30 {
++                std::ptr::write_bytes(q, 0, X_BLOCK);
++                *xs.add(b) = if m.is_finite() { 0.0 } else { f32::NAN };
++                continue;
++            }
++            *xs.add(b) = m / 127.0;
++            let inv = _mm512_set1_ps(127.0 / m);
++            for half in 0..2 {
++                let v = |i: usize| _mm512_cvtps_epi32(_mm512_mul_ps(load(half * 4 + i), inv));
++                let (a, b) = (_mm512_packs_epi32(v(0), v(1)), _mm512_packs_epi32(v(2), v(3)));
++                let bytes = _mm512_permutexvar_epi32(order, _mm512_packs_epi16(a, b));
++                _mm512_storeu_si512(q.add(half * 64).cast(), bytes);
++            }
++        }
++        if !rest.is_empty() {
++            avx2::quantize_row(rest, q.add(blocks.len() * X_BLOCK), xs.add(blocks.len()));
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------
++// f32 products and attention
++// ---------------------------------------------------------------------------------------------------------------------------
++
++/// Outputs per panel of prepared keys and values.
++const NR: usize = 16;
++/// Inputs handled before moving on to the next rows: three panels of 128 x 16 values are 24 KB.
++const KC: usize = 128;
++/// Rows of queries that share one buffer of scores.
++const ATTENTION_ROWS: usize = 24;
++
++/// Where the outputs go: row i starts at `t + i * stride`.
++#[derive(Clone, Copy)]
++struct Out {
++    t: *mut f32,
++    stride: usize,
++}
++
++/// c += a * W for `R` rows and `P` panels, `panel` values apart, over `k` inputs; `start` starts from zero.
++#[inline]
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn panel_rows<const R: usize, const P: usize>(
++    a: *const f32,
++    a_stride: usize,
++    w: *const f32,
++    panel: usize,
++    k: usize,
++    c: Out,
++    start: bool,
++) {
++    // SAFETY: the caller provides k inputs for each row, k x 16 weights in each panel, and 16 * P values per row of c.
++    unsafe {
++        let mut t = [[_mm512_setzero_ps(); P]; R];
++        if !start {
++            for (i, t) in t.iter_mut().enumerate() {
++                for (p, t) in t.iter_mut().enumerate() {
++                    *t = _mm512_loadu_ps(c.t.add(i * c.stride + p * NR));
++                }
++            }
++        }
++        for j in 0..k {
++            let mut line = [_mm512_setzero_ps(); P];
++            for (p, line) in line.iter_mut().enumerate() {
++                *line = _mm512_loadu_ps(w.add(p * panel + j * NR));
++            }
++            for (i, t) in t.iter_mut().enumerate() {
++                let x = _mm512_set1_ps(*a.add(i * a_stride + j));
++                for (t, w) in t.iter_mut().zip(line) {
++                    *t = _mm512_fmadd_ps(x, w, *t);
++                }
++            }
++        }
++        for (i, t) in t.iter().enumerate() {
++            for (p, t) in t.iter().enumerate() {
++                _mm512_storeu_ps(c.t.add(i * c.stride + p * NR), *t);
++            }
++        }
++    }
++}
++
++/// c = a * W for one row and `P` panels. `used` lists the inputs that are not zero, if somebody has looked.
++#[inline]
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn one_row<const P: usize>(
++    a: *const f32,
++    w: *const f32,
++    panel: usize,
++    k: usize,
++    used: Option<&[u32]>,
++    c: *mut f32,
++) {
++    // SAFETY: the caller provides k inputs, P panels of k x 16 values, 16 * P outputs, and indices below k.
++    unsafe {
++        let mut t = [_mm512_setzero_ps(); P];
++        let mut step = |j: usize| {
++            let x = _mm512_set1_ps(*a.add(j));
++            for (p, t) in t.iter_mut().enumerate() {
++                *t = _mm512_fmadd_ps(x, _mm512_loadu_ps(w.add(p * panel + j * NR)), *t);
++            }
++        };
++        if let Some(used) = used {
++            for j in used {
++                step(*j as usize);
++            }
++        } else {
++            for j in 0..k {
++                step(j);
++            }
++        }
++        for (p, t) in t.iter().enumerate() {
++            _mm512_storeu_ps(c.add(p * NR), *t);
++        }
++    }
++}
++
++/// `m` rows a through all panels: c = a * W, with c in rows of whole panels.
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++#[allow(clippy::too_many_arguments)]
++unsafe fn through_panels(
++    m: usize,
++    a: *const f32,
++    a_stride: usize,
++    w: *const f32,
++    k: usize,
++    panels: usize,
++    used: Option<&[u32]>,
++    c: Out,
++) {
++    let size = k * NR;
++    let mut p = 0;
++    // SAFETY: the caller provides m rows of k inputs, all panels, and m rows of 16 * panels outputs.
++    unsafe {
++        while p < panels {
++            let (w, to) = (w.add(p * size), c.t.add(p * NR));
++            if m == 1 {
++                p += match panels - p {
++                    8.. => (one_row::<8>(a, w, size, k, used, to), 8).1,
++                    6.. => (one_row::<6>(a, w, size, k, used, to), 6).1,
++                    4.. => (one_row::<4>(a, w, size, k, used, to), 4).1,
++                    2.. => (one_row::<2>(a, w, size, k, used, to), 2).1,
++                    _ => (one_row::<1>(a, w, size, k, used, to), 1).1,
++                };
++                continue;
++            }
++            let wide = (panels - p).min(3);
++            for j in (0..k).step_by(KC) {
++                let (a, w, depth) = (a.add(j), w.add(j * NR), (k - j).min(KC));
++                let mut i = 0;
++                while i < m {
++                    let a = a.add(i * a_stride);
++                    let c = Out {
++                        t: to.add(i * c.stride),
++                        ..c
++                    };
++                    macro_rules! take {
++                        ($r:literal) => {{
++                            match wide {
++                                3 => panel_rows::<$r, 3>(a, a_stride, w, size, depth, c, j == 0),
++                                2 => panel_rows::<$r, 2>(a, a_stride, w, size, depth, c, j == 0),
++                                _ => panel_rows::<$r, 1>(a, a_stride, w, size, depth, c, j == 0),
++                            }
++                            i += $r;
++                        }};
++                    }
++                    match m - i {
++                        8.. => take!(8),
++                        4.. => take!(4),
++                        2.. => take!(2),
++                        _ => take!(1),
++                    }
++                }
++            }
++            p += wide;
++        }
++    }
++}
++
++/// Softmax of one row, with weights below 2^-30 of the largest set to zero.
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn attention_weights(row: &mut [f32]) {
++    // SAFETY: as for `softmax`.
++    unsafe { softmax(row, -20.79) }
++}
++
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++#[allow(clippy::too_many_arguments)]
++unsafe fn attention(
++    packed: &[f32],
++    t: usize,
++    head: usize,
++    q: &mut [f32],
++    q_stride: usize,
++    n: usize,
++    mut seen: Option<&mut [f32]>,
++    s: &mut Scratch,
++) {
++    if t == 0 || head == 0 {
++        (0..n).for_each(|r| q[r * q_stride..][..head].fill(0.0));
++        return;
++    }
++    let (frames, outputs) = (t.next_multiple_of(NR), head.next_multiple_of(NR));
++    let (keys, values) = packed.split_at(frames * head);
++    let rows = ATTENTION_ROWS.min(n);
++    // SAFETY: `Backend::attention` checked packed, q and seen. The scores hold `rows` x frames values, `wide` rows x outputs
++    // and `used` t indices. Products write whole panels: straight to q where the head is whole panels, else to `wide`.
++    unsafe {
++        let scores = s.acc.reserve(rows * frames * 4).cast::<f32>();
++        let wide = s.panel.reserve(rows * outputs * 4).cast::<f32>();
++        let used = s.xs.reserve(t * 4).cast::<u32>();
++        for first in (0..n).step_by(ATTENTION_ROWS) {
++            let m = ATTENTION_ROWS.min(n - first);
++            let q = q.as_mut_ptr().add(first * q_stride);
++            let to = Out {
++                t: scores,
++                stride: frames,
++            };
++            through_panels(m, q, q_stride, keys.as_ptr(), head, frames / NR, None, to);
++            for r in 0..m {
++                attention_weights(std::slice::from_raw_parts_mut(scores.add(r * frames), t));
++            }
++            let last = std::slice::from_raw_parts(scores.add((m - 1) * frames), t);
++            if first + m == n
++                && let Some(seen) = &mut seen
++            {
++                add_scaled(seen, last, 1.0);
++            }
++            let mut count = 0;
++            if m == 1 {
++                for (i, w) in last.iter().enumerate() {
++                    used.add(count).write(i as u32);
++                    count += (*w != 0.0) as usize;
++                }
++            }
++            let list = (m == 1).then(|| std::slice::from_raw_parts(used, count));
++            let to = if outputs == head {
++                Out { t: q, stride: q_stride }
++            } else {
++                Out {
++                    t: wide,
++                    stride: outputs,
++                }
++            };
++            through_panels(m, scores, frames, values.as_ptr(), t, outputs / NR, list, to);
++            if outputs != head {
++                for r in 0..m {
++                    std::ptr::copy_nonoverlapping(wide.add(r * outputs), q.add(r * q_stride), head);
++                }
++            }
++        }
++    }
++}
++
++/// c = a * B for `V` vectors of columns, of which the last one has `some` lanes.
++#[inline]
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn columns<const V: usize>(
++    k: usize,
++    a: *const f32,
++    b: *const f32,
++    b_stride: usize,
++    some: __mmask16,
++    c: *mut f32,
++) {
++    // SAFETY: the caller provides k values in a, and k rows of this many columns in b.
++    unsafe {
++        let mut t = [_mm512_setzero_ps(); V];
++        for l in 0..k {
++            let (x, b) = (_mm512_set1_ps(*a.add(l)), b.wrapping_add(l * b_stride));
++            for (v, t) in t.iter_mut().enumerate() {
++                let b = b.wrapping_add(v * 16);
++                let b = if v + 1 == V {
++                    _mm512_maskz_loadu_ps(some, b)
++                } else {
++                    _mm512_loadu_ps(b)
++                };
++                *t = _mm512_fmadd_ps(x, b, *t);
++            }
++        }
++        for (v, t) in t.iter().enumerate() {
++            let some = if v + 1 == V { some } else { 0xffff };
++            _mm512_mask_storeu_ps(c.wrapping_add(v * 16), some, *t);
++        }
++    }
++}
++
++/// One or two rows of A read B where it is, which is what the decoder needs. The rest is AVX2's.
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++#[allow(clippy::too_many_arguments)]
++unsafe fn gemm(
++    m: usize,
++    n: usize,
++    k: usize,
++    a: &[f32],
++    a_stride: usize,
++    b: &[f32],
++    b_stride: usize,
++    c: &mut [f32],
++    c_stride: usize,
++    s: &mut Scratch,
++) {
++    if m > 2 {
++        return (avx2::TABLE.gemm_f32)(m, n, k, a, a_stride, b, b_stride, c, c_stride, s);
++    }
++    for i in 0..m {
++        let c = &mut c[i * c_stride..][..n];
++        let mut j = 0;
++        while j < n {
++            let vectors = (n - j).div_ceil(16);
++            // SAFETY: `Backend::gemm_f32` checked that row i of a and c exists, and all of b; the mask cuts off what lies
++            // beyond column n.
++            unsafe {
++                let (a, b) = (a.as_ptr().wrapping_add(i * a_stride), b.as_ptr().wrapping_add(j));
++                let (c, some) = (c.as_mut_ptr().add(j), |v: usize| first((n - j - (v - 1) * 16).min(16)));
++                j += 16
++                    * match vectors {
++                        8.. => (columns::<8>(k, a, b, b_stride, some(8), c), 8).1,
++                        4.. => (columns::<4>(k, a, b, b_stride, some(4), c), 4).1,
++                        2.. => (columns::<2>(k, a, b, b_stride, some(2), c), 2).1,
++                        _ => (columns::<1>(k, a, b, b_stride, some(1), c), 1).1,
++                    };
++            }
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------
++// Depthwise conv
++// ---------------------------------------------------------------------------------------------------------------------------
++
++/// y[c] = bias[c] + sum over i of rows[i][c] * kernel[(from + i) * channels + c]
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn sum_rows(rows: &[*const f32], from: usize, kernel: &[f32], bias: &[f32], y: &mut [f32]) {
++    let channels = y.len();
++    let mut c = 0;
++    // SAFETY: every row holds `channels` values and the kernel 9 x channels; c stays below channels, and the mask cuts off
++    // what lies beyond.
++    unsafe {
++        while c + 64 <= channels {
++            let mut s = [_mm512_setzero_ps(); 4];
++            for (v, s) in s.iter_mut().enumerate() {
++                *s = _mm512_loadu_ps(bias.as_ptr().add(c + v * 16));
++            }
++            for (i, row) in rows.iter().enumerate() {
++                let k = kernel.as_ptr().add((from + i) * channels + c);
++                for (v, s) in s.iter_mut().enumerate() {
++                    let x = _mm512_loadu_ps(row.add(c + v * 16));
++                    *s = _mm512_fmadd_ps(x, _mm512_loadu_ps(k.add(v * 16)), *s);
++                }
++            }
++            for (v, s) in s.iter().enumerate() {
++                _mm512_storeu_ps(y.as_mut_ptr().add(c + v * 16), *s);
++            }
++            c += 64;
++        }
++        while c < channels {
++            let some = first((channels - c).min(16));
++            let mut s = _mm512_maskz_loadu_ps(some, bias.as_ptr().add(c));
++            for (i, row) in rows.iter().enumerate() {
++                let k = kernel.as_ptr().add((from + i) * channels + c);
++                let x = _mm512_maskz_loadu_ps(some, row.add(c));
++                s = _mm512_fmadd_ps(x, _mm512_maskz_loadu_ps(some, k), s);
++            }
++            _mm512_mask_storeu_ps(y.as_mut_ptr().add(c), some, s);
++            c += 16;
++        }
++    }
++}
++
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn depthwise(x: &[f32], t: usize, channels: usize, kernel: &[f32], bias: &[f32], y: &mut [f32]) {
++    if channels == 0 {
++        return;
++    }
++    for (i, y) in y.chunks_exact_mut(channels).enumerate() {
++        // Output i sees inputs i - 4 to i + 4; those outside count as zero.
++        let first = i.saturating_sub(4);
++        let last = (i + 5).min(t);
++        let mut rows = [std::ptr::null(); 9];
++        for (r, j) in rows.iter_mut().zip(first..last) {
++            *r = x[j * channels..].as_ptr();
++        }
++        // SAFETY: the rows used are whole frames of x.
++        unsafe { sum_rows(&rows[..last - first], first + 4 - i, kernel, bias, y) };
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------
++// Vector helpers
++// ---------------------------------------------------------------------------------------------------------------------------
++
++/// The same operations as `exp8` of AVX2.
++#[inline]
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++fn exp16(x: __m512) -> __m512 {
++    let c = |v: f32| _mm512_set1_ps(v);
++    let x = _mm512_max_ps(_mm512_min_ps(x, c(88.37)), c(-87.33));
++    let shifted = _mm512_fmadd_ps(x, c(std::f32::consts::LOG2_E), c(12_582_912.0));
++    let n = _mm512_sub_ps(shifted, c(12_582_912.0));
++    let r = _mm512_fnmadd_ps(n, c(std::f32::consts::LN_2), x);
++    let mut p = c(8.290_272e-3);
++    for k in [4.189_816e-2, 0.166_676_39, 0.499_991_48, 0.999_999_7, 1.0] {
++        p = _mm512_fmadd_ps(p, r, c(k));
++    }
++    let two_n = _mm512_slli_epi32::<23>(_mm512_castps_si512(shifted));
++    _mm512_castsi512_ps(_mm512_add_epi32(_mm512_castps_si512(p), two_n))
++}
++
++/// x / (1 + e^-g), so silu for x = g.
++#[inline]
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++fn times_sigmoid(x: __m512, g: __m512) -> __m512 {
++    let e = exp16(_mm512_xor_ps(g, _mm512_set1_ps(-0.0)));
++    _mm512_div_ps(x, _mm512_add_ps(_mm512_set1_ps(1.0), e))
++}
++
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn silu(x: &mut [f32]) {
++    let p = x.as_mut_ptr();
++    // SAFETY (this and the helpers below): map16 stays inside the common length, which the callers checked.
++    unsafe { map16!(x.len(), p, p, p, 0.0f32, |x, g| times_sigmoid(x, g)) }
++}
++
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn swiglu(gate: &[f32], up: &[f32], y: &mut [f32]) {
++    unsafe {
++        map16!(y.len(), gate.as_ptr(), up.as_ptr(), y.as_mut_ptr(), 0.0f32, |g, u| {
++            _mm512_mul_ps(times_sigmoid(g, g), u)
++        })
++    }
++}
++
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn glu(x: &[f32], gate: &[f32], y: &mut [f32]) {
++    unsafe {
++        map16!(y.len(), x.as_ptr(), gate.as_ptr(), y.as_mut_ptr(), 0.0f32, |x, g| {
++            times_sigmoid(x, g)
++        })
++    }
++}
++
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn exp(x: &mut [f32]) {
++    let p = x.as_mut_ptr();
++    unsafe { map16!(x.len(), p, p, p, 0.0f32, |x, _| exp16(x)) }
++}
++
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn add_scaled(y: &mut [f32], x: &[f32], a: f32) {
++    let a = _mm512_set1_ps(a);
++    let p = y.as_mut_ptr();
++    unsafe { map16!(x.len(), x.as_ptr(), p, p, 0.0f32, |x, y| _mm512_fmadd_ps(x, a, y)) }
++}
++
++/// Softmax of one row. Weights below e^`least` of the largest become zero.
++#[inline]
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn softmax(row: &mut [f32], least: f32) {
++    let (top, least) = (_mm512_set1_ps(largest(row)), _mm512_set1_ps(least));
++    let mut sum = _mm256_setzero_ps();
++    let p = row.as_mut_ptr();
++    // SAFETY: map16 stays inside the row. What it fills in is -infinity, so it adds nothing to the sum.
++    unsafe {
++        map16!(row.len(), p, p, p, f32::NEG_INFINITY, |x, _| {
++            let below = _mm512_sub_ps(x, top);
++            let kept = _mm512_cmp_ps_mask::<_CMP_NLT_UQ>(below, least);
++            let e = _mm512_maskz_mov_ps(kept, exp16(below));
++            // Two times 8 lanes, in the order of the AVX2 version: the same bits.
++            sum = _mm256_add_ps(sum, _mm512_castps512_ps256(e));
++            sum = _mm256_add_ps(sum, _mm512_extractf32x8_ps::<1>(e));
++            e
++        });
++        let scale = _mm512_set1_ps(1.0 / sum8(sum));
++        map16!(row.len(), p, p, p, 0.0f32, |x, _| _mm512_mul_ps(x, scale));
++    }
++}
++
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn softmax_rows(x: &mut [f32], cols: usize) {
++    for row in x.chunks_exact_mut(cols) {
++        // SAFETY: this function has the same features. Below e^-80 the scale would lead to denormal numbers, which are slow.
++        unsafe { softmax(row, -80.0) };
++    }
++}
++
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn rms_norm(x: &[f32], weight: &[f32], eps: f32, y: &mut [f32]) {
++    let d = weight.len();
++    for (x, y) in x.chunks_exact(d).zip(y.chunks_exact_mut(d)) {
++        // Four sums of 8 lanes, two in each vector.
++        let mut s = [_mm512_setzero_ps(); 2];
++        let (whole, rest) = x.as_chunks::<32>();
++        for v in whole {
++            for (i, s) in s.iter_mut().enumerate() {
++                // SAFETY: v is 32 values.
++                let v = unsafe { _mm512_loadu_ps(v.as_ptr().add(i * 16)) };
++                *s = _mm512_fmadd_ps(v, v, *s);
++            }
++        }
++        let pair = |s: __m512| _mm256_add_ps(_mm512_castps512_ps256(s), _mm512_extractf32x8_ps::<1>(s));
++        let sum = sum8(_mm256_add_ps(pair(s[0]), pair(s[1])));
++        let sum = sum + rest.iter().map(|v| v * v).sum::<f32>();
++        let f = _mm512_set1_ps(1.0 / (sum / d as f32 + eps).sqrt());
++        // SAFETY: x, weight and y all hold d values here.
++        unsafe {
++            map16!(d, x.as_ptr(), weight.as_ptr(), y.as_mut_ptr(), 0.0f32, |x, w| {
++                _mm512_mul_ps(_mm512_mul_ps(x, f), w)
++            })
++        }
++    }
++}
++
++#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl")]
++unsafe fn rotate(x: &mut [f32], cos: &[f32], sin: &[f32]) {
++    let half = cos.len();
++    let (a, b) = x.split_at_mut(half);
++    for i in (0..half).step_by(16) {
++        let some = first((half - i).min(16));
++        // SAFETY: a, b, cos and sin all hold `half` values, and the mask cuts off what lies beyond.
++        unsafe {
++            let (va, vb) = (
++                _mm512_maskz_loadu_ps(some, a.as_ptr().add(i)),
++                _mm512_maskz_loadu_ps(some, b.as_ptr().add(i)),
++            );
++            let (c, s) = (
++                _mm512_maskz_loadu_ps(some, cos.as_ptr().add(i)),
++                _mm512_maskz_loadu_ps(some, sin.as_ptr().add(i)),
++            );
++            _mm512_mask_storeu_ps(
++                a.as_mut_ptr().add(i),
++                some,
++                _mm512_fmsub_ps(va, c, _mm512_mul_ps(vb, s)),
++            );
++            _mm512_mask_storeu_ps(
++                b.as_mut_ptr().add(i),
++                some,
++                _mm512_fmadd_ps(vb, c, _mm512_mul_ps(va, s)),
++            );
++        }
++    }
++}
+diff --git i/src/kernels/mod.rs w/src/kernels/mod.rs
+index 1a06c78..ab04951 100644
+--- i/src/kernels/mod.rs
++++ w/src/kernels/mod.rs
+@@ -30,9 +30,13 @@ pub mod scalar;
+ 
+ pub use bytes::Bytes;
+ 
++#[cfg(target_arch = "x86_64")]
++mod amx;
+ #[cfg(target_arch = "x86_64")]
+ pub mod avx2;
+ #[cfg(target_arch = "x86_64")]
++mod avx512;
++#[cfg(target_arch = "x86_64")]
+ pub mod vnni;
+ 
+ #[cfg(target_arch = "aarch64")]
+@@ -203,13 +207,20 @@ pub fn available() -> Vec<&'static Backend> {
+     let mut v: Vec<&'static Backend> = Vec::new();
+     #[cfg(target_arch = "x86_64")]
+     {
++        // Behind AVX2, a backend is tested but never chosen on its own.
++        let first = vnni::avx512_is_faster();
++        if first {
++            v.push(&vnni::AVX512);
++        }
+         if avx2::supported() {
+             v.push(&avx2::BACKEND);
+         }
+-        // Behind AVX2, so that they are tested but never chosen on their own: nobody has measured their speed.
+-        if vnni::avx512_supported() {
++        if vnni::avx512_supported() && !first {
+             v.push(&vnni::AVX512);
+         }
++        if amx::supported() {
++            v.push(&vnni::AMX);
++        }
+         if vnni::avx_supported() {
+             v.push(&vnni::AVX);
+         }
+@@ -225,19 +236,41 @@ pub fn available() -> Vec<&'static Backend> {
+     v
+ }
+ 
++static BEST: OnceLock<&'static Backend> = OnceLock::new();
++
+ /// The backend used by the free functions. `QUILL_KERNELS=scalar` (or another name) overrides the choice.
+ pub fn best() -> &'static Backend {
+-    static BEST: OnceLock<&'static Backend> = OnceLock::new();
+-    BEST.get_or_init(|| {
+-        let all = available();
+-        if let Ok(name) = std::env::var("QUILL_KERNELS") {
+-            if let Some(b) = all.iter().find(|b| b.name == name) {
+-                return b;
+-            }
+-            eprintln!("QUILL_KERNELS={name} is not available here, using {}", all[0].name);
++    BEST.get_or_init(|| choose(None))
++}
++
++/// Weights that are packed already decide: takes the best backend of this CPU that reads `layout`, unless one is in use or
++/// named in `QUILL_KERNELS`. False if the backend now in use cannot read it.
++pub fn best_for(layout: &str) -> bool {
++    BEST.get_or_init(|| choose(Some(layout))).layout == layout
++}
++
++fn choose(layout: Option<&str>) -> &'static Backend {
++    let all = available();
++    if let Ok(name) = std::env::var("QUILL_KERNELS") {
++        if let Some(b) = all.iter().find(|b| b.name == name) {
++            return b;
+         }
+-        all[0]
+-    })
++        eprintln!("QUILL_KERNELS={name} is not available here, using {}", all[0].name);
++    }
++    // The last one is `scalar`, far too slow to be somebody's wish.
++    let fast = &all[..all.len() - 1];
++    match layout.and_then(|l| fast.iter().find(|b| b.layout == l)) {
++        Some(b) => {
++            if b.layout != all[0].layout {
++                eprintln!(
++                    "the weights are packed for {}. This CPU is faster with {}: pack them again here",
++                    b.name, all[0].name
++                );
++            }
++            b
++        }
++        None => all[0],
++    }
+ }
+ 
+ // ---------------------------------------------------------------------------------------------------------------------------
+@@ -454,6 +487,11 @@ impl Packed {
+         self.data.as_slice()
+     }
+ 
++    #[cfg(all(test, target_arch = "x86_64"))]
++    fn layout_name(&self) -> &'static str {
++        self.backend.layout
++    }
++
+     /// The real weights of one output, for a token embedding that shares its matrix with the output layer.
+     pub fn row(&self, row: usize, out: &mut [f32]) {
+         assert!(row < self.rows, "there is no row {row}");
+diff --git i/src/kernels/tests.rs w/src/kernels/tests.rs
+index 551f54d..efdf13b 100644
+--- i/src/kernels/tests.rs
++++ w/src/kernels/tests.rs
+@@ -757,6 +757,101 @@ fn attention_with_nearly_all_weight_on_few_frames() {
+     }
+ }
+ 
++/// The wider x86 backends promise the bits of AVX2, not only its accuracy: then a program gives the same text on all of them.
++#[test]
++#[cfg(target_arch = "x86_64")]
++fn wider_backends_give_the_bits_of_avx2() {
++    if !avx2::supported() {
++        return;
++    }
++    let mut rng = Rng(15);
++    let mut s = Scratch::new();
++    let old = &avx2::BACKEND;
++    for b in available()
++        .into_iter()
++        .filter(|b| b.name.starts_with("avx") && b.name != old.name)
++    {
++        for case in 0..300 {
++            let n = if case < 70 { case } else { rng.below(3000) };
++            let mut x = rng.normals(n, [0.1, 1.0, 10.0, 100.0][case % 4]);
++            for (v, special) in
++                x.iter_mut()
++                    .zip([0.0, -0.0, 88.0, -87.0, -104.0, 200.0, 1e-30, 1e-41, f32::NEG_INFINITY])
++            {
++                if case % 5 == 0 {
++                    *v = special;
++                }
++            }
++            let up = rng.normals(n, 1.0);
++            let mut both = |f: &dyn Fn(&Backend, &mut Vec<f32>, &mut Scratch), what: &str| {
++                let (mut a, mut w) = (x.clone(), x.clone());
++                f(b, &mut a, &mut s);
++                f(old, &mut w, &mut s);
++                same_bits(&a, &w, &format!("{} {what} n={n}, against avx2", b.name));
++            };
++            both(&|b, x, _| (b.silu)(x), "silu");
++            both(&|b, x, _| b.swiglu(&x.clone(), &up, x), "swiglu");
++            both(&|b, x, _| b.glu(&up, &x.clone(), x), "glu");
++            both(&|b, x, _| (b.exp)(x), "exp");
++            both(&|b, x, _| b.add_scaled(x, &up, 0.37), "add_scaled");
++            if n > 0 {
++                both(&|b, x, _| b.softmax_rows(x, n), "softmax");
++                both(&|b, x, _| b.rms_norm(&x.clone(), &up, 2.44e-10, x), "rms_norm");
++            }
++        }
++        for case in 0..80 {
++            let (t, head, n) = match case {
++                0 => (438, 96, 32),
++                1 => (317, 128, 1),
++                _ => (1 + rng.below(200), 1 + rng.below(130), 1 + rng.below(40)),
++            };
++            let k = rng.normals(t * head, [0.2, 4.0][case % 2]);
++            let v = rng.normals(t * head, 1.0);
++            let start = rng.normals(n * head, 1.0);
++            let mut run = |b: &Backend| {
++                let mut packed = vec![f32::NAN; (b.attention_len)(t, head)];
++                b.attention_pack(&k, head, &v, head, t, head, &mut packed);
++                let (mut q, mut seen) = (start.clone(), vec![1.0; t]);
++                b.attention(&packed, t, head, &mut q, head, n, Some(&mut seen), &mut s);
++                q.extend(seen);
++                q
++            };
++            let (a, w) = (run(b), run(old));
++            same_bits(
++                &a,
++                &w,
++                &format!("{} attention t={t} head={head} n={n}, against avx2", b.name),
++            );
++        }
++    }
++}
++
++/// The 512-bit product has a shape for Intel and one for AMD. Both must be right everywhere.
++#[test]
++#[cfg(target_arch = "x86_64")]
++fn both_shapes_of_the_512_bit_product_are_right() {
++    if !vnni::avx512_supported() {
++        return;
++    }
++    let mut rng = Rng(16);
++    let mut s = Scratch::new();
++    for case in 0..120 {
++        let (rows, cols) = (1 + rng.below(100), 1 + rng.below(1200));
++        let n = if case < 35 { case + 1 } else { 1 + rng.below(40) };
++        let (w, bias) = (rng.normals(rows * cols, 0.02), rng.normals(rows, 0.5));
++        let q = Packed::from_f32_with(&vnni::AVX512, &w, rows, cols, Format::Q4);
++        let r = Packed::from_f32_with(&scalar::BACKEND, &w, rows, cols, Format::Q4);
++        let x = nasty_rows(&mut rng, n, cols);
++        let mut want = vec![-7.0; n * rows];
++        matmul(&r, &x, n, Some(&bias), &mut want, &mut s);
++        for pairs in [false, true] {
++            let mut y = vec![7.0; n * rows];
++            vnni::q4_in_shape(pairs, &q, &x, n, &bias, &mut y, &mut s);
++            same_bits(&y, &want, &format!("pairs {pairs}, {rows}x{cols} n={n}"));
++        }
++    }
++}
++
+ /// Shows which backends this CPU can run, so that a green result says what it covers. Written past the capture of the test
+ /// runner on purpose: it hides what passing tests print.
+ #[test]
+@@ -775,6 +870,7 @@ fn show_what_this_cpu_can_run() {
+             ("avx512f", is_x86_feature_detected!("avx512f")),
+             ("avx512bw", is_x86_feature_detected!("avx512bw")),
+             ("avx512vnni", is_x86_feature_detected!("avx512vnni")),
++            ("amx, and allowed", amx::supported()),
+         ];
+         for (name, found) in features {
+             text += &format!("  {name}: {}\n", if found { "yes" } else { "no" });
+@@ -787,6 +883,11 @@ fn show_what_this_cpu_can_run() {
+ /// Kernels whose speed nobody has measured must not become the default by accident.
+ #[test]
+ #[cfg(target_arch = "x86_64")]
+-fn the_default_is_avx2() {
+-    assert_eq!(available()[0].name, "avx2");
++fn the_default_is_one_that_was_measured() {
++    let want = if vnni::avx512_is_faster() {
++        "avx512-vnni"
++    } else {
++        "avx2"
++    };
++    assert_eq!(available()[0].name, want);
+ }
+diff --git i/src/kernels/vnni.rs w/src/kernels/vnni.rs
+index cb9ab17..d84872d 100644
+--- i/src/kernels/vnni.rs
++++ w/src/kernels/vnni.rs
+@@ -1,254 +1,550 @@
+ //! x86-64 with VNNI, in two widths: AVX-512 VNNI (servers since Ice Lake, Zen 4) and AVX-VNNI (since Alder Lake, Zen 5).
+ //!
+-//! **Never chosen on its own.** Both give the same bits as the scalar version on a CPU that has the instructions (the test
+-//! output names the kernels it covered), but nobody has measured their speed yet. `QUILL_KERNELS=avx512-vnni` or
+-//! `QUILL_KERNELS=avx-vnni` selects one.
++//! # The product
+ //!
+ //! `vpdpbusd` multiplies four unsigned by four signed bytes and adds the products to a 32-bit sum, so nothing has to be added
+-//! up in 16 bits first. The weights are the unsigned operand (`w + 8` for Q4, `w + 128` for Q8), the inputs the signed one.
+-//! What the shifted weights add too much is the same for all outputs: 8 or 128 times the sum of the inputs. The sums start
+-//! from its negative. Only products of 8-bit and 4-bit weights are different here, everything else is the AVX2 version.
++//! up in 16 bits first. The weights are the unsigned operand (`w + 8` for Q4, `w + 128` for Q8), the inputs the signed one: so
++//! an input can come straight from memory, repeated for all outputs, and every row shares the work of splitting the nibbles.
++//! What the shifted weights add too much is the same for all outputs, 8 or 128 times the sum of the inputs, and the sums start
++//! from its negative.
+ //!
+-//! Layout: panels of two vectors of outputs. A panel starts with its `base` values (f32). Then comes one group of inputs after
+-//! the other: its scales (i16), then its weights in steps of 4 inputs. Q4 puts step 2k in the low half of each byte and step
+-//! 2k + 1 in the high half. So a product reads a panel from front to back.
++//! One vector of outputs times as many rows as there are registers for: 16 rows with 512 bits, 12 with 256. For 128 inputs, 16
++//! outputs and 16 rows of Q4 that is 512 products of 64 bytes, 48 operations to split nibbles and 48 to apply the scales. With
++//! two 512-bit ports that is 108 multiply-adds per cycle, with one (or two of 256 bits) 64, because the rest fits beside it.
++//!
++//! The rows of such a group are stored interleaved, 4 inputs of each in turn, so the kernel reads them as one stream.
++//!
++//! # Memory layout
++//!
++//! Panels of 16 outputs, the same for both widths, so a packed file fits every CPU with VNNI. Each panel: 16 x f32 `base`, then
++//! the group scales (16 x i16 per group), then on a 64-byte boundary the weights: per step of 4 inputs, 16 outputs x 4 weights.
++//! Q4 puts step 2k in the low nibbles and step 2k + 1 in the high nibbles.
+ 
+ use super::avx2::{self, Ahead, CHUNK};
+ use super::*;
+ use std::arch::x86_64::*;
++use std::sync::LazyLock;
+ 
+-pub static AVX512: Backend = Backend {
++/// Names the packing of both backends.
++const LAYOUT: &str = "vnni-2";
++
++pub static AVX512: Backend = WIDE;
++
++const WIDE: Backend = Backend {
+     name: "avx512-vnni",
+-    layout: "vnni-32-1",
+-    byte_len: |rows, cols, format| byte_len(wide::NR, rows, cols, format),
+-    pack_quantized: |q, out| pack(wide::NR, q, out),
+-    unpack_row: |w, row, out| unpack_row(wide::NR, w, row, out),
++    layout: LAYOUT,
++    byte_len,
++    pack_quantized: pack,
++    unpack_row,
+     matmul: |w, x, n, bias, y, s| match w.format() {
+-        Format::F32 => (avx2::TABLE.matmul)(w, x, n, bias, y, s),
++        Format::F32 => (avx512::TABLE.matmul)(w, x, n, bias, y, s),
+         // SAFETY: this backend is only handed out when `avx512_supported()` is true; `kernels::matmul` checked all sizes.
+-        Format::Q8 => unsafe { wide::matmul::<false>(w, x, n, bias, y, s) },
++        Format::Q8 => unsafe { wide::matmul::<false>(false, w, x, n, bias, y, s) },
+         // SAFETY: as above.
+-        Format::Q4 => unsafe { wide::matmul::<true>(w, x, n, bias, y, s) },
++        Format::Q4 => unsafe { wide::matmul::<true>(*PAIRS, w, x, n, bias, y, s) },
+     },
+-    ..avx2::TABLE
++    ..avx512::TABLE
++};
++
++/// The same with tiles for 4-bit weights and many rows.
++pub static AMX: Backend = Backend {
++    name: "avx512-amx",
++    matmul: |w, x, n, bias, y, s| {
++        let few = n % 16;
++        let many = if few < amx::LEAST_ROWS { n - few } else { n };
++        if w.format() != Format::Q4 || many == 0 {
++            return (WIDE.matmul)(w, x, n, bias, y, s);
++        }
++        let (x, last_x) = x.split_at(many * w.cols());
++        let (y, last_y) = y.split_at_mut(many * w.rows());
++        // SAFETY: this backend is only handed out when `amx::supported()` is true; `kernels::matmul` checked all sizes.
++        unsafe { amx::matmul(w, x, many, bias, y, s) };
++        if many < n {
++            (WIDE.matmul)(w, last_x, n - many, bias, last_y, s);
++        }
++    },
++    ..WIDE
+ };
+ 
+ pub static AVX: Backend = Backend {
+     name: "avx-vnni",
+-    layout: "vnni-16-1",
+-    byte_len: |rows, cols, format| byte_len(narrow::NR, rows, cols, format),
+-    pack_quantized: |q, out| pack(narrow::NR, q, out),
+-    unpack_row: |w, row, out| unpack_row(narrow::NR, w, row, out),
++    layout: LAYOUT,
++    byte_len,
++    pack_quantized: pack,
++    unpack_row,
+     matmul: |w, x, n, bias, y, s| match w.format() {
+         Format::F32 => (avx2::TABLE.matmul)(w, x, n, bias, y, s),
+         // SAFETY: this backend is only handed out when `avx_supported()` is true; `kernels::matmul` checked all sizes.
+-        Format::Q8 => unsafe { narrow::matmul::<false>(w, x, n, bias, y, s) },
++        Format::Q8 => unsafe { narrow::matmul::<false>(false, w, x, n, bias, y, s) },
+         // SAFETY: as above.
+-        Format::Q4 => unsafe { narrow::matmul::<true>(w, x, n, bias, y, s) },
++        Format::Q4 => unsafe { narrow::matmul::<true>(false, w, x, n, bias, y, s) },
+     },
+     ..avx2::TABLE
+ };
+ 
+ pub fn avx512_supported() -> bool {
+-    avx2::supported()
+-        && is_x86_feature_detected!("avx512f")
+-        && is_x86_feature_detected!("avx512bw")
+-        && is_x86_feature_detected!("avx512vnni")
++    avx512::supported() && is_x86_feature_detected!("avx512vnni")
+ }
+ 
+ pub fn avx_supported() -> bool {
+     avx2::supported() && is_x86_feature_detected!("avxvnni")
+ }
+ 
+-/// Blocks of inputs handled before moving on to the next rows, except for one or two rows. Not measured.
+-const BLOCKS: usize = 6;
+-
+-/// What makes a weight unsigned.
+-fn offset(format: Format) -> i32 {
+-    if format == Format::Q4 { 8 } else { 128 }
++/// A Q4 product in one of the two shapes, whatever this CPU would take. For the tests.
++#[cfg(test)]
++pub fn q4_in_shape(pairs: bool, w: &Packed, x: &[f32], n: usize, bias: &[f32], y: &mut [f32], s: &mut Scratch) {
++    assert!(avx512_supported() && w.format() == Format::Q4 && w.layout_name() == LAYOUT);
++    assert!(x.len() == n * w.cols() && y.len() == n * w.rows() && bias.len() == w.rows());
++    // SAFETY: the CPU and all sizes were just checked.
++    unsafe { wide::matmul::<true>(pairs, w, x, n, Some(bias), y, s) };
+ }
+ 
+-/// Bytes of one group of one panel: scales, then weights.
+-fn group_bytes(nr: usize, format: Format) -> usize {
+-    let weights = w_group(format) * nr;
+-    nr * 2 + if format == Format::Q4 { weights / 2 } else { weights }
++/// Whether the 512-bit backend is known to be faster than AVX2 on this CPU: only where the whole program was measured. That is
++/// AMD Zen 4 and Zen 5. A CPU can have the instructions and still lose with them, because some Intel generations lower their
++/// clock for 512-bit multiplications and some have only one unit for them.
++pub fn avx512_is_faster() -> bool {
++    // SAFETY: every x86-64 CPU has this leaf. Newer compilers call the function safe.
++    #[allow(unused_unsafe)]
++    let version = unsafe { __cpuid(1).eax };
++    avx512_supported() && is_amd() && measured_amd(version)
+ }
+ 
+-fn panel_bytes(nr: usize, cols: usize, format: Format) -> usize {
+-    nr * 4 + cols.div_ceil(w_group(format)) * group_bytes(nr, format)
++fn is_amd() -> bool {
++    // SAFETY: as above.
++    #[allow(unused_unsafe)]
++    let vendor = unsafe { __cpuid(0) };
++    let name = [vendor.ebx, vendor.edx, vendor.ecx].map(u32::to_le_bytes);
++    name.as_flattened() == b"AuthenticAMD"
+ }
+ 
+-fn byte_len(nr: usize, rows: usize, cols: usize, format: Format) -> usize {
++/// Zen 4 is family 19h like Zen 3, which does not have the instructions; Zen 5 is 1Ah.
++fn measured_amd(version: u32) -> bool {
++    let family = (version >> 8 & 15) + (version >> 20 & 255);
++    matches!(family, 0x19 | 0x1a)
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------
++// Packing
++// ---------------------------------------------------------------------------------------------------------------------------
++
++/// Outputs per panel.
++pub(super) const NR: usize = 16;
++
++/// Byte offsets inside one panel. `base` comes first.
++pub(super) struct PanelLayout {
++    pub(super) scales: usize,
++    pub(super) weights: usize,
++    pub(super) size: usize,
++}
++
++/// Bytes of weights for one block of one panel.
++pub(super) const fn block_bytes(format: Format) -> usize {
++    match format {
++        Format::Q4 => X_BLOCK * NR / 2,
++        _ => X_BLOCK * NR,
++    }
++}
++
++pub(super) fn panel_layout(cols: usize, format: Format) -> PanelLayout {
++    let blocks = cols.div_ceil(X_BLOCK);
++    let scales = NR * 4;
++    let weights = (scales + blocks * (X_BLOCK / w_group(format)) * NR * 2).next_multiple_of(64);
++    PanelLayout {
++        scales,
++        weights,
++        size: weights + blocks * block_bytes(format),
++    }
++}
++
++fn byte_len(rows: usize, cols: usize, format: Format) -> usize {
+     match format {
+         Format::F32 => (avx2::TABLE.byte_len)(rows, cols, format),
+-        _ => rows.div_ceil(nr) * panel_bytes(nr, cols, format),
++        _ => rows.div_ceil(NR) * panel_layout(cols, format).size,
+     }
+ }
+ 
+-/// Where the weight of output `o` and input `c` stands in its panel, and how far it is shifted up inside its byte.
+-fn place(nr: usize, format: Format, o: usize, c: usize) -> (usize, u32) {
+-    let group = w_group(format);
+-    let (step, i) = (c % group / 4, c % 4);
+-    let start = nr * 4 + c / group * group_bytes(nr, format) + nr * 2;
+-    if format == Format::Q4 {
+-        (start + step / 2 * nr * 4 + o * 4 + i, step as u32 % 2 * 4)
+-    } else {
+-        (start + step * nr * 4 + o * 4 + i, 0)
++/// What makes a weight unsigned.
++const fn offset(format: Format) -> i32 {
++    match format {
++        Format::Q4 => 8,
++        _ => 128,
+     }
+ }
+ 
+-fn pack(nr: usize, q: &Quantized, out: &mut [u8]) {
+-    let (size, group) = (panel_bytes(nr, q.cols, q.format), w_group(q.format));
++/// Where the weight of output `o` and input `c` stands among the weights of its panel, and how far it is shifted up.
++fn place(format: Format, o: usize, c: usize) -> (usize, u32) {
++    let (step, i) = (c / 4, c % 4);
++    match format {
++        Format::Q4 => (step / 2 * NR * 4 + o * 4 + i, step as u32 % 2 * 4),
++        _ => (step * NR * 4 + o * 4 + i, 0),
++    }
++}
++
++fn pack(q: &Quantized, out: &mut [u8]) {
++    let l = panel_layout(q.cols, q.format);
+     // Places for outputs and inputs that only fill up a panel keep zero scales, or meet inputs of zero.
+     out.fill(0);
+     for r in 0..q.rows {
+-        let (panel, o) = (&mut out[r / nr * size..][..size], r % nr);
++        let (panel, o) = (&mut out[r / NR * l.size..][..l.size], r % NR);
+         panel[o * 4..][..4].copy_from_slice(&q.base[r].to_le_bytes());
+         for (g, sw) in q.sw[r * q.groups()..][..q.groups()].iter().enumerate() {
+-            let at = nr * 4 + g * group_bytes(nr, q.format) + o * 2;
+-            panel[at..][..2].copy_from_slice(&sw.to_le_bytes());
++            panel[l.scales + (g * NR + o) * 2..][..2].copy_from_slice(&sw.to_le_bytes());
+         }
+-        debug_assert!(q.cols.div_ceil(group) == q.groups());
+         for (c, w) in q.w[r * q.cols..][..q.cols].iter().enumerate() {
+-            let (at, shift) = place(nr, q.format, o, c);
+-            panel[at] |= ((*w as i32 + offset(q.format)) as u8) << shift;
++            let (at, shift) = place(q.format, o, c);
++            panel[l.weights + at] |= ((*w as i32 + offset(q.format)) as u8) << shift;
+         }
+     }
+ }
+ 
+-fn unpack_row(nr: usize, w: &Packed, row: usize, out: &mut [f32]) {
++fn unpack_row(w: &Packed, row: usize, out: &mut [f32]) {
+     let format = w.format();
+     if format == Format::F32 {
+         return (avx2::TABLE.unpack_row)(w, row, out);
+     }
+-    let size = panel_bytes(nr, w.cols(), format);
+-    let (panel, o) = (&w.as_bytes()[row / nr * size..][..size], row % nr);
++    let l = panel_layout(w.cols(), format);
++    let (panel, o) = (&w.as_bytes()[row / NR * l.size..][..l.size], row % NR);
+     let base = f32::from_le_bytes(panel[o * 4..][..4].try_into().unwrap());
+     for (c, v) in out.iter_mut().enumerate() {
+-        let at = nr * 4 + c / w_group(format) * group_bytes(nr, format) + o * 2;
++        let at = l.scales + (c / w_group(format) * NR + o) * 2;
+         let sw = i16::from_le_bytes([panel[at], panel[at + 1]]);
+-        let (at, shift) = place(nr, format, o, c);
+-        let stored = if format == Format::Q4 {
+-            panel[at] >> shift & 15
+-        } else {
+-            panel[at]
++        let (at, shift) = place(format, o, c);
++        let stored = match format {
++            Format::Q4 => panel[l.weights + at] >> shift & 15,
++            _ => panel[l.weights + at],
+         };
+         *v = (stored as i32 - offset(format)) as f32 * (sw as f32 * base);
+     }
+ }
+ 
+-/// The quantized inputs: `n` rows of whole groups, one scale per block, and per group the start values of all rows.
++// ---------------------------------------------------------------------------------------------------------------------------
++// Inputs
++// ---------------------------------------------------------------------------------------------------------------------------
++
++/// Rows that go through the kernel together.
++#[derive(Clone, Copy)]
++struct Group {
++    first: usize,
++    rows: usize,
++}
++
++/// Cuts `n` rows into groups of at most `most`.
++fn groups_of(n: usize, most: usize) -> impl Iterator<Item = Group> {
++    let mut first = 0;
++    std::iter::from_fn(move || {
++        let rows = match (n - first).min(most) {
++            r @ (0 | 1 | 2 | 4 | 6 | 8 | 12 | 16) => r,
++            3 => 2,
++            5 => 4,
++            7 => 6,
++            9..12 => 8,
++            _ => 12,
++        };
++        first += rows;
++        (rows > 0).then_some(Group {
++            first: first - rows,
++            rows,
++        })
++    })
++}
++
++/// The quantized inputs, `n` rows of `blocks` blocks.
+ #[derive(Clone, Copy)]
+ struct Inputs {
++    /// Group after group. Within one, 4 inputs of each of its rows in turn.
+     q: *const i8,
+-    stride: usize,
+-    scales: *const f32,
+     blocks: usize,
++    /// One per block, row after row.
++    scales: *const f32,
++    /// What the sums start from. Group after group, then for every group of weights one value for each row.
+     starts: *const i32,
++}
++
++/// Quantizes all rows, works out the start values and stores the rows of a group interleaved.
++#[target_feature(enable = "avx2,fma")]
++unsafe fn prepare(
++    x: &[f32],
+     n: usize,
++    cols: usize,
++    format: Format,
++    most: usize,
++    quantize_row: unsafe fn(&[f32], *mut i8, *mut f32),
++    s: &mut Scratch,
++) -> Inputs {
++    let blocks = cols.div_ceil(X_BLOCK);
++    let stride = blocks * X_BLOCK;
++    let weight_groups = stride / w_group(format);
++    // SAFETY: `q` holds n rows and 4 more of `stride` bytes, `scales` n x blocks values and `starts` n x weight_groups.
++    unsafe {
++        let q = s.x.reserve((n + 4) * stride).cast::<i8>();
++        let aside = q.add(n * stride);
++        let scales = s.xs.reserve(n * (blocks + weight_groups) * 4).cast::<f32>();
++        let starts = scales.add(n * blocks).cast::<i32>();
++        for group in groups_of(n, most) {
++            let to = q.add(group.first * stride);
++            for i in (0..group.rows).step_by(4) {
++                let here = (group.rows - i).min(4);
++                let rows = if group.rows == 1 { to } else { aside };
++                for r in 0..here {
++                    let (row, q) = (group.first + i + r, rows.add(r * stride));
++                    quantize_row(&x[row * cols..][..cols], q, scales.add(row * blocks));
++                    let written = cols.next_multiple_of(CHUNK);
++                    std::ptr::write_bytes(q.add(written), 0, stride - written);
++                    for g in 0..weight_groups {
++                        let sum = sum_of(q.add(g * w_group(format)), w_group(format));
++                        let at = group.first * weight_groups + g * group.rows + i + r;
++                        *starts.add(at) = -offset(format) * sum;
++                    }
++                }
++                if group.rows > 1 {
++                    interleave(aside.cast(), here, stride / 4, to.cast::<i32>().add(i), group.rows);
++                }
++            }
++        }
++        Inputs {
++            q,
++            blocks,
++            scales,
++            starts,
++        }
++    }
++}
++
++/// The sum of `len` bytes, a multiple of 32.
++#[inline]
++#[target_feature(enable = "avx2,fma")]
++unsafe fn sum_of(q: *const i8, len: usize) -> i32 {
++    let (zero, flip) = (_mm256_setzero_si256(), _mm256_set1_epi8(-128));
++    let mut sum = zero;
++    for i in (0..len).step_by(32) {
++        // SAFETY: the caller guarantees `len` bytes.
++        let v = unsafe { _mm256_loadu_si256(q.add(i).cast()) };
++        sum = _mm256_add_epi64(sum, _mm256_sad_epu8(_mm256_xor_si256(v, flip), zero));
++    }
++    let sum = _mm_add_epi64(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
++    let sum = _mm_add_epi64(sum, _mm_unpackhi_epi64(sum, sum));
++    _mm_cvtsi128_si32(sum) - 128 * len as i32
++}
++
++/// `to[step * stride + r] = from[r * steps + step]` for up to 4 rows. `steps` is a multiple of 4.
++#[target_feature(enable = "avx2,fma")]
++unsafe fn interleave(from: *const i32, rows: usize, steps: usize, to: *mut i32, stride: usize) {
++    // SAFETY: the caller provides `rows` rows of `steps` values, and as many places in `to`.
++    unsafe {
++        if rows < 4 {
++            for r in 0..rows {
++                for step in 0..steps {
++                    *to.add(step * stride + r) = *from.add(r * steps + step);
++                }
++            }
++            return;
++        }
++        for step in (0..steps).step_by(4) {
++            let row = |r: usize| _mm_loadu_si128(from.add(r * steps + step).cast());
++            let (a, b) = (_mm_unpacklo_epi32(row(0), row(1)), _mm_unpackhi_epi32(row(0), row(1)));
++            let (c, d) = (_mm_unpacklo_epi32(row(2), row(3)), _mm_unpackhi_epi32(row(2), row(3)));
++            let turned = [
++                _mm_unpacklo_epi64(a, c),
++                _mm_unpackhi_epi64(a, c),
++                _mm_unpacklo_epi64(b, d),
++                _mm_unpackhi_epi64(b, d),
++            ];
++            for (i, v) in turned.into_iter().enumerate() {
++                _mm_storeu_si128(to.add((step + i) * stride).cast(), v);
++            }
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------
++// Products
++// ---------------------------------------------------------------------------------------------------------------------------
++
++/// Two panels at once with 12 rows, instead of one with 16. Then two products share the load of an input, which AMD needs: it
++/// can load no more vectors than it can multiply. Intel needs the 16 rows, because there splitting nibbles takes the ports of
++/// the products.
++static PAIRS: LazyLock<bool> = LazyLock::new(is_amd);
++/// Most rows with two panels.
++const PAIR_ROWS: usize = 12;
++/// Blocks of inputs that stay in the first-level cache while all outputs pass by, from 8 rows on: 6 blocks of 32 rows are
++/// 24 KB. The sums of the outputs wait in `y` until the next blocks.
++const BLOCKS: usize = 6;
++/// How far ahead of the kernel weights are fetched when only one or two rows use them, in bytes.
++const FAR: usize = 4096;
++
++/// Weights of one panel for the blocks in use, and what belongs to them.
++#[derive(Clone, Copy)]
++struct Weights {
++    weights: *const u8,
++    scales: *const i16,
++    /// `base` and bias, applied with the last store.
++    end: Option<(*const f32, *const f32)>,
++    /// Bytes from one panel to the next.
++    size: usize,
++}
++
++/// Where the outputs of a panel go: row i starts at `t + i * stride`.
++#[derive(Clone, Copy)]
++struct Out {
++    t: *mut f32,
++    stride: usize,
+ }
+ 
+ /// The product, written once for both widths. The including module provides the vector operations.
+ macro_rules! product {
+-    ($features:tt, $most_rows:literal) => {
+-        /// Outputs per panel.
+-        pub const NR: usize = 2 * LANES;
+-
+-        /// `R` rows through `groups` groups of one panel, starting with group `from`. `first` starts from zero, `end` holds
+-        /// `base` and the bias and is applied before the only store.
++    ($features:tt) => {
++        /// One block of inputs for `R` rows and one vector of outputs from each of `P` panels: the sums I of the module text
++        /// above, as f32. Every sum adds up in `U` registers in turn, because one can only take a new product every 3 to 6 cycles.
+         #[inline]
+         #[target_feature(enable = $features)]
++        unsafe fn block<const R: usize, const P: usize, const U: usize, const Q4: bool>(
++            q: *const i32,
++            starts: *const i32,
++            w: *const u8,
++            scales: *const i16,
++            size: usize,
++        ) -> [[Floats; P]; R] {
++            // SAFETY: the caller provides a block of R interleaved rows, the start values of its groups, and weights and scales
++            // of one block of P panels, `size` bytes apart. Prefetching never faults.
++            unsafe {
++                let mut out = [[zero_f32(); P]; R];
++                if Q4 {
++                    let low = low_halves();
++                    let mut sums = [[[zero(); U]; P]; R];
++                    for (i, sums) in sums.iter_mut().enumerate() {
++                        for sums in sums {
++                            sums[0] = set_i32(*starts.add(i));
++                        }
++                    }
++                    for k in 0..X_BLOCK / 8 {
++                        let (mut even, mut odd) = ([zero(); P], [zero(); P]);
++                        for p in 0..P {
++                            let w = w.add(k * NR * 4 + p * size);
++                            if R <= 2 {
++                                _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(FAR).cast());
++                            }
++                            let both = load(w);
++                            even[p] = and(both, low);
++                            odd[p] = and(shift_4(both), low);
++                        }
++                        for (i, sums) in sums.iter_mut().enumerate() {
++                            let (u, v) = (k * 2 % U, (k * 2 + 1) % U);
++                            let x = set_i32(*q.add(k * 2 * R + i));
++                            for (sums, w) in sums.iter_mut().zip(even) {
++                                sums[u] = add_products(sums[u], w, x);
++                            }
++                            let x = set_i32(*q.add((k * 2 + 1) * R + i));
++                            for (sums, w) in sums.iter_mut().zip(odd) {
++                                sums[v] = add_products(sums[v], w, x);
++                            }
++                        }
++                    }
++                    // Both factors are whole numbers below 2^24, so this rounds once, as the conversion of their product does.
++                    for p in 0..P {
++                        let scales = to_f32(load_i16(scales.byte_add(p * size)));
++                        for (out, sums) in out.iter_mut().zip(&sums) {
++                            let mut sum = sums[p][0];
++                            for more in &sums[p][1..] {
++                                sum = add(sum, *more);
++                            }
++                            out[p] = multiply_f32(to_f32(sum), scales);
++                        }
++                    }
++                } else {
++                    const { assert!(Q4 || P == 1) };
++                    let mut sums = [zero(); R];
++                    let steps = w_group(Format::Q8) / 4;
++                    for g in 0..X_BLOCK / w_group(Format::Q8) {
++                        let mut parts = [zero(); R];
++                        for (i, part) in parts.iter_mut().enumerate() {
++                            *part = set_i32(*starts.add(g * R + i));
++                        }
++                        for k in g * steps..(g + 1) * steps {
++                            let w = load(w.add(k * NR * 4));
++                            for (i, part) in parts.iter_mut().enumerate() {
++                                *part = add_products(*part, w, set_i32(*q.add(k * R + i)));
++                            }
++                        }
++                        let scales = load_i16(scales.add(g * NR));
++                        for (sum, part) in sums.iter_mut().zip(parts) {
++                            *sum = add(*sum, multiply(part, scales));
++                        }
++                    }
++                    for (out, sum) in out.iter_mut().zip(sums) {
++                        out[0] = to_f32(sum);
++                    }
++                }
++                out
++            }
++        }
++
++        /// The rows of one group through blocks `from..to` of `P` panels.
++        #[target_feature(enable = $features)]
+         #[allow(clippy::too_many_arguments)]
+-        unsafe fn rows<const R: usize, const Q4: bool>(
++        unsafe fn rows<const R: usize, const P: usize, const U: usize, const Q4: bool>(
+             x: Inputs,
+-            row: usize,
+-            weights: *const u8,
++            first: usize,
++            w: Weights,
+             from: usize,
+-            groups: usize,
+-            out: *mut f32,
+-            out_stride: usize,
+-            first: bool,
+-            end: Option<(*const f32, *const f32)>,
+-            ahead: &mut Ahead,
++            to: usize,
++            out: Out,
++            ahead: &mut [Ahead; 2],
+         ) {
+             let format = if Q4 { Format::Q4 } else { Format::Q8 };
+-            let group = w_group(format);
+-            let per_block = X_BLOCK / group;
+-            // SAFETY: `matmul` hands over ranges that cover R rows and all these groups.
++            let groups = X_BLOCK / w_group(format);
++            // SAFETY: `matmul` hands over ranges that cover R rows, starting with `first`, and all these blocks.
+             unsafe {
+-                let low = low_halves();
+-                let mut t = [[zero_f32(); 2]; R];
+-                if !first {
+-                    for (i, t) in t.iter_mut().enumerate() {
+-                        *t = [
+-                            load_f32(out.add(i * out_stride)),
+-                            load_f32(out.add(i * out_stride + LANES)),
+-                        ];
+-                    }
+-                }
+-                let mut g = from;
+-                while g < from + groups {
+-                    let block = g / per_block;
+-                    let mut sums = [[set_i32(0); 2]; R];
+-                    while g < from + groups && g / per_block == block {
+-                        let scales = weights.add((g - from) * group_bytes(NR, format));
+-                        let w = scales.add(NR * 2);
+-                        let q = x.q.add(row * x.stride + g * group);
+-                        let mut acc: [[Ints; 2]; R] =
+-                            std::array::from_fn(|i| [set_i32(*x.starts.add(g * x.n + row + i)); 2]);
+-                        if Q4 {
+-                            for k in 0..group / 8 {
+-                                let both = [load(w.add(k * NR * 4)), load(w.add(k * NR * 4 + LANES * 4))];
+-                                let even = [and(both[0], low), and(both[1], low)];
+-                                let odd = [and(shift_4(both[0]), low), and(shift_4(both[1]), low)];
+-                                for (i, acc) in acc.iter_mut().enumerate() {
+-                                    let q = q.add(i * x.stride + k * 8).cast::<i32>();
+-                                    let (a, b) = (set_i32(q.read_unaligned()), set_i32(q.add(1).read_unaligned()));
+-                                    acc[0] = add_products(add_products(acc[0], even[0], a), odd[0], b);
+-                                    acc[1] = add_products(add_products(acc[1], even[1], a), odd[1], b);
+-                                }
+-                            }
+-                        } else {
+-                            for k in 0..group / 4 {
+-                                let w = [load(w.add(k * NR * 4)), load(w.add(k * NR * 4 + LANES * 4))];
+-                                for (i, acc) in acc.iter_mut().enumerate() {
+-                                    let q = q.add(i * x.stride + k * 4).cast::<i32>();
+-                                    let a = set_i32(q.read_unaligned());
+-                                    acc[0] = add_products(acc[0], w[0], a);
+-                                    acc[1] = add_products(acc[1], w[1], a);
+-                                }
++                let q = x.q.add(first * x.blocks * X_BLOCK).cast::<i32>();
++                let starts = x.starts.add(first * x.blocks * groups);
++                for v in (0..NR).step_by(LANES) {
++                    let mut t = [[zero_f32(); P]; R];
++                    if from > 0 {
++                        for (i, t) in t.iter_mut().enumerate() {
++                            for (p, t) in t.iter_mut().enumerate() {
++                                *t = load_f32(out.t.add(i * out.stride + p * NR + v));
+                             }
+                         }
+-                        let scales = [load_i16(scales.cast()), load_i16(scales.cast::<i16>().add(LANES))];
+-                        for (sums, acc) in sums.iter_mut().zip(&acc) {
+-                            sums[0] = add(sums[0], multiply(acc[0], scales[0]));
+-                            sums[1] = add(sums[1], multiply(acc[1], scales[1]));
+-                        }
+-                        ahead.fetch();
+-                        g += 1;
+                     }
+-                    for (i, (t, sums)) in t.iter_mut().zip(&sums).enumerate() {
+-                        let scale = set_f32(*x.scales.add((row + i) * x.blocks + block));
+-                        t[0] = multiply_add(to_f32(sums[0]), scale, t[0]);
+-                        t[1] = multiply_add(to_f32(sums[1]), scale, t[1]);
+-                    }
+-                }
+-                for (i, t) in t.iter().enumerate() {
+-                    for (v, t) in t.iter().enumerate() {
+-                        let y = match end {
+-                            Some((base, bias)) => {
+-                                multiply_add(*t, load_f32(base.add(v * LANES)), load_f32(bias.add(v * LANES)))
++                    for b in from..to {
++                        let sums = block::<R, P, U, Q4>(
++                            q.add(b * X_BLOCK / 4 * R),
++                            starts.add(b * groups * R),
++                            w.weights.add((b - from) * block_bytes(format) + v * 4),
++                            w.scales.add(b * groups * NR + v),
++                            w.size,
++                        );
++                        for (i, (t, sums)) in t.iter_mut().zip(sums).enumerate() {
++                            let scale = set_f32(*x.scales.add((first + i) * x.blocks + b));
++                            for (t, sum) in t.iter_mut().zip(sums) {
++                                *t = multiply_add(sum, scale, *t);
+                             }
+-                            None => *t,
+-                        };
+-                        store_f32(out.add(i * out_stride + v * LANES), y);
++                        }
++                        if R > 2 || !Q4 {
++                            ahead[0].fetch();
++                            ahead[1].fetch();
++                        }
++                    }
++                    for (i, t) in t.into_iter().enumerate() {
++                        for (p, t) in t.into_iter().enumerate() {
++                            let y = match w.end {
++                                Some((base, bias)) => {
++                                    let base = load_f32(base.byte_add(p * w.size).add(v));
++                                    multiply_add(t, base, load_f32(bias.add(p * NR + v)))
++                                }
++                                None => t,
++                            };
++                            store_f32(out.t.add(i * out.stride + p * NR + v), y);
++                        }
+                     }
+                 }
+             }
+         }
+ 
++        /// With `pairs`, Q4 takes two panels at once where it can, and fewer rows. For 512 bits only.
+         #[target_feature(enable = $features)]
++        #[allow(clippy::too_many_arguments)]
+         pub unsafe fn matmul<const Q4: bool>(
++            pairs: bool,
+             w: &Packed,
+             x: &[f32],
+             n: usize,
+@@ -257,89 +553,103 @@ macro_rules! product {
+             s: &mut Scratch,
+         ) {
+             let format = w.format();
+-            let (outputs, cols, group) = (w.rows(), w.cols(), w_group(format));
+-            let (groups, blocks) = (cols.div_ceil(group), cols.div_ceil(X_BLOCK));
+-            let stride = groups * group;
+-            let data = w.as_bytes();
+-            let (size, group_size) = (panel_bytes(NR, cols, format), group_bytes(NR, format));
+-            let step = if n <= 2 {
+-                groups
+-            } else {
+-                BLOCKS * (X_BLOCK / group)
++            let (outputs, cols) = (w.rows(), w.cols());
++            let l = panel_layout(cols, format);
++            let (data, panels) = (w.as_bytes(), outputs.div_ceil(NR));
++            let pairs = pairs && Q4 && LANES == NR;
++            // Q8 needs a second register for each row.
++            let most = match (pairs, Q4) {
++                (true, _) => PAIR_ROWS,
++                (_, true) => ROWS,
++                _ => ROWS / 2,
+             };
+-            // SAFETY: every buffer is reserved for the largest index used; panels lie inside `data` by `byte_len`; y holds
+-            // n x outputs values, and a panel that sticks out over the last output goes through `s.acc` instead.
++            // SAFETY: `prepare` reserves what it writes; panels lie inside `data` by `byte_len`; y holds n x outputs values, and
++            // a panel that sticks out over the last output goes through `spare` instead.
+             unsafe {
+-                let q = s.x.reserve(n * stride).cast::<i8>();
+-                let scales = s.xs.reserve(n * (blocks + groups) * 4).cast::<f32>();
+-                let starts = scales.add(n * blocks).cast::<i32>();
+-                for i in 0..n {
+-                    let q = q.add(i * stride);
+-                    avx2::quantize_row(&x[i * cols..][..cols], q, scales.add(i * blocks));
+-                    let written = cols.next_multiple_of(CHUNK);
+-                    std::ptr::write_bytes(q.add(written), 0, stride - written);
+-                    for g in 0..groups {
+-                        let values = std::slice::from_raw_parts(q.add(g * group), group);
+-                        let sum: i32 = values.iter().map(|v| *v as i32).sum();
+-                        *starts.add(g * n + i) = -offset(format) * sum;
++                let x = prepare(x, n, cols, format, most, quantize_row, s);
++                let spare = s.acc.reserve(n * NR * 4).cast::<f32>();
++                let step = if n < 8 { x.blocks } else { BLOCKS };
++                let count = groups_of(n, most).count() * (NR / LANES);
++                for from in (0..x.blocks).step_by(step) {
++                    let to = (from + step).min(x.blocks);
++                    let bytes = (to - from) * block_bytes(format);
++                    let mut p = 0;
++                    while p < panels {
++                        let panel = data.as_ptr().add(p * l.size);
++                        let two = pairs && outputs - p * NR >= 2 * NR;
++                        let taken = if two { 2 } else { 1 };
++                        let outs = (outputs - p * NR).min(taken * NR);
++                        let out = if outs == taken * NR {
++                            Out {
++                                t: y.as_mut_ptr().add(p * NR),
++                                stride: outputs,
++                            }
++                        } else {
++                            Out { t: spare, stride: NR }
++                        };
++                        let mut b = [0.0f32; 2 * NR];
++                        if let Some(bias) = bias {
++                            b[..outs].copy_from_slice(&bias[p * NR..][..outs]);
++                        }
++                        let part = Weights {
++                            weights: panel.add(l.weights + from * block_bytes(format)),
++                            scales: panel.add(l.scales).cast(),
++                            end: (to == x.blocks).then_some((panel.cast(), b.as_ptr())),
++                            size: l.size,
++                        };
++                        // While these weights are in use, fetch the ones that come next, spread evenly over the work.
++                        let next = if p + taken < panels {
++                            part.weights.wrapping_add(taken * l.size)
++                        } else {
++                            data.as_ptr().wrapping_add(l.weights + to * block_bytes(format))
++                        };
++                        let head = panel.wrapping_add(taken * l.size);
++                        let groups = X_BLOCK / w_group(format);
++                        for at in [
++                            0,
++                            l.scales + from * groups * NR * 2,
++                            l.scales + to * groups * NR * 2 - 1,
++                        ] {
++                            _mm_prefetch::<_MM_HINT_T0>(head.wrapping_add(at).cast());
++                            _mm_prefetch::<_MM_HINT_T0>(head.wrapping_add((taken - 1) * l.size + at).cast());
++                        }
++                        let (end, calls) = (data.as_ptr_range().end, count * (to - from));
++                        let mut ahead = [
++                            Ahead::new(next, bytes, end, calls),
++                            Ahead::new(next.wrapping_add(l.size), (taken - 1) * bytes, end, calls),
++                        ];
++                        for group in groups_of(n, most) {
++                            let out = Out {
++                                t: out.t.add(group.first * out.stride),
++                                ..out
++                            };
++                            let (first, a) = (group.first, &mut ahead);
++                            macro_rules! take {
++                                ($r:literal, $u:literal) => {
++                                    if two {
++                                        rows::<$r, 2, $u, true>(x, first, part, from, to, out, a)
++                                    } else {
++                                        rows::<$r, 1, $u, Q4>(x, first, part, from, to, out, a)
++                                    }
++                                };
++                            }
++                            match group.rows {
++                                1 => take!(1, 4),
++                                2 => take!(2, 4),
++                                4 => take!(4, 2),
++                                6 => take!(6, 2),
++                                8 => take!(8, 1),
++                                12 => take!(12, 1),
++                                _ => rows::<16, 1, 1, Q4>(x, first, part, from, to, out, a),
++                            }
++                        }
++                        p += taken;
+                     }
+                 }
+-                let x = Inputs {
+-                    q,
+-                    stride,
+-                    scales,
+-                    blocks,
+-                    starts,
+-                    n,
+-                };
+-                let spare = s.acc.reserve(n * NR * 4).cast::<f32>();
+-                for p in 0..outputs.div_ceil(NR) {
+-                    let panel = data.as_ptr().add(p * size);
+-                    let outs = (outputs - p * NR).min(NR);
+-                    let to = y.as_mut_ptr().add(p * NR);
+-                    let (out, out_stride) = if outs == NR { (to, outputs) } else { (spare, NR) };
+-                    let mut b = [0.0f32; NR];
+-                    if let Some(bias) = bias {
+-                        b[..outs].copy_from_slice(&bias[p * NR..][..outs]);
+-                    }
+-                    let mut from = 0;
+-                    while from < groups {
+-                        let here = step.min(groups - from);
+-                        let weights = panel.add(NR * 4 + from * group_size);
+-                        let next = weights.wrapping_add(here * group_size);
+-                        let calls = n.div_ceil($most_rows) * here;
+-                        let mut ahead = Ahead::new(
+-                            next,
+-                            step.min(groups) * group_size + NR * 4,
+-                            data.as_ptr_range().end,
+-                            calls,
+-                        );
+-                        let end = (from + here == groups).then_some((panel.cast::<f32>(), b.as_ptr()));
+-                        let (first, a) = (from == 0, &mut ahead);
+-                        let mut i = 0;
+-                        while i < n {
+-                            let out = out.add(i * out_stride);
+-                            macro_rules! take {
+-                                ($r:literal) => {{
+-                                    rows::<$r, Q4>(x, i, weights, from, here, out, out_stride, first, end, a);
+-                                    i += $r;
+-                                }};
+-                            }
+-                            match n - i {
+-                                8.. if $most_rows == 8 => take!(8),
+-                                4.. => take!(4),
+-                                3 => take!(3),
+-                                2 => take!(2),
+-                                _ => take!(1),
+-                            }
+-                        }
+-                        from += here;
+-                    }
+-                    if outs < NR {
+-                        for i in 0..n {
+-                            std::ptr::copy_nonoverlapping(spare.add(i * NR), to.add(i * outputs), outs);
+-                        }
+-                    }
++                let whole = outputs / NR * NR;
++                for i in 0..n {
++                    let to = y.as_mut_ptr().add(i * outputs + whole);
++                    std::ptr::copy_nonoverlapping(spare.add(i * NR), to, outputs - whole);
+                 }
+             }
+         }
+@@ -374,14 +684,18 @@ macro_rules! memory_operations {
+ }
+ 
+ mod wide {
++    use super::avx512::quantize_row;
+     use super::*;
+ 
+     type Ints = __m512i;
++    type Floats = __m512;
+     const LANES: usize = 16;
++    const ROWS: usize = 16;
+ 
+-    operations! { "avx2,fma,avx512f,avx512bw,avx512vnni";
+-        zero_f32() -> __m512 = _mm512_setzero_ps();
+-        set_f32(v: f32) -> __m512 = _mm512_set1_ps(v);
++    operations! { "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl,avx512vnni";
++        zero() -> Ints = _mm512_setzero_si512();
++        zero_f32() -> Floats = _mm512_setzero_ps();
++        set_f32(v: f32) -> Floats = _mm512_set1_ps(v);
+         set_i32(v: i32) -> Ints = _mm512_set1_epi32(v);
+         low_halves() -> Ints = _mm512_set1_epi8(15);
+         and(a: Ints, b: Ints) -> Ints = _mm512_and_si512(a, b);
+@@ -389,27 +703,32 @@ mod wide {
+         add(a: Ints, b: Ints) -> Ints = _mm512_add_epi32(a, b);
+         multiply(a: Ints, b: Ints) -> Ints = _mm512_mullo_epi32(a, b);
+         add_products(sum: Ints, unsigned: Ints, signed: Ints) -> Ints = _mm512_dpbusd_epi32(sum, unsigned, signed);
+-        to_f32(a: Ints) -> __m512 = _mm512_cvtepi32_ps(a);
+-        multiply_add(a: __m512, b: __m512, c: __m512) -> __m512 = _mm512_fmadd_ps(a, b, c);
++        to_f32(a: Ints) -> Floats = _mm512_cvtepi32_ps(a);
++        multiply_f32(a: Floats, b: Floats) -> Floats = _mm512_mul_ps(a, b);
++        multiply_add(a: Floats, b: Floats, c: Floats) -> Floats = _mm512_fmadd_ps(a, b, c);
+     }
+-    memory_operations! { "avx2,fma,avx512f,avx512bw,avx512vnni";
++    memory_operations! { "avx2,fma,avx512f,avx512bw,avx512dq,avx512vl,avx512vnni";
+         load(p: *const u8) -> Ints = _mm512_loadu_si512(p.cast());
+         load_i16(p: *const i16) -> Ints = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.cast()));
+-        load_f32(p: *const f32) -> __m512 = _mm512_loadu_ps(p);
+-        store_f32(p: *mut f32, v: __m512) = _mm512_storeu_ps(p, v);
++        load_f32(p: *const f32) -> Floats = _mm512_loadu_ps(p);
++        store_f32(p: *mut f32, v: Floats) = _mm512_storeu_ps(p, v);
+     }
+-    product!("avx2,fma,avx512f,avx512bw,avx512vnni", 8);
++    product!("avx2,fma,avx512f,avx512bw,avx512dq,avx512vl,avx512vnni");
+ }
+ 
+ mod narrow {
++    use super::avx2::quantize_row;
+     use super::*;
+ 
+     type Ints = __m256i;
++    type Floats = __m256;
+     const LANES: usize = 8;
++    const ROWS: usize = 12;
+ 
+     operations! { "avx2,fma,avxvnni";
+-        zero_f32() -> __m256 = _mm256_setzero_ps();
+-        set_f32(v: f32) -> __m256 = _mm256_set1_ps(v);
++        zero() -> Ints = _mm256_setzero_si256();
++        zero_f32() -> Floats = _mm256_setzero_ps();
++        set_f32(v: f32) -> Floats = _mm256_set1_ps(v);
+         set_i32(v: i32) -> Ints = _mm256_set1_epi32(v);
+         low_halves() -> Ints = _mm256_set1_epi8(15);
+         and(a: Ints, b: Ints) -> Ints = _mm256_and_si256(a, b);
+@@ -417,14 +736,15 @@ mod narrow {
+         add(a: Ints, b: Ints) -> Ints = _mm256_add_epi32(a, b);
+         multiply(a: Ints, b: Ints) -> Ints = _mm256_mullo_epi32(a, b);
+         add_products(sum: Ints, unsigned: Ints, signed: Ints) -> Ints = _mm256_dpbusd_avx_epi32(sum, unsigned, signed);
+-        to_f32(a: Ints) -> __m256 = _mm256_cvtepi32_ps(a);
+-        multiply_add(a: __m256, b: __m256, c: __m256) -> __m256 = _mm256_fmadd_ps(a, b, c);
++        to_f32(a: Ints) -> Floats = _mm256_cvtepi32_ps(a);
++        multiply_f32(a: Floats, b: Floats) -> Floats = _mm256_mul_ps(a, b);
++        multiply_add(a: Floats, b: Floats, c: Floats) -> Floats = _mm256_fmadd_ps(a, b, c);
+     }
+     memory_operations! { "avx2,fma,avxvnni";
+         load(p: *const u8) -> Ints = _mm256_loadu_si256(p.cast());
+         load_i16(p: *const i16) -> Ints = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.cast()));
+-        load_f32(p: *const f32) -> __m256 = _mm256_loadu_ps(p);
+-        store_f32(p: *mut f32, v: __m256) = _mm256_storeu_ps(p, v);
++        load_f32(p: *const f32) -> Floats = _mm256_loadu_ps(p);
++        store_f32(p: *mut f32, v: Floats) = _mm256_storeu_ps(p, v);
+     }
+-    product!("avx2,fma,avxvnni", 4);
++    product!("avx2,fma,avxvnni");
+ }
+diff --git i/src/pack.rs w/src/pack.rs
+index 8c697b5..6c5a33a 100644
+--- i/src/pack.rs
++++ w/src/pack.rs
+@@ -45,8 +45,8 @@ impl ModelFile {
+         let index = bytes.get(16..end).ok_or("the file is cut short")?;
+         let index: Value = serde_json::from_slice(index)?;
+         let portable = index["layout"] == "portable";
+-        if !portable && index["layout"] != Packed::layout() {
+-            let made = index["layout"].as_str().unwrap_or("unknown");
++        let made = index["layout"].as_str().unwrap_or("unknown");
++        if !portable && !kernels::best_for(made) {
+             let want = Packed::layout();
+             return Err(format!("this file is laid out for {made}, but this CPU needs {want}. Pack it again").into());
+         }
+diff --git i/src/worker.rs w/src/worker.rs
+index 669ddaa..523c777 100644
+--- i/src/worker.rs
++++ w/src/worker.rs
+@@ -41,7 +41,7 @@ pub const PARTS: [Part; 12] = [
+ pub struct Worker {
+     pub scratch: Scratch,
+     /// Working space that grows to the largest block and stays.
+-    pub space: Vec<f32>,
++    pub space: Space,
+     pub profile: Option<Profile>,
+     pub trace: Option<Trace>,
+     /// Rows that went through the feed-forward when frames share them, and rows there were.
+@@ -166,6 +166,26 @@ pub fn blocks(range: Range<usize>, size: usize) -> impl Iterator<Item = Range<us
+         .map(move |start| start..(start + size).min(range.end))
+ }
+ 
++/// Working space that starts on a 64-byte boundary, so that rows of whole vectors never straddle two cache lines.
++#[derive(Default)]
++pub struct Space {
++    values: Vec<f32>,
++    start: usize,
++}
++
++impl Space {
++    /// The first `size` values. What was in them counts for nothing.
++    pub fn room(&mut self, size: usize) -> &mut [f32] {
++        if self.values.len() < self.start + size {
++            // The old memory goes first.
++            self.values = Vec::new();
++            self.values = vec![0.; size + 15];
++            self.start = self.values.as_ptr().align_offset(64).min(15);
++        }
++        &mut self.values[self.start..][..size]
++    }
++}
++
+ /// The first `size` values of `space`, which grows if it has to.
+ pub fn room(space: &mut Vec<f32>, size: usize) -> &mut [f32] {
+     if space.len() < size {

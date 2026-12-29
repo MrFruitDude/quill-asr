@@ -1,0 +1,65 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [
+  "tests",
+  "tokens",
+  "speed",
+  "kernels"
+ ],
+ "copies": 6,
+ "rounds": 14,
+ "kernel_filter": "Q4 768->4608 n=6,Q4 768->4608 n=12,Q4 768->4608 n=32,Q4 768->4608 n=128,Q4 2304->768 n=32,Q4 768->768 n=32",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {
+    "QUILL_KERNELS": "avx512-amx",
+    "QUILL_TRY_AMX_EARLY": "1",
+    "QUILL_TRY_AMX_BLOCKS": "3"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_KERNELS": "avx512-amx",
+    "QUILL_TRY_AMX_EARLY": "1",
+    "QUILL_TRY_AMX_BLOCKS": "6"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v3",
+   "env": {
+    "QUILL_KERNELS": "avx512-amx",
+    "QUILL_TRY_AMX_EARLY": "1",
+    "QUILL_TRY_AMX_BLOCKS": "2"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v4",
+   "env": {
+    "QUILL_KERNELS": "avx512-amx",
+    "QUILL_TRY_AMX_EARLY": "0",
+    "QUILL_TRY_AMX_BLOCKS": "3"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v5",
+   "env": {
+    "QUILL_KERNELS": "avx512-amx",
+    "QUILL_TRY_AMX_EARLY": "0",
+    "QUILL_TRY_AMX_BLOCKS": "6"
+   },
+   "patch": "p1.patch"
+  }
+ ]
+}
