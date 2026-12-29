@@ -195,10 +195,10 @@ impl Choice {
         }
     }
 
-    /// Rows that a tile of `m` takes up in the quantized inputs: whole pairs for the matrix product. A row on its own has its
-    /// inputs twice there, see [`double`].
+    /// Rows that a tile of `m` takes up in the quantized inputs: whole pairs for the matrix product, but a row on its own
+    /// goes through `sdot` and has no partner.
     fn slots(self, m: usize) -> usize {
-        if self.kind == Kind::Matrix {
+        if self.kind == Kind::Matrix && m > 1 {
             m.next_multiple_of(2)
         } else {
             m
@@ -434,28 +434,25 @@ fn matmul_as(
         while row < batch {
             let m = choice.next_tile(batch - row);
             let slots = choice.slots(m);
-            let together = if m == 1 { 1 } else { slots };
             for r in 0..m {
                 let x = &x[(done + row + r) * cols..][..cols];
-                let scales = &mut scales[slot * blocks..][..together * blocks];
-                let offsets = &mut offsets[slot * blocks..][..together * blocks];
+                let scales = &mut scales[slot * blocks..][..slots * blocks];
+                let offsets = &mut offsets[slot * blocks..][..slots * blocks];
                 quantize(
                     x,
-                    &mut q[slot * width..][..together * width],
+                    &mut q[slot * width..][..slots * width],
                     scales,
                     offsets,
-                    together,
+                    slots,
                     r,
                     step == 8 && m > 1,
                 );
             }
-            if slots > m && m == 1 {
-                double(&mut q[slot * width..][..2 * width]);
-            }
             (row, slot) = (row + m, slot + slots);
         }
 
-        let by_pairs = four && choice.kind == Kind::Matrix;
+        // Not for a row on its own: what this prepares for every panel would cost it a fifth of its time.
+        let by_pairs = four && choice.kind == Kind::Matrix && batch > 1;
         if by_pairs {
             buffers.pairs.start(offsets, shape);
         }
@@ -500,15 +497,6 @@ fn matmul_as(
             }
         }
         done += batch;
-    }
-}
-
-/// Writes every 8 inputs of the first half of `q` twice, for [`matrix_row`]. Loading and doubling them there would take a vector
-/// instruction for every step of every panel.
-fn double(q: &mut [i8]) {
-    for i in (0..q.len() / 16).rev() {
-        let eight: [i8; 8] = *q[i * 8..].first_chunk().expect("inside the first half");
-        q[i * 16..][..16].copy_from_slice([eight; 2].as_flattened());
     }
 }
 
@@ -1135,7 +1123,7 @@ unsafe fn pair_tile<const P: usize, const FIRST: bool>(
 }
 
 /// One row times one panel in steps of 8 inputs. The matrix product would waste half its work on a second row, so this uses
-/// `sdot`, which leaves two sums per output to add up. Even and odd steps have sums of their own, or each would wait for the last.
+/// `sdot`, which leaves two sums per output to add up.
 #[target_feature(enable = "neon,dotprod,i8mm")]
 unsafe fn matrix_row<const FOUR: bool>(args: Args, out: &mut [f32; PANEL]) {
     let Args {
@@ -1147,7 +1135,7 @@ unsafe fn matrix_row<const FOUR: bool>(args: Args, out: &mut [f32; PANEL]) {
         group_steps,
         offset,
     } = args;
-    // SAFETY: as above, with one row that has every 8 inputs twice, see `double`.
+    // SAFETY: as above, with one row whose inputs lie in their own order.
     unsafe {
         let base = [vld1q_f32(panel.cast()), vld1q_f32(panel.cast::<f32>().add(4))];
         panel = panel.add(32);
@@ -1159,23 +1147,15 @@ unsafe fn matrix_row<const FOUR: bool>(args: Args, out: &mut [f32; PANEL]) {
             while step < block_end {
                 let here = group_steps.min(block_end - step);
                 let sw = next_scales(&mut panel);
-                let mut sums = [[vdupq_n_s32(0); 4]; 2];
-                let mut add = |sum: &mut [int32x4_t; 4]| {
-                    let xs = vld1q_s8(x);
-                    x = x.add(16);
+                let mut sum = [vdupq_n_s32(0); 4];
+                for _ in 0..here {
+                    let xs = vreinterpretq_s8_s64(vld1q_dup_s64(x.cast()));
+                    x = x.add(8);
                     let w = next_pairs::<FOUR>(&mut panel);
                     for o in 0..4 {
                         sum[o] = vdotq_s32(sum[o], w[o], xs);
                     }
-                };
-                for _ in 0..here / 2 {
-                    add(&mut sums[0]);
-                    add(&mut sums[1]);
                 }
-                if here % 2 > 0 {
-                    add(&mut sums[0]);
-                }
-                let sum: [int32x4_t; 4] = std::array::from_fn(|o| vaddq_s32(sums[0][o], sums[1][o]));
                 let mut sum = [vpaddq_s32(sum[0], sum[1]), vpaddq_s32(sum[2], sum[3])];
                 if FOUR {
                     sum = split_halves(sum[0], sum[1], vdupq_n_s32(*x_offsets));
