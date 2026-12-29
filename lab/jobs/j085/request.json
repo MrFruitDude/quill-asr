@@ -1,0 +1,74 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [
+  "speed"
+ ],
+ "copies": 5,
+ "rounds": 16,
+ "base": "v1",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {
+    "QUILL_KERNELS": "avx2"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v3",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni",
+    "QUILL_TRY_FAR": "16384"
+   },
+   "patch": "p2.patch"
+  },
+  {
+   "name": "v4",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni",
+    "QUILL_TRY_FAR": "65536"
+   },
+   "patch": "p2.patch"
+  },
+  {
+   "name": "v5",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni",
+    "QUILL_TRY_BURST": "1",
+    "QUILL_TRY_FAR": "8512"
+   },
+   "patch": "p2.patch"
+  },
+  {
+   "name": "v6",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni",
+    "QUILL_TRY_BURST": "1",
+    "QUILL_TRY_FAR": "17024"
+   },
+   "patch": "p2.patch"
+  },
+  {
+   "name": "v7",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni",
+    "QUILL_TRY_BURST": "1",
+    "QUILL_TRY_FAR": "34048"
+   },
+   "patch": "p2.patch"
+  }
+ ]
+}
