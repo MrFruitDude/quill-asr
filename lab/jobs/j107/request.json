@@ -1,0 +1,33 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [
+  "tests",
+  "lint",
+  "tokens",
+  "live"
+ ],
+ "copies": 1,
+ "base": "v1",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {
+    "QUILL_KERNELS": "avx2"
+   },
+   "patch": "p1.patch"
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_KERNELS": "avx2"
+   },
+   "patch": "p2.patch"
+  }
+ ]
+}
