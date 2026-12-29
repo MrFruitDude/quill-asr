@@ -30,7 +30,9 @@ use std::arch::x86_64::*;
 /// Names the packing of both backends.
 const LAYOUT: &str = "vnni-4";
 
-pub static AVX512: Backend = Backend {
+pub static AVX512: Backend = WIDE;
+
+const WIDE: Backend = Backend {
     name: "avx512-vnni",
     layout: LAYOUT,
     byte_len,
@@ -47,6 +49,26 @@ pub static AVX512: Backend = Backend {
     joins: |_, _| false,
     feed_forward: None,
     ..avx512::TABLE
+};
+
+/// The same with tiles for 4-bit weights and many rows.
+pub static AMX: Backend = Backend {
+    name: "avx512-amx",
+    matmul: |w, x, n, bias, y, s| {
+        let few = n % 16;
+        let many = if few < amx::LEAST_ROWS { n - few } else { n };
+        if w.format() != Format::Q4 || many == 0 {
+            return (WIDE.matmul)(w, x, n, bias, y, s);
+        }
+        let (x, last_x) = x.split_at(many * w.cols());
+        let (y, last_y) = y.split_at_mut(many * w.rows());
+        // SAFETY: this backend is only handed out when `amx::supported()` is true; `kernels::matmul` checked all sizes.
+        unsafe { amx::matmul(w, x, many, bias, y, s) };
+        if many < n {
+            (WIDE.matmul)(w, last_x, n - many, bias, last_y, s);
+        }
+    },
+    ..WIDE
 };
 
 pub static AVX: Backend = Backend {
@@ -86,6 +108,18 @@ pub fn avx512_is_faster() -> bool {
     avx512_supported() && measured(vendor(), version)
 }
 
+/// Whether tiles are faster still. The whole program was measured on Granite Rapids servers only.
+pub fn amx_is_faster() -> bool {
+    // SAFETY: as above.
+    #[allow(unused_unsafe)]
+    let version = unsafe { __cpuid(1).eax };
+    amx::supported() && avx512_is_faster() && model_of(version) == 0xad
+}
+
+fn model_of(version: u32) -> u32 {
+    (version >> 4 & 15) | (version >> 12 & 0xf0)
+}
+
 /// Twelve letters that name the maker of the CPU.
 fn vendor() -> [u8; 12] {
     // SAFETY: as above.
@@ -98,7 +132,7 @@ fn vendor() -> [u8; 12] {
 /// The CPUs that were measured, by what `cpuid` says about them.
 fn measured(vendor: [u8; 12], version: u32) -> bool {
     let family = (version >> 8 & 15) + (version >> 20 & 255);
-    let model = (version >> 4 & 15) | (version >> 12 & 0xf0);
+    let model = model_of(version);
     match &vendor {
         // Servers with Zen 4 and with Zen 5. Desktops and laptops have other models, and some have narrower units.
         b"AuthenticAMD" => matches!((family, model), (0x19, 0x10..=0x1f) | (0x1a, 0..=0x0f)),
@@ -114,7 +148,7 @@ fn measured(vendor: [u8; 12], version: u32) -> bool {
 // ---------------------------------------------------------------------------------------------------------------------------
 
 /// Outputs per panel.
-const NR: usize = 32;
+pub(super) const NR: usize = 32;
 
 /// Bytes of the `base` values, with which a panel starts.
 pub(super) const BASE_BYTES: usize = NR * 4;

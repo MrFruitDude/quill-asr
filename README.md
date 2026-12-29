@@ -2,7 +2,7 @@
 
 Speech to text on a plain CPU, written in Rust. Quill runs the open model [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (456M parameters, 14 languages) with little processor time and memory, for finished recordings and for live calls.
 
-No GPU, Python, BLAS or ONNX Runtime is needed to run it. The inner loops are Rust and a little assembly for AVX2 (Intel, AMD) and NEON (ARM, Apple).
+No GPU, Python, BLAS or ONNX Runtime is needed to run it. The inner loops are Rust and a little assembly for AVX2, AVX-512 with VNNI and AMX (Intel, AMD) and NEON (ARM, Apple). The program takes the fastest set that was measured on the CPU it finds.
 
 **Early work.** Finished recordings and live calls work. It is tested on Linux (x86-64 and ARM) and on macOS with Apple silicon, not on Windows. There is no release and no ready-made 4-bit weights file. Options and file formats can still change.
 

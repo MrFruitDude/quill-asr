@@ -965,6 +965,7 @@ fn show_what_this_cpu_can_run() {
             ("avx512f", is_x86_feature_detected!("avx512f")),
             ("avx512bw", is_x86_feature_detected!("avx512bw")),
             ("avx512vnni", is_x86_feature_detected!("avx512vnni")),
+            ("amx, and allowed", amx::supported()),
         ];
         for (name, found) in features {
             text += &format!("  {name}: {}\n", if found { "yes" } else { "no" });
@@ -978,7 +979,9 @@ fn show_what_this_cpu_can_run() {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn the_default_is_one_that_was_measured() {
-    let want = if vnni::avx512_is_faster() {
+    let want = if vnni::amx_is_faster() {
+        "avx512-amx"
+    } else if vnni::avx512_is_faster() {
         "avx512-vnni"
     } else {
         "avx2"
