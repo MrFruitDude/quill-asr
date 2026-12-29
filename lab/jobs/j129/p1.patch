@@ -1,0 +1,1722 @@
+diff --git a/README.md b/README.md
+index 3b1f009..fe9683a 100644
+--- a/README.md
++++ b/README.md
+@@ -76,8 +76,7 @@ Useful options:
+ | `--language en` | one of `ar de el en es fr it ja ko nl pl pt vi zh`, or `auto` |
+ | `--clean` | leaves out hesitations and repetitions |
+ | `--threads 4` | faster, at the price of more processor time in total |
+-| `--small` | Linux: a quarter of the resident memory. Weights that have done their part of a recording leave the process. The system can take them away under pressure anyway |
+-| `--together 1` | long recordings: less memory, more processor time |
++| `--memory 64` | runs in about 64 MiB, weights included, with the same words. They are read from the disk again for every recording. With less than it takes to hold the decoder, a part is read again for every word |
+ | `--json`, `--profile` | details per recording, processor time per part |
+ | `--live` | plays recordings as live calls. Without recordings it serves calls over standard input and output, see [src/serve.rs](src/serve.rs) |
+ 
+diff --git a/src/decoder.rs b/src/decoder.rs
+index 2483b9f..8c5d68a 100644
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -3,6 +3,7 @@ use crate::Result;
+ use crate::config::Stack;
+ use crate::encoder::{FeedForward, Rotary};
+ use crate::kernels::{self, Bytes, Packed};
++use crate::shelf::{READING, Shelf, product};
+ use crate::weights::Source;
+ use crate::worker::{Part, Worker, blocks, room, share};
+ 
+@@ -73,6 +74,16 @@ impl Cache {
+         self.farthest
+     }
+ 
++    /// Bytes for the keys and values of that many tokens.
++    pub fn bytes(tokens: usize, size: &Stack) -> usize {
++        4 * 2 * size.layers * size.kv_heads * size.head * tokens
++    }
++
++    /// Bytes for the tokens so far, and for some more.
++    pub fn memory(&self) -> usize {
++        4 * (self.keys.len() + self.values.len())
++    }
++
+     /// Forgets the text.
+     pub fn clear(&mut self) {
+         (self.length, self.farthest) = (0, 0);
+@@ -143,6 +154,35 @@ impl Decoder {
+         self.layers.len() * self.size.heads * kernels::kept_len(t, self.size.head)
+     }
+ 
++    /// What a step reads from memory: everything but the matrices that [`Decoder::begin`] needs.
++    pub fn weights(&self) -> usize {
++        let of = |l: &Layer| {
++            let small = [&l.self_in, &l.self_out, &l.cross_q, &l.cross_out];
++            let all = small.into_iter().chain(l.ffn.weights());
++            all.map(|w| w.bytes().len()).sum::<usize>()
++        };
++        self.layers.iter().map(of).sum::<usize>() + self.output.bytes().len()
++    }
++
++    /// Leaves as much on the disk that a step needs at most `room` bytes for weights, if that is possible.
++    pub fn fit(&self, room: usize, shelf: &mut Shelf) {
++        for layer in &self.layers {
++            layer.memory.bytes().release();
++        }
++        let missing = match self.weights().saturating_sub(room) {
++            0 => 0,
++            missing => missing + READING,
++        };
++        let by_use: Vec<&Packed> = self
++            .layers
++            .iter()
++            .flat_map(|l| l.ffn.weights())
++            .chain([&self.output])
++            .collect();
++        let first: Vec<&Packed> = by_use.iter().rev().copied().collect();
++        shelf.leave(&first, &by_use, missing);
++    }
++
+     /// Starts a clip: prepares the keys and values of its encoder frames once for all tokens. `memory` gets them for every
+     /// layer and head.
+     pub fn begin(&self, encoded: &[f32], memory: &mut [f32], workers: &mut [Worker]) {
+@@ -189,13 +229,16 @@ impl Decoder {
+     ///
+     /// A step is limited by reading the weights from memory. Several sequences in one step read them once, and as no row of a
+     /// product depends on the other rows, each gets the same scores as alone.
+-    pub fn step(&self, sequences: &mut [Sequence], logits: &mut [f32], w: &mut Worker) {
++    pub fn step(&self, sequences: &mut [Sequence], logits: &mut [f32], w: &mut Worker, mut shelf: Option<&mut Shelf>) {
+         let (size, n) = (&self.size, sequences.iter().map(|s| s.tokens.len()).sum::<usize>());
+         let width = size.width;
+         let mut x = vec![0.; n * width];
+         let tokens = sequences.iter().flat_map(|s| s.tokens);
+         for (&token, x) in tokens.zip(x.chunks_exact_mut(width)) {
+-            self.output.row(token as usize, x);
++            match &mut shelf {
++                Some(shelf) => shelf.row(&self.output, token as usize, x),
++                None => self.output.row(token as usize, x),
++            }
+         }
+         for s in sequences.iter_mut() {
+             s.cache.reserve(s.cache.length + s.tokens.len(), size);
+@@ -206,7 +249,8 @@ impl Decoder {
+             w.lap(Part::DecoderSelf);
+             self.listen(layer, i, &mut x, sequences, w);
+             w.lap(Part::DecoderCross);
+-            layer.ffn.add(&mut x, self.eps, &mut w.space, &mut w.scratch);
++            let from = shelf.as_deref_mut();
++            layer.ffn.add(&mut x, self.eps, &mut w.space, &mut w.scratch, from);
+             w.lap(Part::DecoderFeedForward);
+             if let Some(trace) = &mut w.trace {
+                 trace.put(&format!("dec.layer{i}.out"), width, sequences[0].cache.length, &x);
+@@ -225,7 +269,7 @@ impl Decoder {
+             s.cache.length += s.tokens.len() - s.guesses;
+         }
+         kernels::rms_norm(last, self.norm.as_f32(), self.eps, h);
+-        kernels::matmul(&self.output, h, count, None, logits, &mut w.scratch);
++        product(&self.output, h, count, None, logits, &mut w.scratch, shelf);
+         w.lap(Part::DecoderOutput);
+         if let Some(trace) = &mut w.trace {
+             trace.put("dec.logits", self.vocab, sequences[0].cache.length - 1, logits);
+diff --git a/src/encoder.rs b/src/encoder.rs
+index 45de0ea..971a123 100644
+--- a/src/encoder.rs
++++ b/src/encoder.rs
+@@ -14,6 +14,7 @@
+ use crate::Result;
+ use crate::config::{Config, SUBSAMPLING, Stack, TAPS};
+ use crate::kernels::{self, Bytes, Packed, Scratch};
++use crate::shelf::{Shelf, product};
+ use crate::weights::{Linear, Source};
+ use crate::worker::{Part, Worker, blocks, room, share};
+ use std::ops::Range;
+@@ -29,8 +30,6 @@ pub struct Encoder {
+     subsampling: Subsampling,
+     layers: Vec<Layer>,
+     norm: Bytes,
+-    /// Give the weights of every layer back to the system once it has run.
+-    pub small: bool,
+ }
+ 
+ struct Layer {
+@@ -48,6 +47,16 @@ struct Layer {
+     conv_out: Linear,
+ }
+ 
++/// A layer for use right now: the one in the mapped file, or a copy that was read for the moment.
++enum Ready<'a> {
++    Here(&'a Layer),
++    Copy(Box<Layer>, Bytes),
++}
++
++/// Layers from the disk that exist at once: a block of frames goes through the end of one and the start of the next, and
++/// meanwhile a third one is read.
++const LAYERS: usize = 3;
++
+ pub struct FeedForward {
+     norm: Bytes,
+     /// Gate and up in one matrix.
+@@ -68,6 +77,19 @@ impl Linear {
+         let bias = self.bias.as_ref().map(Bytes::as_f32);
+         kernels::matmul(&self.weight, x, x.len() / self.weight.cols(), bias, y, scratch);
+     }
++
++    /// The same with weights that may have been left on the disk.
++    fn run_from(&self, x: &[f32], y: &mut [f32], scratch: &mut Scratch, shelf: Option<&mut Shelf>) {
++        let bias = self.bias.as_ref().map(Bytes::as_f32);
++        product(&self.weight, x, x.len() / self.weight.cols(), bias, y, scratch, shelf);
++    }
++
++    fn over(&self, from: &Bytes, copy: &Bytes) -> Linear {
++        Linear {
++            weight: self.weight.over(from, copy),
++            bias: self.bias.as_ref().map(|b| b.over(from, copy)),
++        }
++    }
+ }
+ 
+ impl FeedForward {
+@@ -84,12 +106,20 @@ impl FeedForward {
+     }
+ 
+     /// x += out(silu(gate) * up)
+-    pub fn add(&self, x: &mut [f32], eps: f32, space: &mut Vec<f32>, scratch: &mut Scratch) {
++    pub fn add(
++        &self,
++        x: &mut [f32],
++        eps: f32,
++        space: &mut Vec<f32>,
++        scratch: &mut Scratch,
++        mut shelf: Option<&mut Shelf>,
++    ) {
+         let (width, inner) = (self.output.weight.rows(), self.output.weight.cols());
+         let n = x.len() / width;
+         let both = [&self.input, &self.output];
+         let weights = both.map(|m| &m.weight);
+-        let joined = kernels::joins(weights, n);
++        let here = shelf.as_ref().is_none_or(|s| weights.iter().all(|w| s.holds(w)));
++        let joined = here && kernels::joins(weights, n);
+         // All of it at once: growing later could lose `h`.
+         let space = room(space, n * (width + if joined { width } else { 3 * inner }));
+         let (h, space) = space.split_at_mut(n * width);
+@@ -100,12 +130,25 @@ impl FeedForward {
+             return kernels::add_scaled(x, space, 1.);
+         }
+         let (both, y) = space.split_at_mut(2 * n * inner);
+-        self.input.run(h, both, scratch);
++        self.input.run_from(h, both, scratch, shelf.as_deref_mut());
+         self.activate(both, y);
+-        self.output.run(y, h, scratch);
++        self.output.run_from(y, h, scratch, shelf);
+         kernels::add_scaled(x, h, 1.);
+     }
+ 
++    /// Both matrices, in the order in which they are used.
++    pub fn weights(&self) -> [&Packed; 2] {
++        [&self.input.weight, &self.output.weight]
++    }
++
++    fn over(&self, from: &Bytes, copy: &Bytes) -> FeedForward {
++        FeedForward {
++            norm: self.norm.over(from, copy),
++            input: self.input.over(from, copy),
++            output: self.output.over(from, copy),
++        }
++    }
++
+     /// silu(gate) * up
+     fn activate(&self, both: &[f32], y: &mut [f32]) {
+         let inner = self.output.weight.cols();
+@@ -402,7 +445,6 @@ impl Encoder {
+             subsampling: Subsampling::load(source, config)?,
+             layers: layers.collect::<Result<_>>()?,
+             norm: source.vector("enc.norm", size.width)?,
+-            small: false,
+             size,
+         })
+     }
+@@ -431,6 +473,8 @@ impl Encoder {
+     ///
+     /// With `share_least`, similar neighbours share their feed-forward ([`FeedForward::add_shared`]). Only for finished clips.
+     ///
++    /// With a `shelf`, the layers are read from the disk one after the other and forgotten again.
++    ///
+     /// Returns false if `stop` was set before the end. A step that makes frames final always runs to its end, because half a
+     /// step would leave the past half changed.
+     #[allow(clippy::too_many_arguments)]
+@@ -443,6 +487,7 @@ impl Encoder {
+         rotary: &mut Rotary,
+         space: &mut [f32],
+         workers: &mut [Worker],
++        mut shelf: Option<&mut Shelf>,
+         stop: &AtomicBool,
+     ) -> bool {
+         let width = self.size.width;
+@@ -463,6 +508,12 @@ impl Encoder {
+         // `q` holds the queries and then the result of the attention.
+         let [x, q, k, v] = std::array::from_fn(|_| parts.next().unwrap_or_default());
+ 
++        if let Some(shelf) = &mut shelf {
++            let order = self.layers[layers.clone()].iter().map(Layer::whole).collect();
++            shelf.start(order, false, LAYERS);
++        }
++        let mut now = self.layers[layers.start].ready(&mut shelf);
++
+         let mel = &rest[..count * self.subsampling.bands];
+         share(
+             workers,
+@@ -475,28 +526,28 @@ impl Encoder {
+                         self.subsampling.run(mel, b.start + skip..b.end + skip, x, worker);
+                     }
+                     if share_least.is_none() {
+-                        self.before(layers.start, b.start + start, x, [q, k, v], rotary, worker);
++                        self.before(layers.start, now.layer(), b.start + start, x, [q, k, v], rotary, worker);
+                     }
+                 }
+             },
+         );
+         // From here on that is the place for the input of the depthwise convolution.
+         let g = &mut rest[..t * width];
+-        if self.small && count > 0 {
++        if shelf.is_some() && count > 0 {
+             self.subsampling.release();
+         }
+         // Groups may reach across blocks, so all frames go through one step before any goes on.
+-        let ask = |i: usize, x: &mut [f32], [q, k, v]: [&mut [f32]; 3], workers: &mut [Worker]| {
++        let ask = |i: usize, layer: &Layer, x: &mut [f32], [q, k, v]: [&mut [f32]; 3], workers: &mut [Worker]| {
+             share(workers, t, width, [x, q, k, v], |worker, range, [x, q, k, v]| {
+                 for (b, [x, q, k, v]) in rows(range, width, [x, q, k, v]) {
+-                    self.ask(i, b.start + start, x, [q, k, v], rotary, worker);
++                    self.ask(i, layer, b.start + start, x, [q, k, v], rotary, worker);
+                 }
+             });
+         };
+         if let Some(least) = share_least {
+-            let layer = &self.layers[layers.start];
++            let layer = now.layer();
+             layer.ff1.add_shared(x, [&mut *k, &mut *v], least, self.eps, workers);
+-            ask(layers.start, &mut *x, [&mut *q, &mut *k, &mut *v], workers);
++            ask(layers.start, layer, &mut *x, [&mut *q, &mut *k, &mut *v], workers);
+         }
+         for i in layers.clone() {
+             let looking = past.as_ref().is_none_or(|(_, keep)| *keep == 0);
+@@ -517,10 +568,12 @@ impl Encoder {
+                 [&mut *x, &mut *q, &mut *g],
+                 |worker, range, [x, q, g]| {
+                     for (b, [x, q, g]) in rows(range, width, [x, q, g]) {
+-                        self.after(i, b, x, q, g, worker);
++                        self.after(i, now.layer(), b, x, q, g, worker);
+                     }
+                 },
+             );
++            let next = (i + 1 < layers.end).then(|| self.layers[i + 1].ready(&mut shelf));
++            let (layer, following) = (now.layer(), next.as_ref().map(Ready::layer));
+             let (g_all, before) = (
+                 &*g,
+                 past.as_ref().map(|(p, _)| p.layers[i - layers.start].conv.as_slice()),
+@@ -533,12 +586,12 @@ impl Encoder {
+                 |worker, range, [x, q, k, v]| {
+                     for (b, [x, q, k, v]) in rows(range, width, [x, q, k, v]) {
+                         if share_least.is_some() {
+-                            self.convolve(i, b, x, g_all, before, worker);
++                            self.convolve(i, layer, b, x, g_all, before, worker);
+                             continue;
+                         }
+-                        self.finish(i, b.clone(), x, g_all, before, worker);
+-                        if i + 1 < layers.end {
+-                            self.before(i + 1, b.start + start, x, [q, k, v], rotary, worker);
++                        self.finish(i, layer, b.clone(), x, g_all, before, worker);
++                        if let Some(following) = following {
++                            self.before(i + 1, following, b.start + start, x, [q, k, v], rotary, worker);
+                         } else if i + 1 == self.layers.len() {
+                             // The last norm, through the queries, which are free now.
+                             kernels::rms_norm(x, self.norm.as_f32(), self.eps, q);
+@@ -548,14 +601,12 @@ impl Encoder {
+                 },
+             );
+             if let Some(least) = share_least {
+-                self.layers[i]
+-                    .ff2
+-                    .add_shared(x, [&mut *k, &mut *v], least, self.eps, workers);
+-                if i + 1 < layers.end {
+-                    self.layers[i + 1]
++                layer.ff2.add_shared(x, [&mut *k, &mut *v], least, self.eps, workers);
++                if let Some(following) = following {
++                    following
+                         .ff1
+                         .add_shared(x, [&mut *k, &mut *v], least, self.eps, workers);
+-                    ask(i + 1, &mut *x, [&mut *q, &mut *k, &mut *v], workers);
++                    ask(i + 1, following, &mut *x, [&mut *q, &mut *k, &mut *v], workers);
+                 } else if i + 1 == self.layers.len() {
+                     kernels::rms_norm(x, self.norm.as_f32(), self.eps, q);
+                     x.copy_from_slice(q);
+@@ -564,10 +615,18 @@ impl Encoder {
+             if let Some((past, keep)) = &mut past {
+                 past.keep_conv(i, &g[..*keep * width]);
+             }
+-            if self.small {
+-                self.layers[i].release();
++            let done = match next {
++                Some(next) => std::mem::replace(&mut now, next),
++                None => break,
++            };
++            if let (Ready::Copy(layer, copy), Some(shelf)) = (done, &mut shelf) {
++                drop(layer);
++                shelf.back(copy);
+             }
+         }
++        if let Some(shelf) = shelf {
++            shelf.start(Vec::new(), false, 0);
++        }
+         if let Some((past, keep)) = &mut past {
+             past.frames += *keep;
+             past.held = (past.held + *keep).min(Past::MOST);
+@@ -579,15 +638,35 @@ impl Encoder {
+     }
+ 
+     /// `start` is the position of the first row of `x`.
+-    fn before(&self, i: usize, start: usize, x: &mut [f32], qkv: [&mut [f32]; 3], rotary: &Rotary, w: &mut Worker) {
+-        self.layers[i].ff1.add(x, self.eps, &mut w.space, &mut w.scratch);
++    #[allow(clippy::too_many_arguments)]
++    fn before(
++        &self,
++        i: usize,
++        layer: &Layer,
++        start: usize,
++        x: &mut [f32],
++        qkv: [&mut [f32]; 3],
++        rotary: &Rotary,
++        w: &mut Worker,
++    ) {
++        layer.ff1.add(x, self.eps, &mut w.space, &mut w.scratch, None);
+         w.lap(Part::FeedForward);
+-        self.ask(i, start, x, qkv, rotary, w);
++        self.ask(i, layer, start, x, qkv, rotary, w);
+     }
+ 
+     /// Queries, keys and values.
+-    fn ask(&self, i: usize, start: usize, x: &[f32], qkv: [&mut [f32]; 3], rotary: &Rotary, w: &mut Worker) {
+-        let (width, layer, eps) = (self.size.width, &self.layers[i], self.eps);
++    #[allow(clippy::too_many_arguments)]
++    fn ask(
++        &self,
++        i: usize,
++        layer: &Layer,
++        start: usize,
++        x: &[f32],
++        qkv: [&mut [f32]; 3],
++        rotary: &Rotary,
++        w: &mut Worker,
++    ) {
++        let (width, eps) = (self.size.width, self.eps);
+         if let Some(trace) = &mut w.trace {
+             trace.put(&format!("enc.{i}.after_ff1"), width, start, x);
+         }
+@@ -643,8 +722,9 @@ impl Encoder {
+         w.lap(Part::Attention);
+     }
+ 
+-    fn after(&self, i: usize, b: Range<usize>, x: &mut [f32], q: &[f32], g: &mut [f32], w: &mut Worker) {
+-        let (width, layer) = (self.size.width, &self.layers[i]);
++    #[allow(clippy::too_many_arguments)]
++    fn after(&self, i: usize, layer: &Layer, b: Range<usize>, x: &mut [f32], q: &[f32], g: &mut [f32], w: &mut Worker) {
++        let width = self.size.width;
+         let h = room(&mut w.space, x.len());
+         layer.att_out.run(q, h, &mut w.scratch);
+         kernels::add_scaled(x, h, 1.);
+@@ -664,9 +744,19 @@ impl Encoder {
+         }
+     }
+ 
+-    fn finish(&self, i: usize, b: Range<usize>, x: &mut [f32], g: &[f32], before: Option<&[f32]>, w: &mut Worker) {
+-        self.convolve(i, b.clone(), x, g, before, w);
+-        self.layers[i].ff2.add(x, self.eps, &mut w.space, &mut w.scratch);
++    #[allow(clippy::too_many_arguments)]
++    fn finish(
++        &self,
++        i: usize,
++        layer: &Layer,
++        b: Range<usize>,
++        x: &mut [f32],
++        g: &[f32],
++        before: Option<&[f32]>,
++        w: &mut Worker,
++    ) {
++        self.convolve(i, layer, b.clone(), x, g, before, w);
++        layer.ff2.add(x, self.eps, &mut w.space, &mut w.scratch, None);
+         w.lap(Part::FeedForward);
+         if let Some(trace) = &mut w.trace {
+             trace.put(&format!("enc.{i}.out"), self.size.width, b.start, x);
+@@ -674,8 +764,18 @@ impl Encoder {
+     }
+ 
+     /// `before` are the rows that came before `g`, if there were any.
+-    fn convolve(&self, i: usize, b: Range<usize>, x: &mut [f32], g: &[f32], before: Option<&[f32]>, w: &mut Worker) {
+-        let (width, layer) = (self.size.width, &self.layers[i]);
++    #[allow(clippy::too_many_arguments)]
++    fn convolve(
++        &self,
++        i: usize,
++        layer: &Layer,
++        b: Range<usize>,
++        x: &mut [f32],
++        g: &[f32],
++        before: Option<&[f32]>,
++        w: &mut Worker,
++    ) {
++        let width = self.size.width;
+         let space = room(&mut w.space, 2 * x.len() + width);
+         let (outside, space) = space.split_at_mut(width);
+         outside.fill(0.);
+@@ -723,12 +823,44 @@ impl Layer {
+         })
+     }
+ 
+-    /// Gives back the pages of all weights, which lie in the file in the order in which they are loaded above. Should another
+-    /// file have another order, pages that are still needed go too and simply come back.
+-    fn release(&self) {
++    /// All its weights in one piece, which lie in the file in the order in which they are loaded above.
++    fn whole(&self) -> Bytes {
+         let last = self.conv_out.bias.as_ref();
+-        if let Some(all) = last.and_then(|last| self.ff1.norm.reach(last)) {
+-            all.release();
++        let whole = last.and_then(|last| self.ff1.norm.reach(last));
++        whole.expect("a mapped file")
++    }
++
++    fn ready(&self, shelf: &mut Option<&mut Shelf>) -> Ready<'_> {
++        let Some(shelf) = shelf else { return Ready::Here(self) };
++        let copy = shelf.next();
++        Ready::Copy(Box::new(self.over(&self.whole(), &copy)), copy)
++    }
++
++    /// The same layer in `copy`, which holds what `from` holds.
++    fn over(&self, from: &Bytes, copy: &Bytes) -> Layer {
++        let bytes = |b: &Bytes| b.over(from, copy);
++        Layer {
++            ff1: self.ff1.over(from, copy),
++            ff2: self.ff2.over(from, copy),
++            att_norm: bytes(&self.att_norm),
++            att_in: self.att_in.over(from, copy),
++            q_norm: bytes(&self.q_norm),
++            k_norm: bytes(&self.k_norm),
++            att_out: self.att_out.over(from, copy),
++            conv_norm: bytes(&self.conv_norm),
++            conv_in: self.conv_in.over(from, copy),
++            depth: bytes(&self.depth),
++            depth_bias: bytes(&self.depth_bias),
++            conv_out: self.conv_out.over(from, copy),
++        }
++    }
++}
++
++impl Ready<'_> {
++    fn layer(&self) -> &Layer {
++        match self {
++            Ready::Here(layer) => layer,
++            Ready::Copy(layer, _) => layer,
+         }
+     }
+ }
+@@ -799,7 +931,8 @@ impl Subsampling {
+         })
+     }
+ 
+-    /// As [`Layer::release`].
++    /// Gives the pages of its weights back to the system. Should they lie in the file in another order than they are loaded in,
++    /// pages that are still needed go too and simply come back.
+     fn release(&self) {
+         let last = self.out.bias.as_ref();
+         if let Some(all) = last.and_then(|last| self.conv.weight.bytes().reach(last)) {
+@@ -958,11 +1091,32 @@ pub(crate) mod tests {
+         }
+ 
+         fn config_json(&self) -> String {
+-            String::new()
++            let stack = |s: &Stack| {
++                serde_json::json!({
++                    "num_hidden_layers": s.layers, "hidden_size": s.width, "intermediate_size": s.inner, "hidden_act": "silu",
++                    "num_attention_heads": s.heads, "num_key_value_heads": s.kv_heads, "head_dim": s.head,
++                    "rope_parameters": {"rope_type": "default", "rope_theta": s.theta},
++                })
++            };
++            let (mut encoder, mut decoder) = (stack(&self.0.encoder), stack(&self.0.decoder));
++            for (key, value) in [
++                ("subsampling_factor", SUBSAMPLING),
++                ("conv_kernel_size", TAPS),
++                ("subsampling_conv_kernel_size", 3),
++                ("subsampling_conv_stride", 2),
++                ("num_mel_bins", self.0.mels),
++                ("subsampling_conv_channels", self.0.sub_channels),
++            ] {
++                encoder[key] = value.into();
++            }
++            encoder["rms_norm_eps"] = self.0.eps.into();
++            decoder["vocab_size"] = self.0.vocab.into();
++            decoder["eos_token_id"] = self.0.end_token.into();
++            serde_json::json!({"encoder_config": encoder, "decoder_config": decoder}).to_string()
+         }
+ 
+         fn tokenizer(&self) -> Result<Tokenizer> {
+-            Err("none".into())
++            Ok(Tokenizer::new((0..self.0.vocab).map(|_| "a"), 5))
+         }
+ 
+         fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed> {
+@@ -1002,6 +1156,7 @@ pub(crate) mod tests {
+                 &mut rotary,
+                 &mut space,
+                 &mut workers,
++                None,
+                 &never,
+             );
+             out.extend_from_slice(&space[..keep * encoder.size.width]);
+@@ -1022,11 +1177,31 @@ pub(crate) mod tests {
+         let mut rotary = Rotary::new(&encoder.size);
+         let (mut space, input) = space_with(&encoder, &mel, 90);
+         let mut workers = [Worker::default()];
+-        assert!(encoder.run(input, 0..3, None, None, &mut rotary, &mut space, &mut workers, &never));
++        assert!(encoder.run(
++            input,
++            0..3,
++            None,
++            None,
++            &mut rotary,
++            &mut space,
++            &mut workers,
++            None,
++            &never
++        ));
+         let whole = space[..90 * 16].to_vec();
+         // Two parts of the layers, one after the other, are the same as all at once.
+         let (mut space, input) = space_with(&encoder, &mel, 90);
+-        assert!(encoder.run(input, 0..1, None, None, &mut rotary, &mut space, &mut workers, &never));
++        assert!(encoder.run(
++            input,
++            0..1,
++            None,
++            None,
++            &mut rotary,
++            &mut space,
++            &mut workers,
++            None,
++            &never
++        ));
+         assert!(encoder.run(
+             Input::Ready(90),
+             1..3,
+@@ -1035,6 +1210,7 @@ pub(crate) mod tests {
+             &mut rotary,
+             &mut space,
+             &mut workers,
++            None,
+             &never
+         ));
+         assert!(close(&space[..90 * 16], &whole, 0.));
+@@ -1081,14 +1257,22 @@ pub(crate) mod tests {
+                 .run(&mel[..heard * 8 * bands], first..heard, &mut x, &mut worker);
+             for (i, held) in held.iter_mut().enumerate() {
+                 let [mut q, mut k, mut v, mut g] = [0; 4].map(|_| vec![0.; n * d]);
+-                encoder.before(i, first, &mut x, [&mut q, &mut k, &mut v], &rotary, &mut worker);
++                encoder.before(
++                    i,
++                    &encoder.layers[i],
++                    first,
++                    &mut x,
++                    [&mut q, &mut k, &mut v],
++                    &rotary,
++                    &mut worker,
++                );
+                 let join = |old: &[f32], new: &[f32]| [old, new].concat();
+                 let (all_k, all_v) = (join(&held[0], &k), join(&held[1], &v));
+                 encoder.attend(i, &mut q, &all_k, &all_v, None, &mut worker);
+-                encoder.after(i, 0..n, &mut x, &q, &mut g, &mut worker);
++                encoder.after(i, &encoder.layers[i], 0..n, &mut x, &q, &mut g, &mut worker);
+                 let all_g = join(&held[2], &g);
+                 // The convolution over all rows, of which only the new ones are used.
+-                encoder.finish(i, first..heard, &mut x, &all_g, None, &mut worker);
++                encoder.finish(i, &encoder.layers[i], first..heard, &mut x, &all_g, None, &mut worker);
+                 for (held, new) in held.iter_mut().zip([&k, &v, &g]) {
+                     held.extend_from_slice(&new[..(last - first) * d]);
+                 }
+@@ -1139,7 +1323,17 @@ pub(crate) mod tests {
+             let (mut space, input) = space_with(&encoder, &mel, 90);
+             let mut workers: Vec<Worker> = (0..threads).map(|_| Worker::default()).collect();
+             let never = AtomicBool::new(false);
+-            assert!(encoder.run(input, 0..3, least, None, &mut rotary, &mut space, &mut workers, &never));
++            assert!(encoder.run(
++                input,
++                0..3,
++                least,
++                None,
++                &mut rotary,
++                &mut space,
++                &mut workers,
++                None,
++                &never
++            ));
+             space.truncate(90 * 16);
+             (space, workers[0].rows)
+         };
+diff --git a/src/kernels/bytes.rs b/src/kernels/bytes.rs
+index 543a324..acdd366 100644
+--- a/src/kernels/bytes.rs
++++ b/src/kernels/bytes.rs
+@@ -1,5 +1,6 @@
+ //! Bytes that several matrices can share, either in memory or in a memory-mapped file.
+ //! A mapped file is read in place: every process that uses it shares one copy.
++//! [`Disk`] reads parts of the same file past the system's cache, for a process that must not hold all of it.
+ use std::fs::File;
+ use std::ops::Range;
+ use std::sync::Arc;
+@@ -15,14 +16,16 @@ pub struct Bytes {
+ 
+ #[derive(Clone)]
+ enum Owner {
+-    Memory(Arc<Vec<Line>>),
++    Memory(Arc<Vec<Page>>),
+     File(Arc<memmap2::Mmap>),
+ }
+ 
+-/// One cache line, so that memory of our own is as well aligned as a mapped file.
++/// The unit of memory of our own: as well aligned as a mapped file, and so that a disk can write into it without a copy.
+ #[derive(Clone, Copy)]
+-#[repr(C, align(64))]
+-struct Line([u8; 64]);
++#[repr(C, align(4096))]
++pub struct Page([u8; PAGE]);
++
++const PAGE: usize = 4096;
+ 
+ /// For a program, not a library: from now on every block of 64 KB or more goes straight back to the system when it is freed.
+ /// The allocator of Linux (glibc) would raise that limit to the largest block it has seen, and keep the holes: 5 MB for a long
+@@ -40,16 +43,98 @@ pub fn return_large_blocks() {
+     }
+ }
+ 
++fn pages_as_bytes(pages: &[Page]) -> &[u8] {
++    // SAFETY: a page is 4096 plain bytes without padding, and the length covers exactly the slice.
++    unsafe { std::slice::from_raw_parts(pages.as_ptr().cast::<u8>(), size_of_val(pages)) }
++}
++
++fn pages_as_bytes_mut(pages: &mut [Page]) -> &mut [u8] {
++    // SAFETY: as above, and every bit pattern is a page.
++    unsafe { std::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<u8>(), size_of_val(pages)) }
++}
++
++/// A file that is mapped too, opened a second time to be read piece by piece. On Linux the pieces come straight from the disk and
++/// never enter the system's cache, where they would count as memory of this process and push out what is still needed.
++pub struct Disk {
++    file: File,
++    /// Take what is in memory already from there. Only a test wants something else.
++    pub in_place: bool,
++}
++
++impl Disk {
++    /// `file` once more, so it is the same one even if another has taken its name.
++    pub fn new(file: &File) -> std::io::Result<Disk> {
++        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
++        {
++            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
++            const O_DIRECT: i32 = if cfg!(target_arch = "x86_64") { 0x4000 } else { 0x10000 };
++            let path = format!("/proc/self/fd/{}", file.as_raw_fd());
++            let direct = File::options().read(true).custom_flags(O_DIRECT).open(path);
++            // Not every file system can do it.
++            if let Ok(direct) = direct {
++                return Ok(Disk {
++                    file: direct,
++                    in_place: true,
++                });
++            }
++        }
++        Ok(Disk {
++            file: file.try_clone()?,
++            in_place: true,
++        })
++    }
++
++    /// Puts the bytes `place` of the file into `buffer`, which is used again and again. Returns where in it they start.
++    #[cfg(unix)]
++    pub fn fill(&self, place: Range<usize>, buffer: &mut Vec<Page>) -> std::io::Result<usize> {
++        use std::io::{Error, ErrorKind};
++        use std::os::unix::fs::FileExt;
++        // The disk only knows whole pages.
++        let from = place.start / PAGE * PAGE;
++        let need = place.end - from;
++        let count = need.div_ceil(PAGE);
++        if buffer.len() < count {
++            // Not `resize`, which would hold the old and the new one for a moment.
++            *buffer = Vec::new();
++            buffer.reserve_exact(count);
++            buffer.resize(count, Page([0; PAGE]));
++        }
++        let bytes = &mut pages_as_bytes_mut(buffer)[..count * PAGE];
++        let mut got = 0;
++        while got < need {
++            match self.file.read_at(&mut bytes[got..], (from + got) as u64) {
++                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
++                Ok(n) => got += n,
++                Err(e) if e.kind() == ErrorKind::Interrupted => {}
++                Err(e) => return Err(Error::new(e.kind(), format!("the weights cannot be read: {e}"))),
++            }
++        }
++        Ok(place.start - from)
++    }
++
++    #[cfg(not(unix))]
++    pub fn fill(&self, _: Range<usize>, _: &mut Vec<Page>) -> std::io::Result<usize> {
++        Err(std::io::ErrorKind::Unsupported.into())
++    }
++
++    /// `part` of the mapped file for use right now, and the buffer if it was not needed. What is in memory already, because another
++    /// process holds it, is used in place, and so is everything if reading fails.
++    pub fn bring(&self, part: &Bytes, mut buffer: Vec<Page>) -> (Bytes, Option<Vec<Page>>) {
++        if self.in_place && part.cached() {
++            return (part.clone(), Some(buffer));
++        }
++        match self.fill(part.place(), &mut buffer) {
++            Ok(start) => (Bytes::from_pages(buffer, start..start + part.len()), None),
++            Err(_) => (part.clone(), Some(buffer)),
++        }
++    }
++}
++
+ impl Bytes {
+     pub fn map(file: &File) -> std::io::Result<Bytes> {
+         // SAFETY: the map is read-only. Changing or cutting the file while it is mapped would be undefined behaviour, so
+         // files are only ever replaced by renaming a finished one over them, which leaves the mapped one alone.
+         let map = unsafe { memmap2::Mmap::map(file)? };
+-        // A trial, off by default. A system that cannot do it says so, and nothing changes.
+-        #[cfg(target_os = "linux")]
+-        if std::env::var_os("QUILL_HUGE").is_some() {
+-            let _ = map.advise(memmap2::Advice::HugePage);
+-        }
+         Ok(Bytes {
+             range: 0..map.len(),
+             owner: Owner::File(Arc::new(map)),
+@@ -57,17 +142,64 @@ impl Bytes {
+     }
+ 
+     pub fn from_slice(bytes: &[u8]) -> Bytes {
+-        let lines = bytes
+-            .chunks(64)
++        let pages = bytes
++            .chunks(PAGE)
+             .map(|part| {
+-                let mut line = Line([0; 64]);
+-                line.0[..part.len()].copy_from_slice(part);
+-                line
++                let mut page = Page([0; PAGE]);
++                page.0[..part.len()].copy_from_slice(part);
++                page
+             })
+             .collect();
++        Bytes::from_pages(pages, 0..bytes.len())
++    }
++
++    fn from_pages(pages: Vec<Page>, range: Range<usize>) -> Bytes {
+         Bytes {
+-            owner: Owner::Memory(Arc::new(lines)),
+-            range: 0..bytes.len(),
++            owner: Owner::Memory(Arc::new(pages)),
++            range,
++        }
++    }
++
++    /// The memory itself, to be used again, if it is not a file and nobody else holds a part of it.
++    pub fn into_pages(self) -> Option<Vec<Page>> {
++        match self.owner {
++            Owner::Memory(pages) => Arc::try_unwrap(pages).ok(),
++            Owner::File(_) => None,
++        }
++    }
++
++    /// The same bytes in `copy`, which holds what `from` holds. These are a part of `from`.
++    pub fn over(&self, from: &Bytes, copy: &Bytes) -> Bytes {
++        let start = self.range.start - from.range.start;
++        copy.part(start..start + self.len()).expect("a part of the original")
++    }
++
++    /// Where they are in their file, or in their memory.
++    pub fn place(&self) -> Range<usize> {
++        self.range.clone()
++    }
++
++    /// Whether all of them are in memory right now, so that using them in place reads nothing from the disk. False if the
++    /// system does not say.
++    pub fn cached(&self) -> bool {
++        match &self.owner {
++            Owner::Memory(_) => true,
++            #[cfg(target_os = "linux")]
++            Owner::File(map) => {
++                unsafe extern "C" {
++                    fn mincore(start: *mut std::ffi::c_void, length: usize, pages: *mut u8) -> i32;
++                }
++                // Pages of the system can be larger than ours. Then too much is asked for, and the last answers stay 1.
++                let first = self.range.start / (64 << 10) * (64 << 10);
++                let length = self.range.end - first;
++                let mut pages = vec![1u8; length.div_ceil(PAGE)];
++                // SAFETY: the range lies inside the map, whose start is on a page and so is `first` with pages of up to 64 KB, and
++                // there is one byte for each page. Nothing but `pages` is written.
++                let failed = unsafe { mincore(map.as_ptr().add(first).cast_mut().cast(), length, pages.as_mut_ptr()) };
++                failed == 0 && pages.iter().all(|p| p & 1 == 1)
++            }
++            #[cfg(not(target_os = "linux"))]
++            Owner::File(_) => false,
+         }
+     }
+ 
+@@ -119,10 +251,7 @@ impl Bytes {
+ 
+     pub fn as_slice(&self) -> &[u8] {
+         let all = match &self.owner {
+-            // SAFETY: a line is 64 plain bytes without padding, and the length covers exactly the vector.
+-            Owner::Memory(lines) => unsafe {
+-                std::slice::from_raw_parts(lines.as_ptr().cast::<u8>(), lines.len() * 64)
+-            },
++            Owner::Memory(pages) => pages_as_bytes(pages),
+             Owner::File(map) => map,
+         };
+         &all[self.range.clone()]
+diff --git a/src/kernels/mod.rs b/src/kernels/mod.rs
+index 47f0170..8cc631b 100644
+--- a/src/kernels/mod.rs
++++ b/src/kernels/mod.rs
+@@ -28,7 +28,7 @@
+ mod bytes;
+ pub mod scalar;
+ 
+-pub use bytes::{Bytes, return_large_blocks};
++pub use bytes::{Bytes, Disk, Page, return_large_blocks};
+ 
+ #[cfg(target_arch = "x86_64")]
+ mod amx;
+@@ -58,6 +58,8 @@ use std::sync::OnceLock;
+ pub const X_BLOCK: usize = 128;
+ /// Keys and values can be prepared in parts of whole multiples of this many frames.
+ pub const PACK_FRAMES: usize = 16;
++/// Every backend but `scalar` stores this many rows of a matrix together, or a whole fraction of them, so a matrix can be cut there.
++pub const CUT_ROWS: usize = 96;
+ /// Largest `|sw|` for each quantized format.
+ pub const Q4_SW_MAX: i32 = 16384;
+ pub const Q8_SW_MAX: i32 = 2048;
+@@ -426,7 +428,7 @@ pub struct Packed {
+     backend: &'static Backend,
+     /// What AVX2 found out about each block of Q4 weights (24 outputs x 128 inputs) when it first used it.
+     #[cfg(target_arch = "x86_64")]
+-    marks: Vec<std::sync::atomic::AtomicU8>,
++    marks: std::sync::Arc<[std::sync::atomic::AtomicU8]>,
+ }
+ 
+ impl Packed {
+@@ -442,7 +444,7 @@ impl Packed {
+                 Format::Q4 => (0..rows.div_ceil(avx2::NR) * cols.div_ceil(X_BLOCK))
+                     .map(|_| Default::default())
+                     .collect(),
+-                _ => Vec::new(),
++                _ => Default::default(),
+             },
+         }
+     }
+@@ -541,6 +543,28 @@ impl Packed {
+         &self.data
+     }
+ 
++    /// The same matrix in `copy`, which holds what `from` holds, see [`Bytes::over`].
++    pub fn over(&self, from: &Bytes, copy: &Bytes) -> Packed {
++        Packed {
++            data: self.data.over(from, copy),
++            #[cfg(target_arch = "x86_64")]
++            marks: self.marks.clone(),
++            ..*self
++        }
++    }
++
++    /// Some of the rows as a matrix of their own, in the same place. They start at a multiple of [`CUT_ROWS`] and end at one or
++    /// with the matrix. `None` if this backend stores the rows in another way.
++    pub fn cut(&self, rows: Range<usize>) -> Option<Packed> {
++        let ends = rows.end == self.rows || rows.end.is_multiple_of(CUT_ROWS);
++        if self.backend.name == scalar::BACKEND.name || !rows.start.is_multiple_of(CUT_ROWS) || !ends {
++            return None;
++        }
++        let place = |rows| (self.backend.byte_len)(rows, self.cols, self.format);
++        let data = self.data.part(place(rows.start)..place(rows.end))?;
++        Some(Packed::new(self.backend, rows.len(), self.cols, self.format, data))
++    }
++
+     /// The real weights of one output, for a token embedding that shares its matrix with the output layer.
+     pub fn row(&self, row: usize, out: &mut [f32]) {
+         assert!(row < self.rows, "there is no row {row}");
+diff --git a/src/kernels/tests.rs b/src/kernels/tests.rs
+index 70c7667..142671e 100644
+--- a/src/kernels/tests.rs
++++ b/src/kernels/tests.rs
+@@ -446,6 +446,81 @@ fn packed_bytes_can_be_used_again() {
+     }
+ }
+ 
++/// A matrix in pieces, each used from a copy of its bytes, gives what it gives as a whole.
++#[test]
++fn pieces_of_a_matrix_give_the_same_bits() {
++    let mut rng = Rng(16);
++    let mut s = Scratch::new();
++    for b in others() {
++        for (rows, cols) in [(1000, 256), (96, 128), (50, 256), (193, 128)] {
++            let w = rng.normals(rows * cols, 1.0);
++            for format in [Format::F32, Format::Q8, Format::Q4] {
++                let p = Packed::from_f32_with(b, &w, rows, cols, format);
++                for (n, step) in [(1, 96), (3, 192), (17, 480)] {
++                    let x = nasty_rows(&mut rng, n, cols);
++                    let mut want = vec![0.0; n * rows];
++                    matmul(&p, &x, n, None, &mut want, &mut s);
++                    let mut length = 0;
++                    for start in (0..rows).step_by(step) {
++                        let range = start..(start + step).min(rows);
++                        let piece = p.cut(range.clone()).unwrap();
++                        length += piece.as_bytes().len();
++                        let copy = Bytes::from_slice(piece.as_bytes());
++                        let piece = piece.over(piece.bytes(), &copy);
++                        let mut got = vec![0.0; n * range.len()];
++                        matmul(&piece, &x, n, None, &mut got, &mut s);
++                        let part: Vec<f32> = want.chunks(rows).flat_map(|y| &y[range.clone()]).copied().collect();
++                        same_bits(
++                            &got,
++                            &part,
++                            &format!("{} {format:?} {rows} x {cols}, rows {range:?}", b.name),
++                        );
++                        let (mut a, mut b) = (vec![0.0; cols], vec![0.0; cols]);
++                        p.row(range.end - 1, &mut a);
++                        piece.row(range.len() - 1, &mut b);
++                        same_bits(&a, &b, "row");
++                    }
++                    assert_eq!(length, p.as_bytes().len(), "pieces leave nothing out");
++                }
++                assert!(p.cut(1..rows).is_none() && p.cut(0..rows.min(97) - 7).is_none());
++            }
++        }
++    }
++}
++
++#[test]
++fn parts_of_a_file_come_as_they_are() {
++    let path = std::env::temp_dir().join(format!("quill-test-{}-disk", std::process::id()));
++    let all: Vec<u8> = (0..70_001u32)
++        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
++        .collect();
++    std::fs::write(&path, &all).unwrap();
++    let file = std::fs::File::open(&path).unwrap();
++    let (map, mut disk) = (Bytes::map(&file).unwrap(), Disk::new(&file).unwrap());
++    // Another file takes the name. The first one stays what is read.
++    std::fs::remove_file(&path).unwrap();
++    let mut buffer = Vec::new();
++    for place in [
++        0..1,
++        0..70_001,
++        4096..8192,
++        64..65,
++        69_999..70_001,
++        8191..8193,
++        5000..5000,
++    ] {
++        disk.in_place = false;
++        let (copy, left) = disk.bring(&map.part(place.clone()).unwrap(), buffer);
++        assert!(copy.as_slice() == &all[place.clone()] && left.is_none(), "{place:?}");
++        buffer = copy.into_pages().expect("a copy, and nobody else has it");
++        disk.in_place = true;
++        let (same, left) = disk.bring(&map.part(place.clone()).unwrap(), buffer);
++        assert!(same.as_slice() == &all[place.clone()], "{place:?}");
++        buffer = left.or_else(|| same.into_pages()).unwrap();
++    }
++    assert!(disk.fill(70_000..70_002, &mut buffer).is_err(), "behind the end");
++}
++
+ #[test]
+ fn gemm_matches_scalar_bit_for_bit() {
+     let mut rng = Rng(7);
+diff --git a/src/lib.rs b/src/lib.rs
+index 47356f1..ac8f86b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,6 +12,7 @@ pub mod kernels;
+ pub mod live;
+ mod mel;
+ mod pack;
++mod shelf;
+ mod tokenizer;
+ pub mod weights;
+ mod worker;
+@@ -24,10 +25,12 @@ use config::Config;
+ use decoder::{Cache, Sequence, largest};
+ use encoder::{Input, Past};
+ use guess::Guesses;
+-use kernels::Format;
++use kernels::{Disk, Format};
+ use pack::{ModelFile, Recorder};
++use shelf::Shelf;
+ use std::ops::Range;
+ use std::path::Path;
++use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use weights::{Checkpoint, Source};
+ 
+@@ -40,6 +43,8 @@ pub struct Model {
+     encoder: encoder::Encoder,
+     decoder: decoder::Decoder,
+     tokenizer: tokenizer::Tokenizer,
++    /// The file, if its weights are used in place.
++    disk: Option<Arc<Disk>>,
+ }
+ 
+ impl Model {
+@@ -47,7 +52,10 @@ impl Model {
+     /// `format`) and a portable file work too, but are packed into this process's own memory every time.
+     pub fn open(path: &Path, format: Format) -> Result<Model> {
+         if ModelFile::is_one(path) {
+-            Model::load(&ModelFile::open(path)?)
++            let file = ModelFile::open(path)?;
++            let mut model = Model::load(&file)?;
++            model.disk = file.disk();
++            Ok(model)
+         } else {
+             Model::load(&Checkpoint::open(path, format)?)
+         }
+@@ -77,20 +85,11 @@ impl Model {
+             encoder: encoder::Encoder::load(source)?,
+             decoder: decoder::Decoder::load(source)?,
+             tokenizer: source.tokenizer()?,
++            disk: None,
+             config,
+         })
+     }
+ 
+-    /// Takes the weights of every encoder layer out of this process as soon as the layer has run. Then only the decoder's stay
+-    /// resident, a fifth of all. The next clip gets the others back from the system's cache. The texts are the same.
+-    ///
+-    /// The weights are pages of a file, which the system drops by itself when memory is short. So this does not make a computer
+-    /// with little memory faster. It is for limits and alarms that count resident pages. Linux only, and only with a file made by
+-    /// [`Model::pack`]: macOS keeps the pages.
+-    pub fn keep_small(&mut self) {
+-        self.encoder.small = true;
+-    }
+-
+     /// The tokens every text starts with.
+     fn prompt(&self, request: &Request) -> Result<Vec<u32>> {
+         let mode = if request.clean { "<|clean|>" } else { "<|verbatim|>" };
+@@ -144,8 +143,13 @@ pub struct Transcript {
+ /// For work that nobody will stop.
+ static NEVER: AtomicBool = AtomicBool::new(false);
+ 
+-/// How many pieces of a long recording are written at the same time, unless [`Session::together`] says something else.
++/// How many pieces of a long recording are written at the same time. More need more memory, and less time, because they read the
++/// decoder's weights together. The texts are the same with any number.
+ const TOGETHER: usize = 4;
++/// What a process takes besides weights, sound and text: its code, small buffers and what the system keeps about it.
++const OWN: usize = 5 << 20;
++/// For 35 s of speech this many tokens are enough, nearly always.
++const USUAL: usize = 128;
+ /// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.
+ const GUESSES: usize = 7;
+ 
+@@ -155,16 +159,22 @@ pub struct Session<'a> {
+     pub workers: Vec<Worker>,
+     /// Finished clips: neighbouring frames at least this similar (cosine) share their feed-forward in the encoder.
+     pub share: Option<f32>,
+-    /// Finished clips: how many pieces of a long recording are written at the same time, at least 1. More need more memory, and
+-    /// less time, because they read the decoder's weights together. The texts are the same.
+-    pub together: usize,
+     /// Where something close to the text is known, at most this many tokens of it are checked in one step. 0 for one token after
+     /// the other. The texts are the same with any number.
+     pub guesses: usize,
+     rotary: encoder::Rotary,
+-    /// One for a short clip, up to `together` for a long one.
++    /// One for a short clip, up to [`TOGETHER`] for a long one.
+     pieces: Vec<Piece>,
+     logits: Vec<f32>,
++    limit: Option<Limit>,
++}
++
++/// For work in little memory.
++struct Limit {
++    bytes: usize,
++    shelf: Shelf,
++    /// What sound and text took when the shelf was last planned.
++    used: Option<usize>,
+ }
+ 
+ /// At most 35 s of sound on its way to text.
+@@ -248,11 +258,49 @@ impl<'a> Session<'a> {
+             model,
+             workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
+             share: None,
+-            together: TOGETHER,
+             guesses: GUESSES,
+             rotary: encoder::Rotary::new(&model.config.encoder),
+             pieces: Vec::new(),
+             logits: Vec::new(),
++            limit: None,
++        }
++    }
++
++    /// From now on works in about `bytes` of memory, counted as a system with a hard limit counts: with the pages of the weights
++    /// file that this process brings into memory. The texts are the same.
++    ///
++    /// Encoder layers are then read from the disk for every piece of sound, one ahead of the arithmetic, and forgotten again. If the
++    /// decoder does not fit either, a part of it is read again for every token, so the time depends on the disk. The model has to be
++    /// a file made by [`Model::pack`]. What another process holds in the system's cache is used from there.
++    pub fn limit_memory(&mut self, bytes: usize) -> Result<()> {
++        let disk = self.model.disk.clone();
++        let disk = disk.ok_or("a limit for the memory needs a file made with --pack")?;
++        self.limit = Some(Limit {
++            bytes,
++            shelf: Shelf::new(disk),
++            used: None,
++        });
++        Ok(())
++    }
++
++    /// How many pieces of a long recording can be written at the same time, with the whole decoder in memory if possible.
++    fn together(&self) -> usize {
++        let Some(limit) = &self.limit else { return TOGETHER };
++        let (decoder, longest) = (&self.model.decoder, encoder::frames(mel::frames(chunk::LONGEST)));
++        let piece = 4 * decoder.space(longest) + Cache::bytes(USUAL, &decoder.size);
++        let left = limit.bytes.saturating_sub(OWN + decoder.weights());
++        (left / piece).clamp(1, TOGETHER)
++    }
++
++    /// Leaves as much of the decoder on the disk as sound and text do not leave room for.
++    fn make_room(&mut self) {
++        let Some(limit) = &mut self.limit else { return };
++        let pieces = self.pieces.iter().map(|p| 4 * p.arena.len() + p.cache.memory());
++        let used = pieces.sum::<usize>() + 4 * self.logits.len();
++        if limit.used != Some(used) {
++            let room = limit.bytes.saturating_sub(OWN + used);
++            self.model.decoder.fit(room, &mut limit.shelf);
++            limit.used = Some(used);
+         }
+     }
+ 
+@@ -267,7 +315,7 @@ impl<'a> Session<'a> {
+         let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
+         while at < wav.len {
+             let mut count = 0;
+-            while at < wav.len && count < self.together.max(1) {
++            while at < wav.len && count < self.together() {
+                 at += self.listen(count, wav, at, &prompt)?;
+                 let likely = likely.get(tokens.len() + count).cloned();
+                 self.pieces[count].guesses = Guesses::new(likely, self.guesses);
+@@ -321,9 +369,10 @@ impl<'a> Session<'a> {
+         }
+         let (input, layers) = (Input::Mel(frames), 0..model.encoder.size.layers);
+         let rotary = &mut self.rotary;
++        let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
+         model
+             .encoder
+-            .run(input, layers, self.share, None, rotary, arena, workers, &NEVER);
++            .run(input, layers, self.share, None, rotary, arena, workers, shelf, &NEVER);
+ 
+         // A copy for a moment is a tenth of the decoder's memory. Without it every piece would keep its frames to the end.
+         let encoded = arena[..t * width].to_vec();
+@@ -354,9 +403,10 @@ impl<'a> Session<'a> {
+         fill(&mut arena[model.encoder.features(new)..][..count * model.config.mels]);
+         workers[0].lap(Part::Mel);
+         let (input, rotary) = (Input::Mel(count), &mut self.rotary);
++        let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
+         let whole = model
+             .encoder
+-            .run(input, layers, None, past, rotary, arena, workers, stop);
++            .run(input, layers, None, past, rotary, arena, workers, shelf, stop);
+         if whole {
+             Some(&arena[..new * model.config.encoder.width])
+         } else {
+@@ -378,9 +428,10 @@ impl<'a> Session<'a> {
+         let arena = fresh(&mut piece.arena, model.encoder.space(t, 0));
+         arena[..x.len()].copy_from_slice(x);
+         let (rotary, workers) = (&mut self.rotary, &mut self.workers);
++        let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
+         let whole = model
+             .encoder
+-            .run(Input::Ready(t), layers, None, past, rotary, arena, workers, stop);
++            .run(Input::Ready(t), layers, None, past, rotary, arena, workers, shelf, stop);
+         if whole { Some(&arena[..x.len()]) } else { None }
+     }
+ 
+@@ -416,9 +467,14 @@ impl<'a> Session<'a> {
+     /// Writes the texts of the first `count` pieces. Returns false if it was stopped.
+     fn write(&mut self, count: usize, stop: &AtomicBool) -> bool {
+         let (config, vocab) = (&self.model.config, self.model.config.vocab);
+-        let pieces = &mut self.pieces[..count];
+         self.workers[0].start();
++        // The encoder has planned something else since the last text.
++        if let Some(limit) = &mut self.limit {
++            limit.used = None;
++        }
+         loop {
++            self.make_room();
++            let pieces = &mut self.pieces[..count];
+             pieces.iter_mut().filter(|p| !p.done).for_each(Piece::guess);
+             let mut sequences: Vec<Sequence> = pieces
+                 .iter_mut()
+@@ -439,7 +495,10 @@ impl<'a> Session<'a> {
+             }
+             let rows: usize = sequences.iter().map(|s| 1 + s.guesses).sum();
+             let mut logits = room(&mut self.logits, rows * vocab);
+-            self.model.decoder.step(&mut sequences, logits, &mut self.workers[0]);
++            let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
++            self.model
++                .decoder
++                .step(&mut sequences, logits, &mut self.workers[0], shelf);
+             self.workers[0].steps[0] += 1;
+             for p in pieces.iter_mut().filter(|p| !p.done) {
+                 let scores = logits.split_off_mut(..(1 + p.guessed) * vocab);
+@@ -460,6 +519,10 @@ mod tests {
+ 
+     /// A small model that writes nonsense, but always the same.
+     fn model(format: Format) -> Model {
++        Model::load(&source(format)).unwrap()
++    }
++
++    fn source(format: Format) -> Random {
+         let mut source = Random::new();
+         source.1 = format;
+         let config = &mut source.0;
+@@ -473,13 +536,7 @@ mod tests {
+             head: 16,
+             theta: 1e4,
+         };
+-        Model {
+-            mel: mel::Mel::new(config.mels),
+-            encoder: encoder::Encoder::load(&source).unwrap(),
+-            decoder: decoder::Decoder::load(&source).unwrap(),
+-            tokenizer: tokenizer::Tokenizer::new((0..VOCAB).map(|_| "a"), 5),
+-            config: source.0,
+-        }
++        source
+     }
+ 
+     /// Encoder frames that no encoder has made.
+@@ -509,6 +566,63 @@ mod tests {
+         ]
+     }
+ 
++    /// Whatever stays on the disk, frames and texts are those of a model in memory, bit for bit.
++    #[test]
++    fn a_limit_for_the_memory_changes_nothing() {
++        let path = std::env::temp_dir().join(format!("quill-test-{}-limit", std::process::id()));
++        for format in [Format::F32, Format::Q8, Format::Q4] {
++            let mut source = source(format);
++            // Enough rows for several pieces that can be cut.
++            source.0.vocab = 1000;
++            let recorder = Recorder::new(&source, &path).unwrap();
++            Model::load(&recorder).unwrap();
++            recorder.finish().unwrap();
++            let mut model = Model::open(&path, format).unwrap();
++            std::fs::remove_file(&path).unwrap();
++            let decoder = model.decoder.weights();
++            for in_place in [true, false] {
++                let disk = model.disk.as_mut().and_then(Arc::get_mut);
++                disk.expect("nobody else has it").in_place = in_place;
++                for threads in [1, 3] {
++                    let mut plain = Session::new(&model, threads);
++                    let mut small = Session::new(&model, threads);
++                    // From nothing up to all of the decoder stays in memory.
++                    let limits = (0..6).map(|i| i * (OWN + shelf::READING + i * decoder / 2));
++                    for limit in limits {
++                        small.limit_memory(limit).unwrap();
++                        for clip in 0..3 {
++                            let count = 100 + 90 * clip;
++                            let mels = Random::numbers(&format!("mel {clip}"), count * 16);
++                            let encode = |session: &mut Session| {
++                                let fill = |to: &mut [f32]| to.copy_from_slice(&mels);
++                                session.encode(count, fill, 0..3, None, &NEVER).unwrap().to_vec()
++                            };
++                            let (want, got) = (encode(&mut plain), encode(&mut small));
++                            assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()));
++                            let write = |session: &mut Session, ahead| {
++                                let guesses = Guesses::new([vec![5; 20]], ahead);
++                                session
++                                    .answer(want.clone(), PROMPT.to_vec(), guesses, 50, &NEVER)
++                                    .unwrap()
++                            };
++                            for ahead in [0, 7] {
++                                assert_eq!(
++                                    write(&mut plain, ahead),
++                                    write(&mut small, ahead),
++                                    "{format:?}, {limit}"
++                                );
++                            }
++                        }
++                    }
++                }
++                // The thread that reads ends with its session, and holds the file until then.
++                while model.disk.as_ref().is_some_and(|d| Arc::strong_count(d) > 1) {
++                    std::thread::yield_now();
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn guesses_never_change_a_text() {
+         let mut lengths = Vec::new();
+diff --git a/src/main.rs b/src/main.rs
+index 84435c2..8092d44 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -18,9 +18,8 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
+   --threads 1       threads for the encoder
+   --bits 32         32, 8 or 4 bits per weight, for a folder
+   --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
+-  --small           Linux: the encoder's weights leave this process once they are used, so that less memory counts as resident, which
+-                    does not help a computer that is short of memory, because the system drops unused weights by itself
+-  --together 4      pieces of a long recording that are written at once: fewer need less memory and more time
++  --memory 64       run in about so many MiB, the weights included: they are read from the disk whenever they are needed, and what
++                    fits stays. The same texts, more time below about 50 (25 s of sound) and with a slow disk. For a file from --pack
+   --json            one line of JSON per clip
+   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
+                     Without clips: serve calls over standard input and output (src/serve.rs)
+@@ -40,8 +39,7 @@ struct Options {
+     model: PathBuf,
+     threads: usize,
+     share: Option<f32>,
+-    small: bool,
+-    together: Option<usize>,
++    memory: Option<usize>,
+     format: Format,
+     json: bool,
+     live: bool,
+@@ -62,8 +60,7 @@ fn options() -> Result<Options> {
+         model: PathBuf::new(),
+         threads: 1,
+         share: None,
+-        small: false,
+-        together: None,
++        memory: None,
+         format: Format::F32,
+         json: false,
+         live: false,
+@@ -96,8 +93,7 @@ fn options() -> Result<Options> {
+                 }
+             }
+             "--share" => o.share = Some(value()?.parse()?),
+-            "--small" => o.small = true,
+-            "--together" => o.together = Some(value()?.parse()?),
++            "--memory" => o.memory = Some(value()?.parse()?),
+             "--json" => o.json = true,
+             "--live" => o.live = true,
+             "--wait" => o.wait = true,
+@@ -156,10 +152,7 @@ fn run() -> Result<()> {
+         return Model::pack(&o.model, o.format, file);
+     }
+     let start = Instant::now();
+-    let mut model = Model::open(&o.model, o.format)?;
+-    if o.small {
+-        model.keep_small();
+-    }
++    let model = Model::open(&o.model, o.format)?;
+     let loaded = start.elapsed().as_secs_f64();
+     let mut session = Session::new(&model, if o.trace.is_some() { 1 } else { o.threads });
+     if o.profile {
+@@ -175,8 +168,8 @@ fn run() -> Result<()> {
+         return Err("--share is only for finished clips".into());
+     }
+     session.share = o.share;
+-    if let Some(together) = o.together {
+-        session.together = together;
++    if let Some(memory) = o.memory {
++        session.limit_memory(memory << 20)?;
+     }
+     session.guesses = o.guesses.unwrap_or(session.guesses);
+     if o.live && o.clips.is_empty() {
+diff --git a/src/pack.rs b/src/pack.rs
+index d4f036e..d8512df 100644
+--- a/src/pack.rs
++++ b/src/pack.rs
+@@ -3,7 +3,7 @@
+ //! file with the same container, which is made once for all CPUs and turned into a packed one with `quill --pack`.
+ use crate::Result;
+ use crate::config::Config;
+-use crate::kernels::{self, Bytes, Format, Packed};
++use crate::kernels::{self, Bytes, Disk, Format, Packed};
+ use crate::tokenizer::Tokenizer;
+ use crate::weights::Source;
+ use serde_json::{Map, Value, json};
+@@ -11,6 +11,7 @@ use std::cell::RefCell;
+ use std::fs::File;
+ use std::io::{BufWriter, Seek, SeekFrom, Write};
+ use std::path::Path;
++use std::sync::Arc;
+ 
+ const MAGIC: &[u8; 8] = b"QUILL\0\0\x01";
+ const ALIGN: u64 = 64;
+@@ -23,6 +24,7 @@ pub struct ModelFile {
+     portable: bool,
+     index: Value,
+     data: Bytes,
++    disk: Arc<Disk>,
+ }
+ 
+ impl ModelFile {
+@@ -33,7 +35,8 @@ impl ModelFile {
+     }
+ 
+     pub fn open(path: &Path) -> Result<ModelFile> {
+-        let data = Bytes::map(&File::open(path)?)?;
++        let file = File::open(path)?;
++        let data = Bytes::map(&file)?;
+         let bytes = data.as_slice();
+         if bytes.get(..8) != Some(MAGIC) {
+             return Err("not a quill file".into());
+@@ -56,9 +59,15 @@ impl ModelFile {
+             portable,
+             index,
+             data,
++            disk: Arc::new(Disk::new(&file)?),
+         })
+     }
+ 
++    /// The file for reading parts of it, if they can be used as they are.
++    pub fn disk(&self) -> Option<Arc<Disk>> {
++        (!self.portable).then(|| self.disk.clone())
++    }
++
+     fn bytes(&self, name: &str, kind: &str) -> Result<(Bytes, &Value)> {
+         let entry = &self.index["tensors"][name];
+         if !kind.is_empty() && entry["type"] != kind {
+diff --git a/src/shelf.rs b/src/shelf.rs
+new file mode 100644
+index 0000000..17fde61
+--- /dev/null
++++ b/src/shelf.rs
+@@ -0,0 +1,235 @@
++//! Weights that stay on the disk until they are needed, so that a model can run in less memory than its weights take.
++//!
++//! Encoder layers are read once per piece of sound, each into a buffer that the one before has left. Of the decoder, which needs
++//! all of its weights for every token, some matrices are read again for every token, in pieces, and the rest stays in memory.
++//! A thread of its own reads ahead, so the arithmetic only waits when the disk is slower. The numbers are the same as always.
++use crate::kernels::{self, Bytes, Disk, Packed, Page, Scratch};
++use std::ops::Range;
++use std::sync::Arc;
++use std::sync::mpsc::{Receiver, Sender, channel};
++
++/// A piece of a matrix with about this many bytes is read at once. Tests have small matrices.
++const PIECE: usize = if cfg!(test) { 8 << 10 } else { 1 << 20 };
++/// Buffers for such pieces: one is in use while the others are being filled.
++const BUFFERS: usize = 3;
++/// What they take.
++pub const READING: usize = BUFFERS * (PIECE + PIECE / 16);
++
++pub struct Shelf {
++    disk: Arc<Disk>,
++    ask: Sender<(Bytes, Vec<Page>)>,
++    got: Receiver<(Bytes, Option<Vec<Page>>)>,
++    /// What is read, in this order, and whether it starts again after the end.
++    order: Vec<Bytes>,
++    round: bool,
++    /// How many parts were asked for since the start, and how many of them have come.
++    asked: usize,
++    taken: usize,
++    /// Buffers that are free.
++    spare: Vec<Vec<Page>>,
++    /// Matrices that are not, or not completely, in memory.
++    matrices: Vec<Matrix>,
++    /// For a few rows, and for the results of several rows of inputs.
++    page: Vec<Page>,
++    part: Vec<f32>,
++}
++
++struct Matrix {
++    /// Where it is in the file.
++    start: usize,
++    pieces: Vec<Piece>,
++}
++
++struct Piece {
++    rows: Range<usize>,
++    /// The piece in the mapped file.
++    weight: Packed,
++    /// It is read every time. Otherwise it is used in place.
++    read: bool,
++}
++
++impl Shelf {
++    pub fn new(disk: Arc<Disk>) -> Shelf {
++        let (ask, asked) = channel::<(Bytes, Vec<Page>)>();
++        let (give, got) = channel();
++        let reader = disk.clone();
++        std::thread::spawn(move || {
++            for (part, buffer) in asked {
++                if give.send(reader.bring(&part, buffer)).is_err() {
++                    break;
++                }
++            }
++        });
++        Shelf {
++            disk,
++            ask,
++            got,
++            order: Vec::new(),
++            round: false,
++            asked: 0,
++            taken: 0,
++            spare: Vec::new(),
++            matrices: Vec::new(),
++            page: Vec::new(),
++            part: Vec::new(),
++        }
++    }
++
++    /// From now on [`Shelf::next`] gives these parts, one after the other and `round` after round. Up to `buffers` of them exist
++    /// at the same time, those in use included. What was planned before is forgotten.
++    pub fn start(&mut self, order: Vec<Bytes>, round: bool, buffers: usize) {
++        while self.taken < self.asked {
++            let _ = self.got.recv();
++            self.taken += 1;
++        }
++        self.spare.clear();
++        self.matrices.clear();
++        (self.asked, self.taken) = (0, 0);
++        (self.order, self.round) = (order, round);
++        for _ in 0..buffers {
++            self.ask_for(Vec::new());
++        }
++    }
++
++    fn ask_for(&mut self, buffer: Vec<Page>) {
++        if self.order.is_empty() || (!self.round && self.asked >= self.order.len()) {
++            return;
++        }
++        let part = self.order[self.asked % self.order.len()].clone();
++        self.ask.send((part, buffer)).expect("the reading thread never ends");
++        self.asked += 1;
++    }
++
++    /// The next part. Give it back with [`Shelf::back`] once nobody uses it any more, or the reading stops.
++    pub fn next(&mut self) -> Bytes {
++        assert!(
++            self.taken < self.asked,
++            "nothing more is planned, or nothing was given back"
++        );
++        let (part, buffer) = self.got.recv().expect("the reading thread never ends");
++        self.taken += 1;
++        self.spare.extend(buffer);
++        part
++    }
++
++    /// Takes back a part that is no longer needed, and reads another one in its place.
++    pub fn back(&mut self, part: Bytes) {
++        let buffer = part.into_pages().or_else(|| self.spare.pop());
++        self.ask_for(buffer.unwrap_or_default());
++    }
++
++    /// Leaves at least `missing` bytes of these matrices on the disk, those of the first ones first. `by_use` are all of them in
++    /// the order in which [`Shelf::product`] will need them, again and again.
++    pub fn leave(&mut self, first: &[&Packed], by_use: &[&Packed], missing: usize) {
++        let (mut left, mut matrices) = (missing, Vec::new());
++        for weight in first {
++            if left == 0 {
++                break;
++            }
++            let mut pieces = cut(weight);
++            for piece in pieces.iter_mut().rev() {
++                piece.read = left > 0;
++                left = left.saturating_sub(piece.weight.bytes().len());
++            }
++            let start = weight.bytes().place().start;
++            matrices.push(Matrix { start, pieces });
++        }
++        let place = |m: &Matrix| by_use.iter().position(|w| w.bytes().place().start == m.start);
++        matrices.sort_by_key(place);
++        let pieces = matrices.iter().flat_map(|m| &m.pieces).filter(|p| p.read);
++        let order: Vec<Bytes> = pieces.map(|p| p.weight.bytes().clone()).collect();
++        for part in &order {
++            part.release();
++        }
++        self.start(order, true, BUFFERS);
++        self.matrices = matrices;
++    }
++
++    pub fn holds(&self, weight: &Packed) -> bool {
++        self.find(weight).is_none()
++    }
++
++    fn find(&self, weight: &Packed) -> Option<usize> {
++        let start = weight.bytes().place().start;
++        self.matrices.iter().position(|m| m.start == start)
++    }
++
++    /// The real weights of one row, as [`Packed::row`].
++    pub fn row(&mut self, weight: &Packed, row: usize, out: &mut [f32]) {
++        let first = row / kernels::CUT_ROWS * kernels::CUT_ROWS;
++        let rows = first..(first + kernels::CUT_ROWS).min(weight.rows());
++        let Some(few) = self.find(weight).and_then(|_| weight.cut(rows)) else {
++            return weight.row(row, out);
++        };
++        let (copy, buffer) = self.disk.bring(few.bytes(), std::mem::take(&mut self.page));
++        few.over(few.bytes(), &copy).row(row - first, out);
++        self.page = buffer.or_else(|| copy.into_pages()).unwrap_or_default();
++    }
++}
++
++/// [`kernels::matmul`] with a matrix that may have been left on the disk.
++pub fn product(
++    w: &Packed,
++    x: &[f32],
++    n: usize,
++    bias: Option<&[f32]>,
++    y: &mut [f32],
++    scratch: &mut Scratch,
++    shelf: Option<&mut Shelf>,
++) {
++    let found = shelf.and_then(|s| s.find(w).map(|m| (s, m)));
++    let Some((shelf, m)) = found else {
++        return kernels::matmul(w, x, n, bias, y, scratch);
++    };
++    let matrix = std::mem::replace(
++        &mut shelf.matrices[m],
++        Matrix {
++            start: usize::MAX,
++            pieces: Vec::new(),
++        },
++    );
++    let mut part = std::mem::take(&mut shelf.part);
++    for Piece { rows, weight, read } in &matrix.pieces {
++        let bias = bias.map(|b| &b[rows.clone()]);
++        let mut multiply = |weight: &Packed| {
++            if n == 1 {
++                return kernels::matmul(weight, x, n, bias, &mut y[rows.clone()], scratch);
++            }
++            part.resize(n * rows.len(), 0.);
++            kernels::matmul(weight, x, n, bias, &mut part, scratch);
++            for (y, part) in y.chunks_exact_mut(w.rows()).zip(part.chunks_exact(rows.len())) {
++                y[rows.clone()].copy_from_slice(part);
++            }
++        };
++        if *read {
++            let copy = shelf.next();
++            multiply(&weight.over(weight.bytes(), &copy));
++            shelf.back(copy);
++        } else {
++            multiply(weight);
++        }
++    }
++    (shelf.matrices[m], shelf.part) = (matrix, part);
++}
++
++/// Cuts a matrix into pieces of about [`PIECE`] bytes, or leaves it whole if this CPU's kernels store it in another way.
++fn cut(weight: &Packed) -> Vec<Piece> {
++    let all = weight.rows();
++    let per_row = weight.bytes().len().div_ceil(all.max(1));
++    let step = (PIECE / per_row.max(1) / kernels::CUT_ROWS).max(1) * kernels::CUT_ROWS;
++    let piece = |start: usize| {
++        let rows = start..(start + step).min(all);
++        let weight = weight.cut(rows.clone())?;
++        let read = false;
++        Some(Piece { rows, weight, read })
++    };
++    let pieces: Option<Vec<Piece>> = (0..all).step_by(step).map(piece).collect();
++    pieces.unwrap_or_else(|| {
++        let whole = weight.over(weight.bytes(), weight.bytes());
++        vec![Piece {
++            rows: 0..all,
++            weight: whole,
++            read: false,
++        }]
++    })
++}

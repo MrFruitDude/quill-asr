@@ -1,0 +1,21 @@
+{
+ "arch": [
+  "x86",
+  "arm"
+ ],
+ "steps": [],
+ "copies": 1,
+ "base": "base",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {},
+   "patch": "p1.patch"
+  }
+ ],
+ "script": "extra.sh"
+}
