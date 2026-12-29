@@ -258,10 +258,11 @@ fn feed_forward_in_one_pass_changes_no_bit() {
     let mut rng = Rng(13);
     let mut s = Scratch::new();
     for b in others() {
-        for case in 0..24 {
+        for case in 0..32 {
             let (width, inner) = [(128, 384), (50, 768), (300, 384), (768, 2304)][case % 4];
-            let n = if case < 4 { 32 } else { 1 + rng.below(40) };
-            let format = if case == 9 { Format::Q8 } else { Format::Q4 };
+            // The encoder sends 64 rows at once, and up to 80 at the end of a clip.
+            let n = [32, 64, 80].get(case / 4).copied().unwrap_or_else(|| 1 + rng.below(80));
+            let format = if case == 13 { Format::Q8 } else { Format::Q4 };
             let mut matrix = |rows: usize, cols: usize| {
                 let mut w = rng.normals(rows * cols, 0.05);
                 // Some blocks with weights that are all large, which take another way.
