@@ -147,7 +147,7 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 /// decoder's weights together. The texts are the same with any number.
 const TOGETHER: usize = 4;
 /// What a process takes besides weights, sound and text: its code, small buffers and what the system keeps about it.
-const OWN: usize = 5 << 20;
+const OWN: usize = 4 << 20;
 /// For 35 s of speech this many tokens are enough, nearly always.
 const USUAL: usize = 128;
 /// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.

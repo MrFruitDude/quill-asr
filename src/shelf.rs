@@ -10,8 +10,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// A piece of a matrix with about this many bytes is read at once. Tests have small matrices.
 const PIECE: usize = if cfg!(test) { 8 << 10 } else { 1 << 20 };
-/// Buffers for such pieces: one is in use while the others are being filled.
-const BUFFERS: usize = 3;
+/// Buffers for such pieces: one is in use while the other is being filled.
+const BUFFERS: usize = 2;
 /// What they take.
 pub const READING: usize = BUFFERS * (PIECE + PIECE / 16);
 
