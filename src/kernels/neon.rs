@@ -110,7 +110,13 @@ pub struct Buffers {
     offsets: Vec<i32>,
     b: Vec<f32>,
     scores: Vec<f32>,
+    /// For attention in half precision: the left side of a product, scores, and sums.
     a_half: Vec<u16>,
+    scores_half: Vec<u16>,
+    sums_half: Vec<u16>,
+    /// Which groups of 8 frames got any weight.
+    used: Vec<u16>,
+    eights: Vec<usize>,
 }
 
 /// Which of the variants with equal results to use.
@@ -700,7 +706,8 @@ macro_rules! integer_kernels {
         }
 
         /// One row times one panel of 4-bit weights. A dot product takes several cycles, and one row has only two running sums,
-        /// so each of 8 steps in turn gets its own pair. They are added up at the end of a block.
+        /// so each of 4 steps in turn gets its own pair. They are added up at the end of a block. 8 pairs were slower: that is a
+        /// tenth more instructions, and none of them multiplies.
         #[target_feature(enable = $features)]
         unsafe fn $row(args: Args, out: &mut [f32; PANEL]) {
             let Args {
@@ -721,54 +728,52 @@ macro_rules! integer_kernels {
                 while step < steps {
                     let here = (steps - step).min(X_BLOCK / 4);
                     let sw = next_scales(&mut panel);
-                    let mut sum = [[vdupq_n_s32(0); 2]; 8];
+                    let mut sum = [[vdupq_n_s32(0); 2]; 4];
                     macro_rules! step {
-                        ($x:ident, $lane:literal, $to:literal) => {
+                        ($x:ident, $lane:literal) => {
                             let w = next_weights::<true>(&mut panel);
-                            sum[$to][0] = $dot!(sum[$to][0], w[0], $x, $lane);
-                            sum[$to][1] = $dot!(sum[$to][1], w[1], $x, $lane);
+                            sum[$lane][0] = $dot!(sum[$lane][0], w[0], $x, $lane);
+                            sum[$lane][1] = $dot!(sum[$lane][1], w[1], $x, $lane);
                         };
                     }
                     for _ in 0..here / 8 {
                         let (x0, x1) = (vld1q_s8(x), vld1q_s8(x.add(16)));
                         x = x.add(32);
-                        step!(x0, 0, 0);
-                        step!(x0, 1, 1);
-                        step!(x0, 2, 2);
-                        step!(x0, 3, 3);
-                        step!(x1, 0, 4);
-                        step!(x1, 1, 5);
-                        step!(x1, 2, 6);
-                        step!(x1, 3, 7);
+                        step!(x0, 0);
+                        step!(x0, 1);
+                        step!(x0, 2);
+                        step!(x0, 3);
+                        step!(x1, 0);
+                        step!(x1, 1);
+                        step!(x1, 2);
+                        step!(x1, 3);
                     }
                     // Only the last block can be short, so nothing is read after these.
                     if here % 8 > 0 {
                         let x0 = vld1q_s8(x);
-                        step!(x0, 0, 0);
+                        step!(x0, 0);
                         if here % 8 > 1 {
-                            step!(x0, 1, 1);
+                            step!(x0, 1);
                         }
                         if here % 8 > 2 {
-                            step!(x0, 2, 2);
+                            step!(x0, 2);
                         }
                         if here % 8 > 3 {
-                            step!(x0, 3, 3);
+                            step!(x0, 3);
                         }
                         if here % 8 > 4 {
                             let x1 = vld1q_s8(x.add(16));
-                            step!(x1, 0, 4);
+                            step!(x1, 0);
                             if here % 8 > 5 {
-                                step!(x1, 1, 5);
+                                step!(x1, 1);
                             }
                             if here % 8 > 6 {
-                                step!(x1, 2, 6);
+                                step!(x1, 2);
                             }
                         }
                     }
                     let [masked, whole] = std::array::from_fn(|h| {
-                        let a = vaddq_s32(vaddq_s32(sum[0][h], sum[1][h]), vaddq_s32(sum[2][h], sum[3][h]));
-                        let b = vaddq_s32(vaddq_s32(sum[4][h], sum[5][h]), vaddq_s32(sum[6][h], sum[7][h]));
-                        vaddq_s32(a, b)
+                        vaddq_s32(vaddq_s32(sum[0][h], sum[1][h]), vaddq_s32(sum[2][h], sum[3][h]))
                     });
                     let halves = split_halves(masked, whole, vdupq_n_s32(*x_offsets));
                     for h in 0..2 {
@@ -1197,7 +1202,7 @@ unsafe fn row_tile<const P: usize>(
 // ---------------------------------------------------------------------------------------------------------------------
 // Attention with keys and values that are prepared once
 
-/// Query rows whose scores are worked out before their sums. The scores of a block stay in the nearest cache.
+/// Query rows whose scores are worked out before their sums, in f32. The scores of a block stay in the nearest cache.
 const QUERIES: usize = 24;
 /// Columns per panel in half precision.
 const WIDE: usize = 2 * PANEL;
@@ -1335,7 +1340,7 @@ fn pack_half(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, h
                 for (r, row) in rows.iter_mut().enumerate() {
                     let r = p * WIDE + h * 8 + r;
                     if r < t {
-                        f32_to_f16(&k[r * k_stride + c * 8..][..8], row);
+                        to_half(&k[r * k_stride + c * 8..].as_chunks().0[0], row);
                     }
                 }
                 turn_8x8(&rows, &mut to[h * 8..]);
@@ -1395,23 +1400,18 @@ fn attention_as(
         (0..n).for_each(|r| q[r * q_stride..][..head].fill(0.));
         return;
     }
-    let mut scores = std::mem::take(&mut buffers.scores);
-    let scores_now = grown(&mut scores, QUERIES.min(n) * t, 0.);
+    if half {
+        return attention_half(packed, t, head, q, q_stride, n, seen, buffers);
+    }
+    let scores = grown(&mut buffers.scores, QUERIES.min(n) * t, 0.);
+    let (keys, values) = packed.split_at(t.next_multiple_of(PANEL) * head);
     let mut row = 0;
     while row < n {
         let m = share(n - row, QUERIES);
-        let (q, scores) = (&mut q[row * q_stride..], &mut scores_now[..m * t]);
-        if half {
-            let (keys, values) = halves(packed).split_at(t.next_multiple_of(WIDE) * head);
-            product_half(keys, m, t, head, q, q_stride, scores, t, buffers);
-            softmax_rows(scores, t);
-            product_half(values, m, head, t, scores, t, q, q_stride, buffers);
-        } else {
-            let (keys, values) = packed.split_at(t.next_multiple_of(PANEL) * head);
-            panels_f32(keys, [head * PANEL, PANEL], m, t, head, q, q_stride, None, scores, t);
-            softmax_rows(scores, t);
-            panels_f32(values, [t * PANEL, PANEL], m, head, t, scores, t, None, q, q_stride);
-        }
+        let (q, scores) = (&mut q[row * q_stride..], &mut scores[..m * t]);
+        panels_f32(keys, [head * PANEL, PANEL], m, t, head, q, q_stride, None, scores, t);
+        softmax_rows(scores, t);
+        panels_f32(values, [t * PANEL, PANEL], m, head, t, scores, t, None, q, q_stride);
         row += m;
         if row == n
             && let Some(seen) = &mut seen
@@ -1419,140 +1419,213 @@ fn attention_as(
             add_scaled(seen, &scores[(m - 1) * t..], 1.);
         }
     }
-    buffers.scores = scores;
 }
 
-/// C = A * B with halves inside. B is in panels of 16 columns and has k rows, filled up to a multiple of 8.
-fn product_half(
-    b: &[u16],
-    m: usize,
+/// The same with halves, up to eight rows from the queries to the result. Scores never leave half precision, and the weights
+/// go straight to where the second product reads them.
+fn attention_half(
+    packed: &[f32],
+    t: usize,
+    head: usize,
+    q: &mut [f32],
+    q_stride: usize,
     n: usize,
-    k: usize,
-    a: &[f32],
-    a_stride: usize,
-    c: &mut [f32],
-    c_stride: usize,
+    mut seen: Option<&mut [f32]>,
     buffers: &mut Buffers,
 ) {
-    let deep = k.next_multiple_of(8);
-    assert!(is_aarch64_feature_detected!("fp16"));
-    assert_eq!(b.len(), n.next_multiple_of(WIDE) * deep);
-    let a_half = grown(&mut buffers.a_half, TILE * deep, 0);
-    let mut sums = [[0f32; WIDE]; TILE];
+    assert!(is_aarch64_feature_detected!("fp16") && head.is_multiple_of(WIDE));
+    let (wide, deep) = (t.next_multiple_of(WIDE), t.next_multiple_of(8));
+    let (keys, values) = halves(packed).split_at(wide * head);
+    let inputs = grown(&mut buffers.a_half, TILE * head.max(deep), 0);
+    let scores = grown(&mut buffers.scores_half, TILE * wide, 0);
+    let sums = grown(&mut buffers.sums_half, TILE * head, 0);
+    let weights = grown(&mut buffers.scores, wide, 0.);
+    let used = grown(&mut buffers.used, deep / 8, 0);
+    let eights = &mut buffers.eights;
     let mut row = 0;
-    while row < m {
-        let tile = share(m - row, TILE);
-        for r in 0..tile {
-            let from = &a[(row + r) * a_stride..][..k];
-            for i in 0..deep / 8 {
-                let to = &mut a_half[(i * tile + r) * 8..][..8];
-                let from = &from[i * 8..k.min(i * 8 + 8)];
-                f32_to_f16(from, &mut to[..from.len()]);
-                to[from.len()..].fill(0);
+    while row < n {
+        let m = share(n - row, TILE);
+        for r in 0..m {
+            let q = &q[(row + r) * q_stride..][..head];
+            for (i, q) in q.as_chunks::<8>().0.iter().enumerate() {
+                to_half(q, &mut inputs[(i * m + r) * 8..].as_chunks_mut().0[0]);
             }
         }
-        let mut p = 0;
-        while p * WIDE < n {
-            let panel = &b[p * WIDE * deep..];
-            // One row keeps the CPU busy only with four panels side by side.
-            let panels = if tile == 1 && (p + 4) * WIDE <= n.next_multiple_of(WIDE) {
-                4
-            } else {
-                1
-            };
-            // SAFETY: fp16 was checked. `panel` holds `panels` times deep * 16 values, `a_half` a tile of `tile` rows with
-            // `deep` values, and `sums` has room for 8 panels or rows.
-            unsafe {
-                let (b, a) = (panel.as_ptr(), a_half.as_ptr());
-                match (tile, panels) {
-                    (1, 4) => half_row(b, a, deep, &mut sums),
-                    (1, _) => half_tile::<1>(b, a, deep, &mut sums),
-                    (2, _) => half_tile::<2>(b, a, deep, &mut sums),
-                    (3, _) => half_tile::<3>(b, a, deep, &mut sums),
-                    (4, _) => half_tile::<4>(b, a, deep, &mut sums),
-                    (5, _) => half_tile::<5>(b, a, deep, &mut sums),
-                    (6, _) => half_tile::<6>(b, a, deep, &mut sums),
-                    (7, _) => half_tile::<7>(b, a, deep, &mut sums),
-                    _ => half_tile::<8>(b, a, deep, &mut sums),
-                }
+        eights.clear();
+        eights.extend(0..head / 8);
+        product_half(keys, head, inputs, m, eights, scores, wide);
+        used.fill(0);
+        for (r, scores) in scores.chunks_exact_mut(wide).enumerate().take(m) {
+            scores[t..].fill(HALF_LOWEST);
+            // SAFETY: fp16 was checked. `scores` and `weights` have `wide` values, a multiple of 16, and `inputs` has room for m
+            // rows of `deep` values, eight for every entry of `used`.
+            let scale = unsafe { softmax_half(scores, weights, &mut inputs[..m * deep], m, r, used) };
+            if row + r + 1 == n
+                && let Some(seen) = &mut seen
+            {
+                seen.iter_mut().zip(&*weights).for_each(|(s, w)| *s += w * scale);
             }
-            for (i, sums) in sums.iter().enumerate().take(tile * panels) {
-                // Either four panels of one row, or one panel of `tile` rows.
-                let (r, first) = if panels == 4 {
-                    (0, (p + i) * WIDE)
-                } else {
-                    (i, p * WIDE)
-                };
-                put(&mut c[(row + r) * c_stride + first..][..WIDE.min(n - first)], sums);
-            }
-            p += panels;
         }
-        row += tile;
+        // Most weights are so small that a half cannot tell them from zero. Frames that no row looks at add nothing.
+        eights.clear();
+        eights.extend(used.iter().enumerate().filter(|(_, u)| **u != 0).map(|(i, _)| i));
+        product_half(values, deep, inputs, m, eights, sums, head);
+        for (r, sums) in sums.chunks_exact(head).enumerate().take(m) {
+            f16_to_f32(sums, &mut q[(row + r) * q_stride..][..head]);
+        }
+        row += m;
     }
 }
 
-/// `M` rows times a panel of 16 columns. `k` is a multiple of 8.
+/// Minus infinity.
+const HALF_LOWEST: u16 = 0xfc00;
+
+/// C = A * B. B is in panels of 16 columns and `k` rows. A holds 8 values of row 0, 8 of row 1 and so on for all `m` rows,
+/// then the next 8 of row 0. Only the groups of 8 inputs in `eights` are added up, in that order.
+fn product_half(b: &[u16], k: usize, a: &[u16], m: usize, eights: &[usize], c: &mut [u16], c_stride: usize) {
+    let panels = b.len() / (WIDE * k);
+    assert!(is_aarch64_feature_detected!("fp16"));
+    assert!(k.is_multiple_of(8) && b.len() == panels * WIDE * k && a.len() >= m * k);
+    assert!(c_stride >= panels * WIDE && c.len() >= m * c_stride && eights.iter().all(|i| *i < k / 8));
+    let mut p = 0;
+    while p < panels {
+        let (b, a, c) = (b[p * WIDE * k..].as_ptr(), a.as_ptr(), c[p * WIDE..].as_mut_ptr());
+        // SAFETY: fp16 was checked, and so were all sizes. One row takes as many panels side by side as there are left.
+        p += unsafe {
+            match (m, panels - p) {
+                (1, 8..) => half_row::<8>(b, a, k, eights, c),
+                (1, 4..) => half_row::<4>(b, a, k, eights, c),
+                (1, 2..) => half_row::<2>(b, a, k, eights, c),
+                (1, _) => half_row::<1>(b, a, k, eights, c),
+                (2, _) => half_tile::<2>(b, a, eights, c, c_stride),
+                (3, _) => half_tile::<3>(b, a, eights, c, c_stride),
+                (4, _) => half_tile::<4>(b, a, eights, c, c_stride),
+                (5, _) => half_tile::<5>(b, a, eights, c, c_stride),
+                (6, _) => half_tile::<6>(b, a, eights, c, c_stride),
+                (7, _) => half_tile::<7>(b, a, eights, c, c_stride),
+                (8, _) => half_tile::<8>(b, a, eights, c, c_stride),
+                _ => panic!("at most {TILE} rows"),
+            }
+        };
+    }
+}
+
+/// `M` rows times one panel of 16 columns. Returns 1, the number of panels.
 #[target_feature(enable = "neon,fp16")]
-unsafe fn half_tile<const M: usize>(mut b: *const u16, mut a: *const u16, k: usize, out: &mut [[f32; WIDE]; TILE]) {
-    // SAFETY: the caller hands over k * 16 values at `b` and k * M at `a`. Both are read front to back.
+unsafe fn half_tile<const M: usize>(
+    b: *const u16,
+    a: *const u16,
+    eights: &[usize],
+    out: *mut u16,
+    stride: usize,
+) -> usize {
+    // SAFETY: for every entry of `eights` the caller hands over 8 rows of 16 values at `b` and 8 values of `M` rows at `a`, and
+    // `M` rows of 16 values, `stride` apart, at `out`.
     unsafe {
         let load = |p: *const u16| vreinterpretq_f16_u16(vld1q_u16(p));
         let mut sum = [[load([0u16; 8].as_ptr()); 2]; M];
         macro_rules! step {
-            ($xs:ident, $($lane:literal)*) => {$(
-                let (b0, b1) = (load(b), load(b.add(8)));
-                b = b.add(16);
+            ($b:ident, $xs:ident, $($lane:literal)*) => {$(
+                let (b0, b1) = (load($b.add($lane * WIDE)), load($b.add($lane * WIDE + 8)));
                 for r in 0..M {
                     sum[r][0] = vfmaq_laneq_f16::<$lane>(sum[r][0], b0, $xs[r]);
                     sum[r][1] = vfmaq_laneq_f16::<$lane>(sum[r][1], b1, $xs[r]);
                 }
             )*};
         }
-        for _ in 0..k / 8 {
+        for &i in eights {
+            let (b, a) = (b.add(i * 8 * WIDE), a.add(i * 8 * M));
             let xs: [float16x8_t; M] = std::array::from_fn(|r| load(a.add(r * 8)));
-            a = a.add(M * 8);
-            step!(xs, 0 1 2 3 4 5 6 7);
+            step!(b, xs, 0 1 2 3 4 5 6 7);
         }
         for r in 0..M {
-            store_half(sum[r], &mut out[r]);
+            for h in 0..2 {
+                vst1q_u16(out.add(r * stride + h * 8), vreinterpretq_u16_f16(sum[r][h]));
+            }
         }
     }
+    1
 }
 
-/// One row times four panels that lie behind each other.
+/// One row times `P` panels that lie behind each other. Returns `P`.
 #[target_feature(enable = "neon,fp16")]
-unsafe fn half_row(b: *const u16, a: *const u16, k: usize, out: &mut [[f32; WIDE]; TILE]) {
-    // SAFETY: the caller hands over 4 * k * 16 values at `b` and k at `a`.
+unsafe fn half_row<const P: usize>(b: *const u16, a: *const u16, k: usize, eights: &[usize], out: *mut u16) -> usize {
+    // SAFETY: the caller hands over `P` panels of k rows of 16 values at `b`, k values at `a`, and `P` times 16 at `out`.
     unsafe {
         let load = |p: *const u16| vreinterpretq_f16_u16(vld1q_u16(p));
-        let mut sum = [[load([0u16; 8].as_ptr()); 2]; 4];
+        let mut sum = [[load([0u16; 8].as_ptr()); 2]; P];
         macro_rules! step {
             ($x:ident, $i:ident, $($lane:literal)*) => {$(
-                for p in 0..4 {
+                for p in 0..P {
                     let b = b.add((p * k + $i * 8 + $lane) * WIDE);
                     sum[p][0] = vfmaq_laneq_f16::<$lane>(sum[p][0], load(b), $x);
                     sum[p][1] = vfmaq_laneq_f16::<$lane>(sum[p][1], load(b.add(8)), $x);
                 }
             )*};
         }
-        for i in 0..k / 8 {
+        for &i in eights {
             let x = load(a.add(i * 8));
             step!(x, i, 0 1 2 3 4 5 6 7);
         }
-        for p in 0..4 {
-            store_half(sum[p], &mut out[p]);
+        for p in 0..P {
+            for h in 0..2 {
+                vst1q_u16(out.add(p * WIDE + h * 8), vreinterpretq_u16_f16(sum[p][h]));
+            }
         }
     }
+    P
 }
 
-#[inline(always)]
-fn store_half(sum: [float16x8_t; 2], out: &mut [f32; WIDE]) {
-    for (sum, out) in sum.into_iter().zip(out.as_chunks_mut::<8>().0) {
-        // SAFETY: NEON, with this conversion, is part of every 64-bit ARM target, and `out` has 8 values.
-        unsafe {
-            vst1q_f32(out.as_mut_ptr(), vcvt_f32_f16(vget_low_f16(sum)));
-            vst1q_f32(out.as_mut_ptr().add(4), vcvt_high_f32_f16(sum));
+/// Softmax of one row of scores. The weights go to row `r` of `to`, which holds 8 values of each of `m` rows in turn, and
+/// `used` gets a number that is not zero for every eight of them that are not all zero.
+///
+/// `weights` keeps e^(score - largest) in full precision. The result is what these have to be multiplied by.
+#[target_feature(enable = "neon,fp16")]
+unsafe fn softmax_half(
+    scores: &[u16],
+    weights: &mut [f32],
+    to: &mut [u16],
+    m: usize,
+    r: usize,
+    used: &mut [u16],
+) -> f32 {
+    let (scores, weights) = (scores.as_chunks::<16>().0, weights.as_chunks_mut::<16>().0);
+    // SAFETY: the features are on, and every array has the values that are read or written. The places in `to` are checked.
+    unsafe {
+        let load = |p: *const u16| vreinterpretq_f16_u16(vld1q_u16(p));
+        let mut max = load([HALF_LOWEST; 8].as_ptr());
+        for x in scores {
+            max = vmaxq_f16(max, vmaxq_f16(load(x.as_ptr()), load(x.as_ptr().add(8))));
         }
+        let max = vdupq_n_f32(vmaxvq_f32(vmaxq_f32(
+            vcvt_f32_f16(vget_low_f16(max)),
+            vcvt_high_f32_f16(max),
+        )));
+        // The same four running sums as in `softmax_rows`.
+        let mut sum = [vdupq_n_f32(0.); 4];
+        for (x, w) in scores.iter().zip(weights.iter_mut()) {
+            let (a, b) = (load(x.as_ptr()), load(x.as_ptr().add(8)));
+            let x = [
+                vcvt_f32_f16(vget_low_f16(a)),
+                vcvt_high_f32_f16(a),
+                vcvt_f32_f16(vget_low_f16(b)),
+                vcvt_high_f32_f16(b),
+            ];
+            for i in 0..4 {
+                let e = exp4_or_tiny(vsubq_f32(x[i], max));
+                vst1q_f32(w.as_mut_ptr().add(i * 4), e);
+                sum[i] = vaddq_f32(sum[i], e);
+            }
+        }
+        let scale = 1. / vaddvq_f32(vaddq_f32(vaddq_f32(sum[0], sum[1]), vaddq_f32(sum[2], sum[3])));
+        for (i, (w, used)) in weights.as_flattened().as_chunks::<8>().0.iter().zip(used).enumerate() {
+            let low = vcvt_f16_f32(vmulq_n_f32(vld1q_f32(w.as_ptr()), scale));
+            let both = vcvt_high_f16_f32(low, vmulq_n_f32(vld1q_f32(w.as_ptr().add(4)), scale));
+            let both = vreinterpretq_u16_f16(both);
+            *used |= vmaxvq_u16(both);
+            vst1q_u16(to[(i * m + r) * 8..][..8].as_mut_ptr(), both);
+        }
+        scale
     }
 }
 
@@ -1562,20 +1635,24 @@ fn store_half(sum: [float16x8_t; 2], out: &mut [f32; WIDE]) {
 /// Rounds to the nearest half, ties to even. Too large becomes infinity.
 fn f32_to_f16(from: &[f32], to: &mut [u16]) {
     assert_eq!(from.len(), to.len());
-    let convert = |from: &[f32; 8], to: &mut [u16; 8]| {
-        // SAFETY: NEON, with this conversion, is part of every 64-bit ARM target. Both arrays hold 8 values.
-        unsafe {
-            let low = vcvt_f16_f32(vld1q_f32(from.as_ptr()));
-            let both = vcvt_high_f16_f32(low, vld1q_f32(from.as_ptr().add(4)));
-            vst1q_u16(to.as_mut_ptr(), vreinterpretq_u16_f16(both));
-        }
-    };
     let ((from, from_rest), (to, to_rest)) = (from.as_chunks::<8>(), to.as_chunks_mut::<8>());
-    from.iter().zip(to).for_each(|(from, to)| convert(from, to));
-    let (mut last, mut out) = ([0.; 8], [0; 8]);
-    last[..from_rest.len()].copy_from_slice(from_rest);
-    convert(&last, &mut out);
-    to_rest.copy_from_slice(&out[..to_rest.len()]);
+    from.iter().zip(to).for_each(|(from, to)| to_half(from, to));
+    if !from_rest.is_empty() {
+        let (mut last, mut out) = ([0.; 8], [0; 8]);
+        last[..from_rest.len()].copy_from_slice(from_rest);
+        to_half(&last, &mut out);
+        to_rest.copy_from_slice(&out[..to_rest.len()]);
+    }
+}
+
+#[inline(always)]
+fn to_half(from: &[f32; 8], to: &mut [u16; 8]) {
+    // SAFETY: NEON, with this conversion, is part of every 64-bit ARM target. Both arrays hold 8 values.
+    unsafe {
+        let low = vcvt_f16_f32(vld1q_f32(from.as_ptr()));
+        let both = vcvt_high_f16_f32(low, vld1q_f32(from.as_ptr().add(4)));
+        vst1q_u16(to.as_mut_ptr(), vreinterpretq_u16_f16(both));
+    }
 }
 
 fn f16_to_f32(from: &[u16], to: &mut [f32]) {
@@ -1590,10 +1667,12 @@ fn f16_to_f32(from: &[u16], to: &mut [f32]) {
     };
     let ((from, from_rest), (to, to_rest)) = (from.as_chunks::<8>(), to.as_chunks_mut::<8>());
     from.iter().zip(to).for_each(|(from, to)| convert(from, to));
-    let (mut last, mut out) = ([0; 8], [0.; 8]);
-    last[..from_rest.len()].copy_from_slice(from_rest);
-    convert(&last, &mut out);
-    to_rest.copy_from_slice(&out[..to_rest.len()]);
+    if !from_rest.is_empty() {
+        let (mut last, mut out) = ([0; 8], [0.; 8]);
+        last[..from_rest.len()].copy_from_slice(from_rest);
+        convert(&last, &mut out);
+        to_rest.copy_from_slice(&out[..to_rest.len()]);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1661,23 +1740,37 @@ fn weighted_sum_9(rows: [&[f32]; 9], kernel: &[f32], bias: &[f32], y: &mut [f32]
     assert_eq!(kernel.len(), 9 * channels);
     assert_eq!(bias.len(), channels);
     assert!(rows.iter().all(|r| r.len() == channels));
-    let whole = channels / 4 * 4;
-    for c in (0..whole).step_by(4) {
-        // SAFETY: NEON is part of every 64-bit ARM target, and c + 4 <= channels, which all lengths were checked against.
-        unsafe {
-            let mut sum = vld1q_f32(bias.as_ptr().add(c));
-            for i in 0..9 {
-                sum = vfmaq_f32(
-                    sum,
-                    vld1q_f32(rows[i].as_ptr().add(c)),
-                    vld1q_f32(kernel.as_ptr().add(i * channels + c)),
-                );
-            }
-            vst1q_f32(y.as_mut_ptr().add(c), sum);
-        }
+    // 18 addresses are needed for every step, so a step does as much as it can: 16 channels, then 4.
+    let whole = channels / 16 * 16;
+    for c in (0..whole).step_by(16) {
+        // SAFETY: c + 16 <= channels, which all lengths were checked against.
+        unsafe { sum_9_at::<4>(&rows, kernel, bias, y, c) };
     }
-    for c in whole..channels {
+    let fours = channels / 4 * 4;
+    for c in (whole..fours).step_by(4) {
+        // SAFETY: c + 4 <= channels.
+        unsafe { sum_9_at::<1>(&rows, kernel, bias, y, c) };
+    }
+    for c in fours..channels {
         y[c] = (0..9).fold(bias[c], |sum, i| rows[i][c].mul_add(kernel[i * channels + c], sum));
+    }
+}
+
+/// Channels c to c + 4 `V` of the sum.
+#[inline(always)]
+unsafe fn sum_9_at<const V: usize>(rows: &[&[f32]; 9], kernel: &[f32], bias: &[f32], y: &mut [f32], c: usize) {
+    // SAFETY: NEON is part of every 64-bit ARM target. The caller has checked that all slices reach that far.
+    unsafe {
+        let mut sum: [float32x4_t; V] = std::array::from_fn(|v| vld1q_f32(bias.as_ptr().add(c + v * 4)));
+        for i in 0..9 {
+            let (row, kernel) = (rows[i].as_ptr().add(c), kernel.as_ptr().add(i * y.len() + c));
+            for v in 0..V {
+                sum[v] = vfmaq_f32(sum[v], vld1q_f32(row.add(v * 4)), vld1q_f32(kernel.add(v * 4)));
+            }
+        }
+        for v in 0..V {
+            vst1q_f32(y.as_mut_ptr().add(c + v * 4), sum[v]);
+        }
     }
 }
 
@@ -1791,25 +1884,74 @@ fn exp4_below_zero(x: float32x4_t) -> float32x4_t {
     }
 }
 
+/// Adding this to a small number rounds it to a whole number n and leaves n + 128 in the lowest bits. Shifted to the exponent
+/// these make 2^(n + 1). So [`exp_parts`] works with half of e^r. Halving a number is exact, and nothing else changes.
+const ROUND: f32 = 12_582_912. + 128.;
+
+/// 2^(n + 1) and e^r / 2, with e^x = 2^n * e^r as in [`split_exp`] and to the same bits. `NEGATED`: the same for e^-x. For x from
+/// -87.4 to 87.4.
+#[inline(always)]
+fn exp_parts<const NEGATED: bool>(x: float32x4_t) -> (float32x4_t, float32x4_t) {
+    let sign = if NEGATED { -1. } else { 1. };
+    // SAFETY: NEON is part of every 64-bit ARM target.
+    unsafe {
+        let shifted = vaddq_f32(vmulq_n_f32(x, sign * std::f32::consts::LOG2_E), vdupq_n_f32(ROUND));
+        let n = vsubq_f32(shifted, vdupq_n_f32(ROUND));
+        let power = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vreinterpretq_s32_f32(shifted)));
+        // Negated, this is -r, and the polynomial takes that into account.
+        let r = vfmsq_n_f32(x, n, sign * 0.693_359_4);
+        let r = vfmsq_n_f32(r, n, sign * -2.121_944_4e-4);
+        let mut e = vdupq_n_f32(0.5 * 0.008_290_306);
+        for c in [0.041_897_975, 0.166_676_37, 0.499_991_5, 0.999_999_7, 1.] {
+            let c = vdupq_n_f32(0.5 * c);
+            e = if NEGATED {
+                vfmsq_f32(c, e, r)
+            } else {
+                vfmaq_f32(c, e, r)
+            };
+        }
+        (power, e)
+    }
+}
+
+/// e^x for x up to 0. Below -87.3 it stays at about 1e-38 instead of becoming zero, which no half can tell apart.
+#[inline(always)]
+fn exp4_or_tiny(x: float32x4_t) -> float32x4_t {
+    // SAFETY: NEON is part of every 64-bit ARM target.
+    unsafe {
+        let (power, e) = exp_parts::<false>(vmaxq_f32(x, vdupq_n_f32(EXP_LOW)));
+        vmulq_f32(e, power)
+    }
+}
+
 /// Beyond this a sigmoid is as good as 0 or 1, and e^x still is an ordinary number.
 const SIGMOID_END: f32 = 87.;
+
+/// 1 / (1 + e^-x) for x that is not below -[`SIGMOID_END`].
+#[inline(always)]
+fn sigmoid4_from_low(x: float32x4_t) -> float32x4_t {
+    // SAFETY: NEON is part of every 64-bit ARM target.
+    unsafe {
+        let one = vdupq_n_f32(1.);
+        let (power, e) = exp_parts::<true>(vminq_f32(x, vdupq_n_f32(SIGMOID_END)));
+        vdivq_f32(one, vfmaq_f32(one, e, power))
+    }
+}
 
 #[inline(always)]
 fn sigmoid4(x: float32x4_t) -> float32x4_t {
     // SAFETY: NEON is part of every 64-bit ARM target.
-    unsafe {
-        let one = vdupq_n_f32(1.);
-        let end = vdupq_n_f32(SIGMOID_END);
-        let (n, e) = split_exp(vnegq_f32(vmaxq_f32(vminq_f32(x, end), vnegq_f32(end))));
-        vdivq_f32(one, vfmaq_f32(one, e, power(n)))
-    }
+    unsafe { sigmoid4_from_low(vmaxq_f32(x, vdupq_n_f32(-SIGMOID_END))) }
 }
 
 /// x * sigmoid(x). Far below zero x stops at the same end, or the largest inputs would outgrow the tiny sigmoid.
 #[inline(always)]
 fn silu4(x: float32x4_t) -> float32x4_t {
     // SAFETY: NEON is part of every 64-bit ARM target.
-    unsafe { vmulq_f32(vmaxq_f32(x, vdupq_n_f32(-SIGMOID_END)), sigmoid4(x)) }
+    unsafe {
+        let x = vmaxq_f32(x, vdupq_n_f32(-SIGMOID_END));
+        vmulq_f32(x, sigmoid4_from_low(x))
+    }
 }
 
 fn silu(x: &mut [f32]) {

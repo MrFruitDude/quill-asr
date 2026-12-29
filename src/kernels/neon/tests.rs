@@ -185,6 +185,51 @@ fn choices(step: usize) -> Vec<Choice> {
     all
 }
 
+/// The shorter way to a sigmoid and to the weights of the attention gives the bits of the plain one.
+#[test]
+fn neon_exponentials_keep_their_bits() {
+    let four = |x: float32x4_t| -> [u32; 4] {
+        let mut y = [0f32; 4];
+        // SAFETY: NEON is part of every 64-bit ARM target, and `y` has 4 values.
+        unsafe { vst1q_f32(y.as_mut_ptr(), x) };
+        y.map(f32::to_bits)
+    };
+    let plain_sigmoid = |x: float32x4_t| {
+        // SAFETY: NEON is part of every 64-bit ARM target.
+        unsafe {
+            let (one, end) = (vdupq_n_f32(1.), vdupq_n_f32(SIGMOID_END));
+            let (n, e) = split_exp(vnegq_f32(vmaxq_f32(vminq_f32(x, end), vnegq_f32(end))));
+            vdivq_f32(one, vfmaq_f32(one, e, power(n)))
+        }
+    };
+    let mut random = Random(5);
+    for i in 0..3_000_000u32 {
+        // Every size from tiny to far outside, and a fine walk through the middle.
+        let x = match i % 3 {
+            0 => random.value() * 100.,
+            1 => random.value() * 8.,
+            _ => f32::from_bits((random.next() >> 32) as u32),
+        };
+        if x.is_nan() {
+            continue;
+        }
+        // SAFETY: NEON is part of every 64-bit ARM target.
+        unsafe {
+            let all = vdupq_n_f32(x);
+            assert_eq!(four(sigmoid4(all)), four(plain_sigmoid(all)), "sigmoid of {x}");
+            let low = vmaxq_f32(all, vdupq_n_f32(-SIGMOID_END));
+            assert_eq!(
+                four(silu4(all)),
+                four(vmulq_f32(low, plain_sigmoid(all))),
+                "silu of {x}"
+            );
+            if x <= 0. && x >= EXP_LOW {
+                assert_eq!(four(exp4_or_tiny(all)), four(exp4_below_zero(all)), "e^{x}");
+            }
+        }
+    }
+}
+
 /// q = softmax(q * k^T) * v for one row, in f64.
 fn slow_attention(q: &[f32], k: &[f32], v: &[f32], stride: usize, t: usize) -> (Vec<f64>, Vec<f64>) {
     let row = |x: &[f32], i: usize| x[i * stride..][..q.len()].to_vec();
@@ -726,6 +771,25 @@ fn neon_speed() {
         crate::kernels::matmul(&packed, black_box(&x[..768]), 1, None, &mut y[..2304], &mut scratch);
         black_box(&mut y);
     });
+    let (w, x9, offset) = (random.values(256 * 9), random.values(64 * 9), random.values(256));
+    let packed = Packed::from_f32_with(&BACKEND, &w, 256, 9, Format::F32);
+    let mut y = vec![0.; 64 * 256];
+    report("matmul f32 9->256 x64 with bias", (256 * 9 * 64) as f64, single, || {
+        crate::kernels::matmul(&packed, black_box(&x9), 64, Some(&offset), &mut y, &mut scratch);
+        black_box(&mut y);
+    });
+    // One query over 60 tokens, as in the decoder: scores, then sums.
+    let (a, b, mut c) = (random.values(128), random.values(128 * 128), vec![0.; 128]);
+    report(
+        "gemm_f32 1 x 128 x 60 and 1 x 60 x 128",
+        (2 * 128 * 60) as f64,
+        single,
+        || {
+            gemm_f32(1, 60, 128, black_box(&a), 128, &b, 64, &mut c, 60, &mut buffers);
+            gemm_f32(1, 128, 60, black_box(&a), 60, &b, 128, &mut c, 128, &mut buffers);
+            black_box(&mut c);
+        },
+    );
     let (kernel, bias) = (random.values(9 * 768), random.values(768));
     let mut y = vec![0.; 125 * 768];
     report("depthwise_9 125 x 768", (125 * 768 * 9) as f64, single, || {
