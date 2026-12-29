@@ -6,6 +6,7 @@ mod chunk;
 pub mod config;
 mod decoder;
 mod encoder;
+mod guess;
 #[allow(unsafe_code)]
 pub mod kernels;
 pub mod live;
@@ -22,6 +23,7 @@ use audio::Wav;
 use config::Config;
 use decoder::{Cache, Sequence, largest};
 use encoder::{Input, Past};
+use guess::Guesses;
 use kernels::Format;
 use pack::{ModelFile, Recorder};
 use std::ops::Range;
@@ -134,6 +136,8 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 
 /// How many pieces of a long recording are written at the same time.
 const TOGETHER: usize = 4;
+/// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.
+const GUESSES: usize = 7;
 
 /// The working memory for one clip at a time. Keep it for the next clip.
 pub struct Session<'a> {
@@ -141,6 +145,9 @@ pub struct Session<'a> {
     pub workers: Vec<Worker>,
     /// Finished clips: neighbouring frames at least this similar (cosine) share their feed-forward in the encoder.
     pub share: Option<f32>,
+    /// Where something close to the text is known, at most this many tokens of it are checked in one step. 0 for one token after
+    /// the other. The texts are the same with any number.
+    pub guesses: usize,
     rotary: encoder::Rotary,
     /// One for a short clip, up to [`TOGETHER`] for a long one.
     pieces: Vec<Piece>,
@@ -157,7 +164,10 @@ struct Piece {
     memory: Range<usize>,
     frames: usize,
     cache: Cache,
+    /// While a step runs, the last `guessed` of them are only guesses.
     tokens: Vec<u32>,
+    guessed: usize,
+    guesses: Guesses,
     /// Tokens the decoder has seen.
     seen: usize,
     done: bool,
@@ -175,6 +185,8 @@ impl Piece {
                 frames: 0,
                 cache: Cache::new(&model.config.decoder),
                 tokens: Vec::new(),
+                guessed: 0,
+                guesses: Guesses::default(),
                 seen: 0,
                 done: true,
                 limit: 0,
@@ -182,8 +194,39 @@ impl Piece {
         }
         let piece = &mut pieces[i];
         (piece.seen, piece.done, piece.limit) = (0, true, model.config.max_tokens);
+        (piece.guesses, piece.guessed) = (Guesses::default(), 0);
         piece.cache.clear();
         piece
+    }
+
+    /// Puts guesses behind the text. The last token that is allowed needs none after it.
+    fn guess(&mut self) {
+        let room = self.limit.saturating_sub(self.tokens.len() + 1);
+        let guesses = self.guesses.next(room);
+        self.guessed = guesses.len();
+        self.tokens.extend_from_slice(guesses);
+    }
+
+    /// Goes through the scores after the last certain token and after every guess, up to the first guess that is wrong. Returns
+    /// how many tokens that gave.
+    fn check(&mut self, scores: &[f32], vocab: usize, end: u32) -> usize {
+        let known = self.tokens.len() - self.guessed;
+        let mut right = 0;
+        for scores in scores.chunks_exact(vocab) {
+            let (next, at) = (largest(scores) as u32, known + right);
+            self.done = next == end || at + 1 >= self.limit;
+            if self.done || self.tokens.get(at) != Some(&next) {
+                self.tokens.truncate(at);
+                self.tokens.push(next);
+                break;
+            }
+            right += 1;
+        }
+        self.cache.accept(right, self.frames);
+        self.guesses.learn(self.guessed, right);
+        self.guesses.see(&self.tokens[known..]);
+        (self.seen, self.guessed) = (known + right, 0);
+        right + 1
     }
 }
 
@@ -193,6 +236,7 @@ impl<'a> Session<'a> {
             model,
             workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
             share: None,
+            guesses: GUESSES,
             rotary: encoder::Rotary::new(&model.config.encoder),
             pieces: Vec::new(),
             logits: Vec::new(),
@@ -200,12 +244,20 @@ impl<'a> Session<'a> {
     }
 
     pub fn transcribe(&mut self, wav: &mut Wav, request: &Request) -> Result<Transcript> {
+        self.transcribe_like(wav, request, &[])
+    }
+
+    /// The same text in less time, if `likely` is close to it: for every piece the tokens after the prompt, from another run or
+    /// from anywhere else. Pieces without any are written as always.
+    pub fn transcribe_like(&mut self, wav: &mut Wav, request: &Request, likely: &[Vec<u32>]) -> Result<Transcript> {
         let prompt = self.model.prompt(request)?;
         let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
         while at < wav.len {
             let mut count = 0;
             while at < wav.len && count < TOGETHER {
                 at += self.listen(count, wav, at, &prompt)?;
+                let likely = likely.get(tokens.len() + count).cloned();
+                self.pieces[count].guesses = Guesses::new(likely, self.guesses);
                 count += 1;
             }
             self.write(count, &NEVER);
@@ -320,11 +372,13 @@ impl<'a> Session<'a> {
     }
 
     /// Goes on writing after `tokens` about encoder frames, which may come in several parts. Returns all tokens and the latest
-    /// frame that one of the new ones looked at most, or nothing if it was stopped. It writes at most `most` new ones.
+    /// frame that one of the new ones looked at most, or nothing if it was stopped. It writes at most `most` new ones. The
+    /// guesses have seen what there is of the text.
     fn answer(
         &mut self,
         encoded: &[&[f32]],
         tokens: Vec<u32>,
+        guesses: Guesses,
         most: usize,
         stop: &AtomicBool,
     ) -> Option<(Vec<u32>, usize)> {
@@ -332,6 +386,7 @@ impl<'a> Session<'a> {
         let piece = Piece::fresh(&mut self.pieces, 0, model);
         let known: usize = encoded.iter().map(|x| x.len()).sum();
         piece.frames = known / model.config.encoder.width;
+        piece.guesses = guesses;
         let size = model.decoder.space(piece.frames);
         let (x, memory) = room(&mut piece.arena, known + size).split_at_mut(known);
         let mut at = 0;
@@ -356,11 +411,13 @@ impl<'a> Session<'a> {
         let pieces = &mut self.pieces[..count];
         self.workers[0].start();
         loop {
+            pieces.iter_mut().filter(|p| !p.done).for_each(Piece::guess);
             let mut sequences: Vec<Sequence> = pieces
                 .iter_mut()
                 .filter(|p| !p.done)
                 .map(|p| Sequence {
                     tokens: &p.tokens[p.seen..],
+                    guesses: p.guessed,
                     memory: &p.arena[p.memory.clone()],
                     frames: p.frames,
                     cache: &mut p.cache,
@@ -372,14 +429,138 @@ impl<'a> Session<'a> {
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            let logits = room(&mut self.logits, sequences.len() * vocab);
+            let rows: usize = sequences.iter().map(|s| 1 + s.guesses).sum();
+            let mut logits = room(&mut self.logits, rows * vocab);
             self.model.decoder.step(&mut sequences, logits, &mut self.workers[0]);
-            for (p, logits) in pieces.iter_mut().filter(|p| !p.done).zip(logits.chunks_exact(vocab)) {
-                p.seen = p.tokens.len();
-                let next = largest(logits) as u32;
-                p.tokens.push(next);
-                p.done = next == config.end_token || p.tokens.len() >= p.limit;
+            self.workers[0].steps[0] += 1;
+            for p in pieces.iter_mut().filter(|p| !p.done) {
+                let scores = logits.split_off_mut(..(1 + p.guessed) * vocab);
+                let written = p.check(scores.expect("rows for each"), vocab, config.end_token);
+                self.workers[0].steps[1] += written;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::tests::Random;
+
+    const VOCAB: usize = 40;
+    const PROMPT: [u32; 3] = [5, 6, 7];
+
+    /// A small model that writes nonsense, but always the same.
+    fn model(format: Format) -> Model {
+        let mut source = Random::new();
+        source.1 = format;
+        let config = &mut source.0;
+        (config.vocab, config.max_tokens) = (VOCAB, 48);
+        config.decoder = config::Stack {
+            layers: 3,
+            width: 32,
+            inner: 48,
+            heads: 4,
+            kv_heads: 2,
+            head: 16,
+            theta: 1e4,
+        };
+        Model {
+            mel: mel::Mel::new(config.mels),
+            encoder: encoder::Encoder::load(&source).unwrap(),
+            decoder: decoder::Decoder::load(&source).unwrap(),
+            tokenizer: tokenizer::Tokenizer::new((0..VOCAB).map(|_| "a"), 5),
+            config: source.0,
+        }
+    }
+
+    /// Encoder frames that no encoder has made.
+    fn frames(clip: usize) -> Vec<f32> {
+        Random::numbers(&format!("clip {clip}"), (9 + 5 * clip) * 16)
+    }
+
+    /// Texts that are more or less like `text`, down to not at all.
+    fn likely(text: &[u32]) -> Vec<Vec<u32>> {
+        let other = |t: u32| (t + 1) % VOCAB as u32;
+        let every = |n: usize, f: &dyn Fn(u32) -> Vec<u32>| -> Vec<u32> {
+            let change = |(i, &t)| if i % n == n - 1 { f(t) } else { vec![t] };
+            text.iter().enumerate().flat_map(change).collect()
+        };
+        vec![
+            text.to_vec(),
+            text[..text.len() / 2].to_vec(),
+            [text, &[9; 30]].concat(),
+            [text, text].concat(),
+            every(5, &|t| vec![other(t)]),
+            every(4, &|_| vec![]),
+            every(6, &|t| vec![t, t]),
+            every(3, &|_| vec![3]),
+            every(1, &|t| vec![other(t)]),
+            text.iter().rev().copied().collect(),
+            vec![3; 20],
+        ]
+    }
+
+    #[test]
+    fn guesses_never_change_a_text() {
+        let mut lengths = Vec::new();
+        for format in [Format::F32, Format::Q8, Format::Q4] {
+            let model = model(format);
+            let mut session = Session::new(&model, 1);
+            for clip in 0..12 {
+                let encoded = frames(clip);
+                for most in [usize::MAX, 1, 2, 9] {
+                    let mut answer = |guesses| {
+                        session.workers[0].steps = [0; 2];
+                        let answer = session.answer(&[&encoded], PROMPT.to_vec(), guesses, most, &NEVER);
+                        (answer.unwrap(), session.workers[0].steps)
+                    };
+                    let (want, [steps, written]) = answer(Guesses::default());
+                    let text = &want.0[PROMPT.len()..];
+                    assert!(steps == written && written == text.len());
+                    lengths.push(text.len());
+                    for (i, likely) in likely(text).into_iter().enumerate() {
+                        for ahead in [0, 1, 3, 7, 60] {
+                            let (got, [steps, written]) = answer(Guesses::new([likely.clone()], ahead));
+                            let what = format!("{format:?}, clip {clip}, at most {most}, guess {i}, {ahead} ahead");
+                            assert_eq!(got, want, "{what}");
+                            assert_eq!(written, text.len(), "{what}");
+                            if i == 0 && ahead == 7 {
+                                assert_eq!(steps, text.len().div_ceil(8), "{what}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Some texts end by themselves, and some are cut off.
+        let longest = 48 - PROMPT.len();
+        println!("lengths {lengths:?}");
+        assert!(lengths.contains(&longest) && lengths.iter().any(|&n| n > 9 && n < longest));
+    }
+
+    #[test]
+    fn pieces_with_and_without_guesses_go_together() {
+        let model = model(Format::Q4);
+        let mut session = Session::new(&model, 1);
+        let mut alone = |clip| session.answer(&[&frames(clip)], PROMPT.to_vec(), Guesses::default(), 40, &NEVER);
+        let want: Vec<_> = (0..3).map(|clip| alone(clip).unwrap()).collect();
+        for (i, want) in want.iter().enumerate() {
+            let encoded = frames(i);
+            let piece = Piece::fresh(&mut session.pieces, i, &model);
+            piece.frames = encoded.len() / 16;
+            let size = model.decoder.space(piece.frames);
+            let memory = room(&mut piece.arena, size);
+            model.decoder.begin(&encoded, memory, &mut session.workers);
+            (piece.memory, piece.tokens, piece.done) = (0..size, PROMPT.to_vec(), false);
+            piece.limit = PROMPT.len() + 40;
+            // Good ones, none and bad ones.
+            let likely = [want.0[PROMPT.len()..].to_vec(), vec![], vec![11; 30]];
+            piece.guesses = Guesses::new([likely[i].clone()], 5);
+        }
+        assert!(session.write(3, &NEVER));
+        for (piece, want) in session.pieces.iter().zip(&want) {
+            assert_eq!((&piece.tokens, piece.cache.farthest()), (&want.0, want.1));
         }
     }
 }

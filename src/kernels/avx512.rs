@@ -305,10 +305,11 @@ unsafe fn attention(
                 attention_weights(std::slice::from_raw_parts_mut(scores.add(r * frames), t));
             }
             let last = std::slice::from_raw_parts(scores.add((m - 1) * frames), t);
-            if first + m == n
-                && let Some(seen) = &mut seen
-            {
-                add_scaled(seen, last, 1.0);
+            if let Some(seen) = &mut seen {
+                let (to, from) = last_rows(seen.len(), m * t, (n - first - m) * t);
+                for (r, seen) in (from.start / t..m).zip(seen[to].chunks_exact_mut(t)) {
+                    add_scaled(seen, std::slice::from_raw_parts(scores.add(r * frames), t), 1.0);
+                }
             }
             let mut count = 0;
             if m == 1 {

@@ -49,7 +49,8 @@ pub struct Cache {
     /// Per layer and key head: `capacity` rows of `head`.
     values: Vec<f32>,
     rotary: Rotary,
-    /// How much the newest token looked at every encoder frame.
+    /// How much the newest tokens looked at every encoder frame: one row for the last one that was certain, and one for every
+    /// guess after it.
     look: Vec<f32>,
     /// The latest encoder frame that a token looked at most.
     farthest: usize,
@@ -75,6 +76,16 @@ impl Cache {
     /// Forgets the text.
     pub fn clear(&mut self) {
         (self.length, self.farthest) = (0, 0);
+    }
+
+    /// Ends a step: only the first `right` of its guesses were right. What is remembered of the others lies behind the end, and
+    /// the next tokens write over it.
+    pub fn accept(&mut self, right: usize, frames: usize) {
+        self.length += right;
+        for look in self.look.chunks_exact(frames.max(1)).take(1 + right) {
+            self.farthest = self.farthest.max(largest(look));
+        }
+        self.look.clear();
     }
 
     fn reserve(&mut self, tokens: usize, size: &Stack) {
@@ -103,6 +114,8 @@ impl Cache {
 pub struct Sequence<'a> {
     /// Tokens the decoder has not seen yet.
     pub tokens: &'a [u32],
+    /// How many of them, at the end, are only guesses. At least one is not.
+    pub guesses: usize,
     /// What [`Decoder::begin`] wrote for its clip.
     pub memory: &'a [f32],
     /// Its encoder frames.
@@ -170,7 +183,8 @@ impl Decoder {
         );
     }
 
-    /// Adds the new tokens of every sequence and writes what may follow, `vocab` scores per sequence.
+    /// Adds the new tokens of every sequence and writes what may follow: `vocab` scores for the last token that is certain, and as
+    /// many for every guess after it. [`Cache::accept`] has to be called before the next step.
     ///
     /// A step is limited by reading the weights from memory. Several sequences in one step read them once, and as no row of a
     /// product depends on the other rows, each gets the same scores as alone.
@@ -198,17 +212,16 @@ impl Decoder {
             }
         }
 
-        // Only the last token of each sequence says something new.
-        let count = sequences.len();
+        // Only the last token of each sequence says something new, and the guesses after it.
+        let count: usize = sequences.iter().map(|s| 1 + s.guesses).sum();
         let (last, h) = room(&mut w.space, 2 * count * width).split_at_mut(count * width);
-        let mut end = 0;
-        for (s, last) in sequences.iter_mut().zip(last.chunks_exact_mut(width)) {
+        let (mut end, mut free) = (0, &mut last[..]);
+        for s in sequences.iter_mut() {
             end += s.tokens.len();
-            last.copy_from_slice(&x[(end - 1) * width..end * width]);
-            s.cache.length += s.tokens.len();
-            let look = &mut s.cache.look;
-            s.cache.farthest = s.cache.farthest.max(largest(look));
-            look.clear();
+            let from = &x[(end - 1 - s.guesses) * width..end * width];
+            let to = free.split_off_mut(..from.len()).expect("one row for each");
+            to.copy_from_slice(from);
+            s.cache.length += s.tokens.len() - s.guesses;
         }
         kernels::rms_norm(last, self.norm.as_f32(), self.eps, h);
         kernels::matmul(&self.output, h, count, None, logits, &mut w.scratch);
@@ -323,7 +336,7 @@ impl Decoder {
             let (n, t) = (s.tokens.len(), s.frames);
             let size = kernels::attention_len(t, head);
             let memory = &s.memory[i * self.size.heads * size..];
-            s.cache.look.resize(t, 0.);
+            s.cache.look.resize((1 + s.guesses) * t, 0.);
             for (at, packed) in (0..heads).step_by(head).zip(memory.chunks_exact(size)) {
                 let seen = looking.then_some(&mut s.cache.look[..]);
                 let q = &mut q[row * heads + at..];
