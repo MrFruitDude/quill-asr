@@ -257,6 +257,7 @@ struct PastLayer {
 }
 
 /// One row per frame, with one scale for every head.
+#[derive(Default)]
 struct Rows {
     data: Vec<i8>,
     scales: Vec<f32>,
@@ -271,6 +272,9 @@ impl Rows {
         let stay = held.min(Past::MOST - new);
         self.data.copy_within((held - stay) * width..held * width, 0);
         self.scales.copy_within((held - stay) * heads..held * heads, 0);
+        // All the room there will ever be, at once. Growing by doubling would end at half as much again.
+        self.data.reserve_exact(Past::MOST * width - self.data.len());
+        self.scales.reserve_exact(Past::MOST * heads - self.scales.len());
         self.data.resize((stay + new) * width, 0);
         self.scales.resize((stay + new) * heads, 0.);
         let parts = x
@@ -303,13 +307,9 @@ impl Past {
     pub const MOST: usize = 125;
 
     pub fn new(size: &Stack, layers: Range<usize>) -> Past {
-        let rows = || Rows {
-            data: Vec::new(),
-            scales: Vec::new(),
-        };
         let layer = |_| PastLayer {
-            keys: rows(),
-            values: rows(),
+            keys: Rows::default(),
+            values: Rows::default(),
             conv: vec![0.; REACH * size.width],
         };
         Past {
@@ -341,6 +341,14 @@ impl Past {
         (self.frames, self.held) = (frame, 0);
         for layer in &mut self.layers {
             layer.conv.fill(0.);
+        }
+    }
+
+    /// Gives the memory of its rows back until there are final frames again: between two turns a call needs none.
+    pub fn release(&mut self) {
+        self.restart(0);
+        for layer in &mut self.layers {
+            (layer.keys, layer.values) = (Rows::default(), Rows::default());
         }
     }
 
