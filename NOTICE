@@ -1,0 +1,30 @@
+Quill
+Copyright 2026 MrFruitDude
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+The model
+---------
+Quill runs Cohere Transcribe 2 Nano by Cohere and Cohere Labs
+(https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), Apache License 2.0.
+The model is not included. Files made with `--pack` or tools/quantize/convert.py
+hold its weights in changed form: rounded to fewer bits, scaled and reordered.
+
+"Cohere" is a name of its owner. This project is not affiliated with or endorsed
+by Cohere.
+
+Code
+----
+The computation follows the implementation of the model in Hugging Face
+Transformers (https://github.com/huggingface/transformers, cohere_asr_v2), Apache
+License 2.0. It was written anew in Rust and, in tools/quantize/qsim.py, in PyTorch.
+
+Audio
+-----
+No audio is included. tools/quantize/get_audio.py and fix_audio.py download parts of
+these collections to fit the 4-bit weights:
+
+- FLEURS (https://huggingface.co/datasets/google/fleurs) by Alexis Conneau and
+  others, CC BY 4.0.
+- LibriSpeech (https://www.openslr.org/12/) by Vassil Panayotov, Guoguo Chen,
+  Daniel Povey and Sanjeev Khudanpur, CC BY 4.0.

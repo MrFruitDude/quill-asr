@@ -1,1 +1,17 @@
 /target*/
+/model/
+__pycache__/
+*.pyc
+.venv/
+.env*
+.ruff_cache/
+
+# Weights and sound never belong in the repository
+*.quill
+*.safetensors
+*.gguf
+*.pt
+*.wav
+*.mp3
+*.flac
+*.jsonl

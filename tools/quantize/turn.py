@@ -1,4 +1,8 @@
-"""Sharing the machine: a turn lasts at most 15 minutes if somebody else waits. TURN_START (seconds) is set by the shell script.
+"""Saving safely, and limits for a machine that others use too.
+
+Set MEMORY_GB and FREE_GB to stop above that much memory or below that much free disk. On a machine with a job queue (the
+command `fleet slot`) a turn lasts at most 15 minutes while somebody waits, counted from TURN_START in seconds. Without the
+queue there is no time limit, and no other limit unless it is set.
 
 As a program: exit code 3 if the turn is over, so a script under `set -e` stops there.
 """
@@ -11,11 +15,14 @@ import time
 
 START = float(os.environ.get("TURN_START") or time.time())
 LIMIT = 900
-MEMORY_GB = float(os.environ.get("MEMORY_GB") or 3)
-FREE_GB = float(os.environ.get("FREE_GB") or 6)
+QUEUE = shutil.which("fleet") is not None
+MEMORY_GB = float(os.environ.get("MEMORY_GB") or (3 if QUEUE else "inf"))
+FREE_GB = float(os.environ.get("FREE_GB") or (6 if QUEUE else 0))
 
 
 def others_wait():
+    if not QUEUE:
+        return False
     try:
         r = subprocess.run(["fleet", "slot"], capture_output=True, text=True, timeout=30)
         return r.returncode != 0 or any(x.strip().startswith("waiting") for x in r.stdout.splitlines())
@@ -35,7 +42,7 @@ def check(next_s=0.0):
 
 
 def memory(torch, where):
-    """GPU buffers and the process's own peak, in GB. The rule on the mini is 3 GB for both together."""
+    """GPU buffers and the process's own peak, in GB. MEMORY_GB is the limit for both together."""
     import resource
     gpu = torch.mps.driver_allocated_memory() / 1e9 if torch.backends.mps.is_available() else 0.0
     own = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1e9 if sys.platform == "darwin" else 1e6)

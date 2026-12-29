@@ -3,7 +3,7 @@
 One file holds a whole model: sizes, tokens and all weights. It comes with one of two contents:
 
 - **portable**: whole numbers and scales in plain row order, the same for every CPU. `tools/quantize/convert.py` writes it.
-- **packed**: the same numbers in the order one CPU family wants. `quill pack` writes it from a portable file, once per machine.
+- **packed**: the same numbers in the order one CPU family wants. `quill --model portable.quill --pack packed.quill` writes it, once per machine.
 
 Only a packed file is run. It is mapped into memory and used in place, so its pages are shared between processes and can be dropped by
 the system. Packing at every start would put all weights into private memory instead. Packing only moves
