@@ -6,7 +6,7 @@ use crate::kernels::{self, Bytes, Packed};
 use crate::weights::Source;
 use crate::worker::{Part, Worker, blocks, room, share};
 
-/// Encoder frames that go through the matrices together: whole parts for [`kernels::attention_pack_part`].
+/// Encoder frames that go through the matrices together: whole parts for [`kernels::kept_pack`].
 const BLOCK: usize = 2 * kernels::PACK_FRAMES;
 /// The cache of past tokens grows by this many.
 const GROWTH: usize = 32;
@@ -127,7 +127,7 @@ impl Decoder {
 
     /// Values that `begin` writes for `t` encoder frames.
     pub fn space(&self, t: usize) -> usize {
-        self.layers.len() * self.size.heads * kernels::attention_len(t, self.size.head)
+        self.layers.len() * self.size.heads * kernels::kept_len(t, self.size.head)
     }
 
     /// Starts a clip: prepares the keys and values of its encoder frames once for all tokens. `memory` gets them for every
@@ -137,7 +137,7 @@ impl Decoder {
         let width = self.size.heads * head;
         let from = self.layers[0].memory.cols();
         let t = encoded.len() / from;
-        let size = kernels::attention_len(t, head);
+        let size = kernels::kept_len(t, head);
         let layers = self.layers.len();
         share(
             workers,
@@ -161,7 +161,7 @@ impl Decoder {
                         }
                         for (at, packed) in (0..width).step_by(head).zip(memory.chunks_exact_mut(size)) {
                             let (k, v) = (&both[at..], &both[width + at..]);
-                            kernels::attention_pack_part(k, 2 * width, v, 2 * width, b.clone(), t, head, packed);
+                            kernels::kept_pack(k, 2 * width, v, 2 * width, b.clone(), t, head, packed);
                         }
                     }
                 }
@@ -321,13 +321,13 @@ impl Decoder {
         let mut row = 0;
         for s in sequences {
             let (n, t) = (s.tokens.len(), s.frames);
-            let size = kernels::attention_len(t, head);
+            let size = kernels::kept_len(t, head);
             let memory = &s.memory[i * self.size.heads * size..];
             s.cache.look.resize(t, 0.);
             for (at, packed) in (0..heads).step_by(head).zip(memory.chunks_exact(size)) {
                 let seen = looking.then_some(&mut s.cache.look[..]);
                 let q = &mut q[row * heads + at..];
-                kernels::attention(packed, t, head, q, heads, n, seen, &mut w.scratch);
+                kernels::kept_attention(packed, t, head, q, heads, n, seen, &mut w.scratch);
             }
             row += n;
         }

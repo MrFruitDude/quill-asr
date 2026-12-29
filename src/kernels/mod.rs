@@ -252,6 +252,23 @@ pub fn best() -> &'static Backend {
     })
 }
 
+/// The backend for keys and values that are made once and read many times, as the decoder's from the encoder. With
+/// `QUILL_ATTENTION=half` x86 keeps them in half precision: half the memory, slightly other results. ARM does that anyway
+/// where it can, for all attention.
+fn keeper() -> &'static Backend {
+    static KEEPER: OnceLock<&'static Backend> = OnceLock::new();
+    KEEPER.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        if best().name != "scalar"
+            && avx2::half::supported()
+            && std::env::var("QUILL_ATTENTION").is_ok_and(|v| v == "half")
+        {
+            return &avx2::half::BACKEND;
+        }
+        best()
+    })
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------
 // Weights
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -712,10 +729,17 @@ pub fn attention_pack(
     best().attention_pack(k, k_stride, v, v_stride, t, head, packed);
 }
 
-/// The same for frames `part` of `t` alone, so that nobody has to hold all of them at once. `k` and `v` start with the first
-/// frame of the part. It starts at a multiple of [`PACK_FRAMES`], and only the last part may end elsewhere.
+/// [`attention_len`] for keys and values that are kept: made once and read many times. They may have another form, so they go
+/// only to [`kept_attention`].
+pub fn kept_len(t: usize, head: usize) -> usize {
+    (keeper().attention_len)(t, head)
+}
+
+/// [`attention_pack`] for keys and values that are kept, and for frames `part` of `t` alone, so that nobody has to hold all of
+/// them at once. `k` and `v` start with the first frame of the part. It starts at a multiple of [`PACK_FRAMES`], and only the
+/// last part may end elsewhere.
 #[allow(clippy::too_many_arguments)]
-pub fn attention_pack_part(
+pub fn kept_pack(
     k: &[f32],
     k_stride: usize,
     v: &[f32],
@@ -725,7 +749,22 @@ pub fn attention_pack_part(
     head: usize,
     packed: &mut [f32],
 ) {
-    best().attention_pack_part(k, k_stride, v, v_stride, part, t, head, packed);
+    keeper().attention_pack_part(k, k_stride, v, v_stride, part, t, head, packed);
+}
+
+/// [`attention`] over keys and values that are kept.
+#[allow(clippy::too_many_arguments)]
+pub fn kept_attention(
+    packed: &[f32],
+    t: usize,
+    head: usize,
+    q: &mut [f32],
+    q_stride: usize,
+    n: usize,
+    seen: Option<&mut [f32]>,
+    scratch: &mut Scratch,
+) {
+    keeper().attention(packed, t, head, q, q_stride, n, seen, scratch);
 }
 
 /// q = softmax(q * k^T) * v for n rows, in place. A row does not depend on the other rows of the call.

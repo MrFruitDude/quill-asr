@@ -640,14 +640,30 @@ fn small_groups_of_4_bits_are_refused() {
     Packed::from_quantized(&[1; 256], &[1.0; 8], 1, 256, Format::Q4);
 }
 
-/// How far attention may be off for values around 1. Both ARM backends work in half precision where they can.
+/// How far attention may be off for values around 1. Both ARM backends work in half precision where they can. The one for x86
+/// only keeps its keys and values so.
 fn attention_limit(b: &Backend, head: usize) -> f64 {
     #[cfg(target_arch = "aarch64")]
     if b.name.starts_with("neon") && super::neon::half_attention(head) {
         return 3e-2;
     }
-    let _ = (b, head);
-    2e-5
+    let _ = head;
+    if b.name == "avx2-half" { 1e-2 } else { 2e-5 }
+}
+
+/// Every backend, and the one for keys and values that are kept in half precision.
+fn attention_backends() -> Vec<&'static Backend> {
+    let all = available();
+    #[cfg(target_arch = "x86_64")]
+    let all = [
+        all,
+        avx2::half::supported()
+            .then_some(&avx2::half::BACKEND)
+            .into_iter()
+            .collect(),
+    ]
+    .concat();
+    all
 }
 
 /// Every backend, `scalar` with the portable version included, against the definition in f64.
@@ -655,7 +671,7 @@ fn attention_limit(b: &Backend, head: usize) -> f64 {
 fn attention_matches_its_definition() {
     let mut rng = Rng(13);
     let mut s = Scratch::new();
-    for b in available() {
+    for b in attention_backends() {
         // The largest error, with the strict limit and with the other one.
         let mut worst = [0.0f64; 2];
         for case in 0..60 {
@@ -722,7 +738,7 @@ fn attention_matches_its_definition() {
 #[test]
 fn attention_can_be_prepared_in_parts() {
     let mut rng = Rng(15);
-    for b in available() {
+    for b in attention_backends() {
         for (t, head) in [(1, 96), (16, 128), (31, 96), (33, 20), (90, 5), (318, 128), (438, 96)] {
             let (sk, sv) = (head + rng.below(5), head + rng.below(5));
             let (k, v) = (rng.normals(t * sk, 1.0), rng.normals(t * sv, 1.0));
@@ -747,7 +763,7 @@ fn attention_can_be_prepared_in_parts() {
 fn attention_with_nearly_all_weight_on_few_frames() {
     let mut rng = Rng(14);
     let mut s = Scratch::new();
-    for b in available() {
+    for b in attention_backends() {
         for (t, head, n) in [(438, 128, 7), (40, 96, 25), (17, 20, 30), (1, 96, 2), (16, 16, 4)] {
             let k = rng.normals(t * head, 4.0);
             let v = rng.normals(t * head, 1.0);
