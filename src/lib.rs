@@ -587,7 +587,8 @@ mod tests {
                     let mut plain = Session::new(&model, threads);
                     let mut small = Session::new(&model, threads);
                     // From nothing up to all of the decoder stays in memory.
-                    let limits = (0..6).map(|i| i * (OWN + shelf::READING + i * decoder / 2));
+                    let some = (0..8).map(|i| OWN + i * decoder / 4);
+                    let limits = some.chain([0, usize::MAX]);
                     for limit in limits {
                         small.limit_memory(limit).unwrap();
                         for clip in 0..3 {

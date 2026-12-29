@@ -3,7 +3,7 @@ use crate::Result;
 use crate::config::Stack;
 use crate::encoder::{FeedForward, Rotary};
 use crate::kernels::{self, Bytes, Packed};
-use crate::shelf::{READING, Shelf, product};
+use crate::shelf::{Shelf, product};
 use crate::weights::Source;
 use crate::worker::{Part, Worker, blocks, room, share};
 
@@ -169,10 +169,7 @@ impl Decoder {
         for layer in &self.layers {
             layer.memory.bytes().release();
         }
-        let missing = match self.weights().saturating_sub(room) {
-            0 => 0,
-            missing => missing + READING,
-        };
+        let missing = self.weights().saturating_sub(room);
         let by_use: Vec<&Packed> = self
             .layers
             .iter()

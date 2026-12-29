@@ -8,12 +8,10 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-/// A piece of a matrix with about this many bytes is read at once. Tests have small matrices.
+/// At most about this many bytes of a matrix are read at once, and an eighth at least. Tests have small matrices.
 const PIECE: usize = if cfg!(test) { 8 << 10 } else { 1 << 20 };
 /// Buffers for such pieces: one is in use while the other is being filled.
 const BUFFERS: usize = 2;
-/// What they take.
-pub const READING: usize = BUFFERS * (PIECE + PIECE / 16);
 
 pub struct Shelf {
     disk: Arc<Disk>,
@@ -118,15 +116,18 @@ impl Shelf {
         self.ask_for(buffer.unwrap_or_default());
     }
 
-    /// Leaves at least `missing` bytes of these matrices on the disk, those of the first ones first. `by_use` are all of them in
-    /// the order in which [`Shelf::product`] will need them, again and again.
+    /// Leaves so much of these matrices on the disk, those of the first ones first, that `missing` bytes of memory become free.
+    /// `by_use` are all of them in the order in which [`Shelf::product`] will need them, again and again.
     pub fn leave(&mut self, first: &[&Packed], by_use: &[&Packed], missing: usize) {
-        let (mut left, mut matrices) = (missing, Vec::new());
+        // Large pieces cost less per byte, but their buffers take room too, and what they take has to be read as well.
+        let size = (missing / 4).clamp(PIECE / 8, PIECE);
+        let buffers = if missing > 0 { BUFFERS * (size + size / 16) } else { 0 };
+        let (mut left, mut matrices) = (missing + buffers, Vec::new());
         for weight in first {
             if left == 0 {
                 break;
             }
-            let mut pieces = cut(weight);
+            let mut pieces = cut(weight, size);
             for piece in pieces.iter_mut().rev() {
                 piece.read = left > 0;
                 left = left.saturating_sub(piece.weight.bytes().len());
@@ -212,11 +213,11 @@ pub fn product(
     (shelf.matrices[m], shelf.part) = (matrix, part);
 }
 
-/// Cuts a matrix into pieces of about [`PIECE`] bytes, or leaves it whole if this CPU's kernels store it in another way.
-fn cut(weight: &Packed) -> Vec<Piece> {
+/// Cuts a matrix into pieces of about `size` bytes, or leaves it whole if this CPU's kernels store it in another way.
+fn cut(weight: &Packed, size: usize) -> Vec<Piece> {
     let all = weight.rows();
     let per_row = weight.bytes().len().div_ceil(all.max(1));
-    let step = (PIECE / per_row.max(1) / kernels::CUT_ROWS).max(1) * kernels::CUT_ROWS;
+    let step = (size / per_row.max(1) / kernels::CUT_ROWS).max(1) * kernels::CUT_ROWS;
     let piece = |start: usize| {
         let rows = start..(start + step).min(all);
         let weight = weight.cut(rows.clone())?;
