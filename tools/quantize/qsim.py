@@ -1,4 +1,4 @@
-"""Cohere Transcribe 2 Nano, forward pass of one clip, with the exact rounding that the integer kernels will do.
+"""Cohere Transcribe 2, any size, forward pass of one clip, with the exact rounding that the integer kernels will do.
 
 Every matrix product goes through Model.lin. Weights are replaced by q * scale, inputs by round(x / s) * s with one
 scale per row and block of 128. An integer kernel computes sum(q_w * q_x) exactly and multiplies the scales in f32, so
@@ -6,6 +6,7 @@ the only difference between this and the Rust kernels is f32 rounding (about 1e-
 """
 import json
 import math
+import os
 import re
 import struct
 
@@ -172,15 +173,30 @@ class Weights:
         return torch.frombuffer(bytearray(self.f.read(b - a)), dtype=torch.bfloat16).reshape(t["shape"]).float()
 
 
-def matrix_names():
+class Sizes:
+    """What `config.json` beside the weights says."""
+
+    def __init__(self, weights):
+        with open(os.path.join(os.path.dirname(weights), "config.json"), encoding="utf-8") as f:
+            c = json.load(f)
+        e, d = c["encoder_config"], c["decoder_config"]
+        self.enc, self.dec = e["num_hidden_layers"], d["num_hidden_layers"]
+        self.width, self.heads = e["hidden_size"], e["num_attention_heads"]
+        self.head = self.width // self.heads
+        self.d_heads, self.d_kv, self.d_head = d["num_attention_heads"], d["num_key_value_heads"], d["head_dim"]
+        self.channels = e["subsampling_conv_channels"]
+        self.flat = self.channels * e["num_mel_bins"] // e["subsampling_factor"]
+
+
+def matrix_names(enc, dec):
     out = ["encoder.pre_encode.conv.3", "encoder.pre_encode.conv.6", "encoder.pre_encode.out"]
-    for i in range(24):
+    for i in range(enc):
         p = f"encoder.layers.{i}."
         for k in ("feed_forward1", "feed_forward2"):
             out += [f"{p}{k}.{m}_proj" for m in ("gate", "up", "down")]
         out += [f"{p}self_attn.linear_{m}" for m in ("q", "k", "v", "out")]
         out += [f"{p}conv.pointwise_conv{m}" for m in (1, 2)]
-    for i in range(4):
+    for i in range(dec):
         p = f"{D}layers.{i}."
         for k in ("self_attention", "cross_attention"):
             out += [f"{p}{k}.{m}_proj" for m in "qkvo"]
@@ -188,20 +204,20 @@ def matrix_names():
     return out + [D + "embedding.token_embedding"]
 
 
-NAMES = matrix_names()
 EMB = D + "embedding.token_embedding"
 FOLDED = re.compile(r"cross_attention\.[kv]_proj$")
 
 
 class Model:
     def __init__(self, path, device, decoder=True):
-        self.w, self.dev = Weights(path), device
+        self.w, self.dev, self.size = Weights(path), device, Sizes(path)
+        self.names = matrix_names(self.size.enc, self.size.dec)
         self.mat, self.spec, self.bias, self.v = {}, {}, {}, {}
         self.act = None      # (bits, block) of the inputs, or None
         self.act_skip = None  # regex of matrices that keep f32 inputs
         self.hook = None
         self.override = {}   # name -> f32 matrix that replaces the checkpoint's (fitted weights)
-        for n in NAMES:
+        for n in self.names:
             if not decoder and n.startswith(D):
                 continue
             self.mat[n] = self.raw(n).to(device)
@@ -212,10 +228,10 @@ class Model:
             if k.startswith("aux_ctc") or k.startswith("preprocessor") or k.endswith("num_batches_tracked"):
                 continue
             n = k.rsplit(".", 1)[0]
-            if n not in NAMES and "encoder_bridge" not in k and (decoder or not k.startswith(D)):
+            if n not in self.names and "encoder_bridge" not in k and (decoder or not k.startswith(D)):
                 self.v[k] = self.w[k].to(device)
-        self.rope_e = self.rope(96, 1024)
-        self.rope_d = self.rope(128, 1024)
+        self.rope_e = self.rope(self.size.head, 1024)
+        self.rope_d = self.rope(self.size.d_head, 1024)
 
     def rope(self, d, n):
         f = torch.outer(torch.arange(n).float(), 1.0 / 10000.0 ** (torch.arange(0, d, 2).float() / d))
@@ -224,16 +240,16 @@ class Model:
     def raw(self, n):
         w = self.w[n + ".weight"]
         w = w.reshape(w.shape[0], w.shape[1])
-        if FOLDED.search(n):  # keys and values straight from the encoder's 768, without the bridge
+        if FOLDED.search(n):  # keys and values straight from the encoder's frames, without the bridge
             w = w @ self.w[D + "encoder_bridge.weight"]
         if n == "encoder.pre_encode.out":  # the engine's column order: frequency outer, channel inner
-            w = w.reshape(-1, 256, 16).transpose(1, 2).reshape(-1, 4096)
+            w = w.reshape(len(w), self.size.channels, -1).transpose(1, 2).reshape(len(w), -1)
         return w
 
     def set(self, spec_of, imp=None):
         """spec_of(name) -> None, (bits, block, search) or a tuple with a tag for fitted weights. Only changes are redone."""
         size = 0
-        for n in NAMES:
+        for n in self.names:
             s = spec_of(n)
             if s != self.spec[n]:
                 if s is not None and len(s) > 3:
@@ -278,13 +294,13 @@ class Model:
         x = mel.to(self.dev)[None, None]
         x = F.silu(F.conv2d(x, v[c + "0.weight"], v[c + "0.bias"], 2, 1))
         for dw, pw in ((2, 3), (5, 6)):
-            x = F.conv2d(x, v[f"{c}{dw}.weight"], v[f"{c}{dw}.bias"], 2, 1, groups=256)
+            x = F.conv2d(x, v[f"{c}{dw}.weight"], v[f"{c}{dw}.bias"], 2, 1, groups=self.size.channels)
             x = F.silu(self.lin(f"{c}{pw}", x[0].permute(1, 2, 0))).permute(2, 0, 1)[None]
-        return self.lin("encoder.pre_encode.out", x[0].permute(1, 2, 0).reshape(x.shape[2], 4096))
+        return self.lin("encoder.pre_encode.out", x[0].permute(1, 2, 0).reshape(x.shape[2], self.size.flat))
 
     def encode(self, mel):
         x = self.subsample(mel)
-        for i in range(24):
+        for i in range(self.size.enc):
             x = self.block(i, x)
         return self.norm("encoder.final_norm", x)
 
@@ -295,57 +311,59 @@ class Model:
         p, t = f"encoder.layers.{i}.", x.shape[0]
         x = x + 0.5 * self.ff(p + "feed_forward1", self.norm(p + "norm_feed_forward1", x))
         h = self.norm(p + "norm_self_att", x)
-        q, k, u = (self.lin(f"{p}self_attn.linear_{m}", h).view(t, 8, 96).transpose(0, 1) for m in "qkv")
+        z = self.size
+        q, k, u = (self.lin(f"{p}self_attn.linear_{m}", h).view(t, z.heads, z.head).transpose(0, 1) for m in "qkv")
         h = self.attention(i, self.norm(p + "self_attn.q_norm", q), self.norm(p + "self_attn.k_norm", k), u)
-        x = x + self.lin(p + "self_attn.linear_out", h.transpose(0, 1).reshape(t, 768))
+        x = x + self.lin(p + "self_attn.linear_out", h.transpose(0, 1).reshape(t, z.width))
         h = F.glu(self.lin(p + "conv.pointwise_conv1", self.norm(p + "norm_conv", x)), -1)
         x = x + self.lin(p + "conv.pointwise_conv2", F.silu(self.depthwise(i, h)))
         return x + 0.5 * self.ff(p + "feed_forward2", self.norm(p + "norm_feed_forward2", x))
 
     def attention(self, i, q, k, u):
-        """q, k (normed, not yet rotated) and u (values): heads x frames x 96. Returns heads x frames x 96."""
+        """q, k (normed, not yet rotated) and u (values): heads x frames x head. Returns the same."""
         return F.scaled_dot_product_attention(self.rot(q, self.rope_e)[None], self.rot(k, self.rope_e)[None], u[None])[0]
 
     def depthwise(self, i, h):
-        """The convolution over time with its BatchNorm. h: frames x 768, after the GLU."""
+        """The convolution over time with its BatchNorm. h: frames x width, after the GLU."""
         v, p = self.v, f"encoder.layers.{i}.conv."
         b = p + "batch_norm."
-        h = F.conv1d(h.T[None], v[p + "depthwise_conv.weight"], v[p + "depthwise_conv.bias"], 1, 4, groups=768)[0].T
+        w, bias = v[p + "depthwise_conv.weight"], v[p + "depthwise_conv.bias"]
+        h = F.conv1d(h.T[None], w, bias, 1, 4, groups=self.size.width)[0].T
         return (h - v[b + "running_mean"]) * torch.rsqrt(v[b + "running_var"] + 1e-5) * v[b + "weight"] + v[b + "bias"]
 
     def cross(self, enc):
-        out, t = [], enc.shape[0]
-        for i in range(4):
+        out, t, z = [], enc.shape[0], self.size
+        for i in range(z.dec):
             p = f"{D}layers.{i}.cross_attention."
-            k = self.norm(p + "k_norm", self.lin(p + "k_proj", enc).view(t, 8, 128).transpose(0, 1))
-            out.append((k, self.lin(p + "v_proj", enc).view(t, 8, 128).transpose(0, 1)))
+            k = self.norm(p + "k_norm", self.lin(p + "k_proj", enc).view(t, z.d_heads, z.d_head).transpose(0, 1))
+            out.append((k, self.lin(p + "v_proj", enc).view(t, z.d_heads, z.d_head).transpose(0, 1)))
         return out
 
     def decode(self, tokens, cross, cache=None):
         """tokens: list of ids after what is in the cache. Returns the last hidden states, one per token."""
         x = self.mat[EMB][torch.tensor(tokens, device=self.dev)]
-        n = len(tokens)
-        for i in range(4):
+        n, heads, kv, head = len(tokens), self.size.d_heads, self.size.d_kv, self.size.d_head
+        for i in range(self.size.dec):
             p = f"{D}layers.{i}."
             h = self.norm(p + "self_norm", x)
             a = p + "self_attention."
             past = cache[i] if cache is not None and cache[i] is not None else None
             st = past[0].shape[1] if past is not None else 0
-            q = self.rot(self.norm(a + "q_norm", self.lin(a + "q_proj", h).view(n, 8, 128).transpose(0, 1)), self.rope_d, st)
-            k = self.rot(self.norm(a + "k_norm", self.lin(a + "k_proj", h).view(n, 4, 128).transpose(0, 1)), self.rope_d, st)
-            u = self.lin(a + "v_proj", h).view(n, 4, 128).transpose(0, 1)
+            q = self.rot(self.norm(a + "q_norm", self.lin(a + "q_proj", h).view(n, heads, head).transpose(0, 1)), self.rope_d, st)
+            k = self.rot(self.norm(a + "k_norm", self.lin(a + "k_proj", h).view(n, kv, head).transpose(0, 1)), self.rope_d, st)
+            u = self.lin(a + "v_proj", h).view(n, kv, head).transpose(0, 1)
             if past is not None:
                 k, u = torch.cat([past[0], k], 1), torch.cat([past[1], u], 1)
             if cache is not None:
                 cache[i] = (k, u)
-            h = F.scaled_dot_product_attention(q[None], k.repeat_interleave(2, 0)[None], u.repeat_interleave(2, 0)[None],
-                                               is_causal=n > 1)[0]
-            x = x + self.lin(a + "o_proj", h.transpose(0, 1).reshape(n, 1024))
+            k, u = (x.repeat_interleave(heads // kv, 0) for x in (k, u))
+            h = F.scaled_dot_product_attention(q[None], k[None], u[None], is_causal=n > 1)[0]
+            x = x + self.lin(a + "o_proj", h.transpose(0, 1).reshape(n, heads * head))
             h = self.norm(p + "cross_norm", x)
             a = p + "cross_attention."
-            q = self.norm(a + "q_norm", self.lin(a + "q_proj", h).view(n, 8, 128).transpose(0, 1))
+            q = self.norm(a + "q_norm", self.lin(a + "q_proj", h).view(n, heads, head).transpose(0, 1))
             h = F.scaled_dot_product_attention(q[None], cross[i][0][None], cross[i][1][None])[0]
-            x = x + self.lin(a + "o_proj", h.transpose(0, 1).reshape(n, 1024))
+            x = x + self.lin(a + "o_proj", h.transpose(0, 1).reshape(n, heads * head))
             x = x + self.ff(p + "ffn", self.norm(p + "ffn_norm", x))
         return self.norm(D + "final_norm", x)
 
@@ -353,7 +371,7 @@ class Model:
         return self.lin(EMB, h)
 
     def greedy(self, cross, prompt, limit=512):
-        cache, out, step = [None] * 4, [], list(prompt)
+        cache, out, step = [None] * self.size.dec, [], list(prompt)
         while len(out) + len(prompt) < limit:
             t = int(self.logits(self.decode(step, cross, cache)[-1:]).argmax())
             if t == 3:

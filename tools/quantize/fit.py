@@ -137,7 +137,8 @@ def main():
     ref_path = f"{out}/tokens.json"
     ref = json.load(open(ref_path)) if os.path.exists(ref_path) else {}
     groups = {}
-    for n in qsim.NAMES:
+    size = qsim.Sizes(f"{model_dir}/model.safetensors")
+    for n in qsim.matrix_names(size.enc, size.dec):
         groups.setdefault(same_input(n), []).append(n)
     # six passes over the audio keep the moments of only a part of the matrices in memory
     order = list(groups)
