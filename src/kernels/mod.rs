@@ -31,6 +31,8 @@ pub mod scalar;
 pub use bytes::{Bytes, return_large_blocks};
 
 #[cfg(target_arch = "x86_64")]
+mod amx;
+#[cfg(target_arch = "x86_64")]
 pub mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx2_blocks;
@@ -223,7 +225,10 @@ pub fn available() -> Vec<&'static Backend> {
     #[cfg(target_arch = "x86_64")]
     {
         // Behind AVX2, a backend is tested but never chosen on its own.
-        let first = vnni::avx512_is_faster();
+        let (first, tiles) = (vnni::avx512_is_faster(), vnni::amx_is_faster());
+        if tiles {
+            v.push(&vnni::AMX);
+        }
         if first {
             v.push(&vnni::AVX512);
         }
@@ -232,6 +237,9 @@ pub fn available() -> Vec<&'static Backend> {
         }
         if vnni::avx512_supported() && !first {
             v.push(&vnni::AVX512);
+        }
+        if amx::supported() && !tiles {
+            v.push(&vnni::AMX);
         }
         if vnni::avx_supported() {
             v.push(&vnni::AVX);
