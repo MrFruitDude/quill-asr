@@ -1,0 +1,25 @@
+{
+ "arch": [
+  "arm",
+  "x86"
+ ],
+ "steps": [
+  "tests",
+  "lint",
+  "tokens",
+  "speed"
+ ],
+ "copies": 1,
+ "rounds": 8,
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {},
+   "patch": "p1.patch"
+  }
+ ]
+}

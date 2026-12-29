@@ -1,0 +1,109 @@
+diff --git a/FORMAT.md b/FORMAT.md
+index 22a824f..d465b59 100644
+--- a/FORMAT.md
++++ b/FORMAT.md
+@@ -65,4 +65,8 @@ into `enc.N.conv.depth`, and the columns of `sub.out` are in (frequency, channel
+ 
+ `dec.output` is also the token embedding. The file holds it once: the embedding of token `t` is row `t` of `dec.output`, times its scales.
+ 
++A feed-forward may have fewer units than the config says, in every half-step another number. The columns of `ff1.out`, `ff2.out` or `ffn.out`
++say how many: with `n` columns there, the matrix `in` before it has `2 n` rows (first all gates, then all ups) and as many biases. `n` is a multiple
++of the group, so of 128 at 4 bits.
++
+ `sub.conv` (9 inputs) is `F32`. All vectors are `f32`.
+diff --git a/src/encoder.rs b/src/encoder.rs
+index f0f1ef1..aa9a9ef 100644
+--- a/src/encoder.rs
++++ b/src/encoder.rs
+@@ -73,10 +73,12 @@ impl FeedForward {
+             true => source.linear_with_bias(name, rows, cols),
+             false => source.linear(name, rows, cols),
+         };
++        // A file may hold fewer units than the config says, and `in` has to match `out`.
++        let inner = source.inputs(&format!("{name}.out")).unwrap_or(size.inner);
+         Ok(FeedForward {
+             norm: source.vector(&format!("{name}.norm"), size.width)?,
+-            input: linear(&format!("{name}.in"), 2 * size.inner, size.width)?,
+-            output: linear(&format!("{name}.out"), size.width, size.inner)?,
++            input: linear(&format!("{name}.in"), 2 * inner, size.width)?,
++            output: linear(&format!("{name}.out"), size.width, inner)?,
+         })
+     }
+ 
+@@ -917,6 +919,15 @@ mod tests {
+         fn vector(&self, name: &str, len: usize) -> Result<Bytes> {
+             Ok(Bytes::from_f32(Random::numbers(name, len)))
+         }
++
++        /// Two of the half-steps are narrower than the config says.
++        fn inputs(&self, name: &str) -> Option<usize> {
++            match name {
++                "enc.1.ff1.out" => Some(16),
++                "enc.1.ff2.out" => Some(8),
++                _ => None,
++            }
++        }
+     }
+ 
+     /// Runs `cuts`, pairs of (frames that are final afterwards, frames heard). Returns the final frames.
+diff --git a/src/pack.rs b/src/pack.rs
+index 8c697b5..da46e20 100644
+--- a/src/pack.rs
++++ b/src/pack.rs
+@@ -172,6 +172,11 @@ impl Source for ModelFile {
+         }
+         Ok(bytes)
+     }
++
++    fn inputs(&self, name: &str) -> Option<usize> {
++        let cols = self.index["tensors"][name]["cols"].as_u64()?;
++        usize::try_from(cols).ok().filter(|&cols| cols > 0)
++    }
+ }
+ 
+ /// A source that writes down everything that is asked of it. Loading a model through it makes the file.
+@@ -259,6 +264,10 @@ impl<S: Source> Source for Recorder<'_, S> {
+         self.put(name, v.as_slice(), json!({"type": "f32"}))?;
+         Ok(v)
+     }
++
++    fn inputs(&self, name: &str) -> Option<usize> {
++        self.source.inputs(name)
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -326,6 +335,8 @@ mod tests {
+ 
+         let source = ModelFile::open(&from).unwrap();
+         let recorder = Recorder::new(&source, &to).unwrap();
++        assert_eq!(recorder.inputs("a"), Some(128));
++        assert_eq!(recorder.inputs("no such matrix"), None);
+         for name in ["a", "b"] {
+             recorder.matrix(name, 2, 128).unwrap();
+         }
+@@ -333,6 +344,7 @@ mod tests {
+         recorder.finish().unwrap();
+         let packed = ModelFile::open(&to).unwrap();
+         assert_eq!(packed.tokenizer().unwrap().piece(2), "c");
++        assert_eq!(packed.inputs("b"), Some(128));
+         for (name, (group, scales)) in [("a", four), ("b", eight)] {
+             let w = packed.matrix(name, 2, 128).unwrap();
+             for r in 0..2 {
+diff --git a/src/weights.rs b/src/weights.rs
+index fa29683..45a2113 100644
+--- a/src/weights.rs
++++ b/src/weights.rs
+@@ -35,6 +35,12 @@ pub trait Source {
+     fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed>;
+     fn vector(&self, name: &str, len: usize) -> Result<Bytes>;
+ 
++    /// The number of inputs of a matrix, where the source may differ from the config: a file can hold feed-forwards from which
++    /// units have been removed, in every half-step another number.
++    fn inputs(&self, _name: &str) -> Option<usize> {
++        None
++    }
++
+     fn linear(&self, name: &str, rows: usize, cols: usize) -> Result<Linear> {
+         Ok(Linear {
+             weight: self.matrix(name, rows, cols)?,

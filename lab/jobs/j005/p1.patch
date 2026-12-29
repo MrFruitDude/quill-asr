@@ -1,0 +1,887 @@
+diff --git a/examples/kernel_bench.rs b/examples/kernel_bench.rs
+index d69c190..5bb0414 100644
+--- a/examples/kernel_bench.rs
++++ b/examples/kernel_bench.rs
+@@ -7,6 +7,8 @@
+ //! core cycles from Linux perf events; elsewhere only the rates are shown, from wall time.
+ #[path = "perf/mod.rs"]
+ mod perf;
++#[path = "perf/probe.rs"]
++mod probe;
+ 
+ use perf::Counter;
+ use quill::kernels::{self as k, Backend, Format, Packed, Scratch};
+@@ -233,6 +235,9 @@ fn memory(b: &Bench) {
+ fn main() {
+     let mut args = std::env::args().skip(1);
+     let filter = args.next().unwrap_or_default();
++    if filter == "probe" {
++        return probe::run(&args.collect::<Vec<_>>());
++    }
+     let budget = args.next().map_or(0.3, |ms| ms.parse::<f64>().unwrap() / 1e3);
+     let b = Bench {
+         counter: Counter::new(),
+diff --git a/examples/perf/probe.rs b/examples/perf/probe.rs
+new file mode 100644
+index 0000000..ac3131d
+--- /dev/null
++++ b/examples/perf/probe.rs
+@@ -0,0 +1,205 @@
++//! Every counter for the products and helpers with the shapes and strides of the program: `kernel_bench probe [names]`.
++//! One line of JSON per case and group of counters, with the totals of all calls that were counted.
++use super::noise;
++use quill::counters::{Counters, GROUPS};
++use quill::kernels::{self as k, Bytes, Format, Packed, Quantized, Scratch};
++use std::time::{Duration, Instant};
++
++/// Weights that pass by before the same ones come again.
++const POOL: usize = 48 << 20;
++/// Encoder frames of the 25 s clip.
++const T: usize = 318;
++
++fn measure(wanted: &[String], name: &str, units: usize, mut f: impl FnMut(usize)) {
++    if !wanted.is_empty() && !wanted.iter().any(|w| name.contains(w.as_str())) {
++        return;
++    }
++    let mut i = 0;
++    let mut go = |time: u64| {
++        let (start, first) = (Instant::now(), i);
++        while i < first + 2 || start.elapsed() < Duration::from_millis(time) {
++            f(i);
++            i += 1;
++        }
++        i - first
++    };
++    for (group, _) in GROUPS {
++        let Some(counters) = Counters::open(group) else {
++            continue;
++        };
++        go(12);
++        let before = counters.read();
++        let calls = go(35);
++        let after = counters.read();
++        let mut line = serde_json::json!({"case": name, "group": group, "units": units * calls, "calls": calls});
++        for (i, name) in counters.names.iter().enumerate() {
++            line[*name] = (after[i] - before[i]).into();
++        }
++        println!("PROBE {line}");
++    }
++}
++
++/// `copies` matrices one after the other in a mapped file, as in the program.
++fn pool(rows: usize, cols: usize, copies: usize) -> Vec<Packed> {
++    let groups = rows * cols.div_ceil(128);
++    let whole = |n: usize, seed: u64, size: f32| noise(n, seed).into_iter().map(move |v| (v * size) as i16);
++    let first = Packed::from_integers(&Quantized {
++        rows,
++        cols,
++        format: Format::Q4,
++        w: whole(rows * cols, 7, 7.9).map(|v| v as i8).collect(),
++        sw: whole(groups, 8, 9000.).collect(),
++        base: vec![1e-6; rows],
++    });
++    let len = first.as_bytes().len();
++    let copies = if copies == 0 { (POOL / len).max(1) } else { copies };
++    let path = std::env::temp_dir().join(format!("probe_{}", std::process::id()));
++    std::fs::write(&path, first.as_bytes().repeat(copies)).unwrap();
++    let file = Bytes::map(&std::fs::File::open(&path).unwrap()).unwrap();
++    std::fs::remove_file(&path).unwrap();
++    (0..copies)
++        .map(|i| Packed::from_bytes(file.part(i * len..(i + 1) * len).unwrap(), rows, cols, Format::Q4).unwrap())
++        .collect()
++}
++
++#[cfg(target_arch = "x86_64")]
++fn switch(bits: u32) {
++    k::avx2::TRY.store(bits, std::sync::atomic::Ordering::Relaxed);
++}
++
++#[cfg(not(target_arch = "x86_64"))]
++fn switch(_: u32) {}
++
++/// Reads everything with four loads of 32 bytes per step, and fetches `ahead` bytes early (0: leaves that to the CPU).
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2")]
++unsafe fn read_all(data: &[f32], ahead: usize) -> i32 {
++    use std::arch::x86_64::*;
++    let mut sums = [_mm256_setzero_si256(); 4];
++    let start = data.as_ptr().cast::<u8>();
++    for at in (0..data.len() * 4 / 128 * 128).step_by(128) {
++        // SAFETY: at + 128 stays inside the data; a prefetch may point anywhere.
++        unsafe {
++            if ahead > 0 {
++                _mm_prefetch(start.wrapping_add(at + ahead).cast(), _MM_HINT_T0);
++                _mm_prefetch(start.wrapping_add(at + ahead + 64).cast(), _MM_HINT_T0);
++            }
++            for (i, sum) in sums.iter_mut().enumerate() {
++                *sum = _mm256_xor_si256(*sum, _mm256_loadu_si256(start.add(at + i * 32).cast()));
++            }
++        }
++    }
++    let all = _mm256_xor_si256(_mm256_xor_si256(sums[0], sums[1]), _mm256_xor_si256(sums[2], sums[3]));
++    _mm256_extract_epi32::<0>(all)
++}
++
++pub fn run(wanted: &[String]) {
++    // Name, outputs, inputs, rows, matrices in the pool (0: more than the last-level cache holds).
++    let products: [(&str, usize, usize, usize, usize); 10] = [
++        ("ff in", 4608, 768, 32, 0),
++        ("ff in, one matrix", 4608, 768, 32, 1),
++        ("ff out", 768, 2304, 32, 0),
++        ("attention in", 2304, 768, 32, 0),
++        ("square", 768, 768, 32, 0),
++        ("small", 192, 384, 32, 1),
++        ("tiny", 24, 384, 32, 1),
++        ("point", 256, 256, 32, 1),
++        ("decoder ff in", 6144, 1024, 1, 0),
++        ("decoder ff in, one matrix", 6144, 1024, 1, 1),
++    ];
++    for (name, rows, cols, n, copies) in products {
++        if !wanted.is_empty() && !wanted.iter().any(|w| name.contains(w.as_str())) {
++            continue;
++        }
++        let pool = pool(rows, cols, copies);
++        let (x, mut y, mut s) = (noise(n * cols, 3), vec![0.; n * rows], Scratch::new());
++        for bits in [0, 1] {
++            if bits == 1 && n == 1 {
++                continue;
++            }
++            switch(bits);
++            let name = format!("{name}{}", if bits == 1 { ", compact" } else { "" });
++            measure(&[], &name, n * rows * cols, |i| {
++                k::matmul(&pool[i % pool.len()], &x, n, None, &mut y, &mut s)
++            });
++        }
++        switch(0);
++    }
++
++    let mut s = Scratch::new();
++    for (name, head, n, stride) in [("attention", 96, T, 768), ("attention, one row", 128, 1, 1024)] {
++        let (keys, values) = (noise(T * head, 1), noise(T * head, 2));
++        let one = k::attention_len(T, head);
++        let mut packed = vec![0.; one * 32];
++        for p in packed.chunks_mut(one) {
++            k::attention_pack(&keys, head, &values, head, T, head, p);
++        }
++        let mut q = noise(n * stride, 3);
++        measure(wanted, name, 2 * n * T * head, |i| {
++            let at = i % 8 * head;
++            k::attention(
++                &packed[i % 32 * one..][..one],
++                T,
++                head,
++                &mut q[at..],
++                stride,
++                n,
++                None,
++                &mut s,
++            );
++        });
++        let (keys, values) = (noise(T * 768, 1), noise(T * 768, 2));
++        if n > 1 {
++            measure(wanted, "attention, preparing", 2 * T * head, |i| {
++                let at = i % 8 * head;
++                k::attention_pack(
++                    &keys[at..],
++                    768,
++                    &values[at..],
++                    768,
++                    T,
++                    head,
++                    &mut packed[i % 32 * one..][..one],
++                );
++            });
++        }
++    }
++
++    // SwiGLU with everything in the first-level cache, and as the program calls it.
++    let (both, mut y) = (noise(32 * 4608, 1), vec![0.; 32 * 2304]);
++    measure(wanted, "swiglu, first-level cache", 768, |_| {
++        k::swiglu(&both[..768], &both[768..1536], &mut y[..768])
++    });
++    measure(wanted, "swiglu, as called", 32 * 2304, |_| {
++        for (both, y) in both.chunks_exact(4608).zip(y.chunks_exact_mut(2304)) {
++            let (gate, up) = both.split_at(2304);
++            k::swiglu(gate, up, y);
++        }
++    });
++
++    // The depthwise convolution as the program calls it: 32 frames, each from 9 rows.
++    let (g, kernel, bias) = (noise(40 * 768, 1), noise(9 * 768, 2), noise(768, 3));
++    let mut h = vec![0.; 32 * 768];
++    measure(wanted, "depthwise", 32 * 768 * 9, |_| {
++        for (t, h) in h.chunks_exact_mut(768).enumerate() {
++            let rows = std::array::from_fn(|i| &g[(t + i) * 768..][..768]);
++            k::weighted_sum_9(rows, &kernel, &bias, h);
++        }
++    });
++    measure(wanted, "rms norm", 32 * 768, |_| {
++        k::rms_norm(&g[..32 * 768], &bias, 1e-9, &mut h)
++    });
++
++    #[cfg(target_arch = "x86_64")]
++    if k::avx2::supported() {
++        let data = noise(POOL / 4, 5);
++        let mut total = 0;
++        for ahead in [0, 512, 1024, 2048, 4096] {
++            measure(wanted, &format!("read, {ahead} ahead"), POOL, |_| {
++                // SAFETY: AVX2 was just checked.
++                total ^= unsafe { read_all(&data, ahead) };
++            });
++        }
++        std::hint::black_box(total);
++    }
++}
+diff --git a/src/counters.rs b/src/counters.rs
+new file mode 100644
+index 0000000..539ac5e
+--- /dev/null
++++ b/src/counters.rs
+@@ -0,0 +1,198 @@
++//! Hardware counters of this thread in user mode, from Linux perf events and without any crate. For measurements only: this
++//! branch is not meant to become part of the program.
++//!
++//! A group is at most four events of the counters that can count anything, beside cycles, instructions and reference cycles,
++//! which have counters of their own. So nothing has to take turns, and every number is a count, not an estimate.
++
++/// Name, kind of perf event, configuration.
++type Event = (&'static str, u32, u64);
++
++/// A raw event of the Skylake family: event, unit mask, counter mask.
++const fn raw(event: u64, umask: u64, cmask: u64) -> u64 {
++    event | umask << 8 | cmask << 24
++}
++
++const ALWAYS: [Event; 3] = [("cycles", 0, 0), ("instructions", 0, 1), ("reference", 0, 9)];
++
++pub const GROUPS: [(&str, &[Event]); 13] = [
++    ("plain", &[("page_faults", 1, 2)]),
++    (
++        "ports",
++        &[
++            ("port0", 4, raw(0xa1, 0x01, 0)),
++            ("port1", 4, raw(0xa1, 0x02, 0)),
++            ("port5", 4, raw(0xa1, 0x20, 0)),
++            ("port6", 4, raw(0xa1, 0x40, 0)),
++        ],
++    ),
++    (
++        "memory_ports",
++        &[
++            ("port2", 4, raw(0xa1, 0x04, 0)),
++            ("port3", 4, raw(0xa1, 0x08, 0)),
++            ("port4", 4, raw(0xa1, 0x10, 0)),
++            ("port7", 4, raw(0xa1, 0x80, 0)),
++        ],
++    ),
++    (
++        "slots",
++        &[
++            ("not_delivered", 4, raw(0x9c, 0x01, 0)),
++            ("issued", 4, raw(0x0e, 0x01, 0)),
++            ("retired", 4, raw(0xc2, 0x02, 0)),
++            ("recovery_cycles", 4, raw(0x0d, 0x01, 0)),
++        ],
++    ),
++    (
++        "front",
++        &[
++            ("uop_cache_uops", 4, raw(0x79, 0x08, 0)),
++            ("decoder_uops", 4, raw(0x79, 0x04, 0)),
++            ("microcode_uops", 4, raw(0x79, 0x30, 0)),
++            ("nothing_delivered_cycles", 4, raw(0x9c, 0x01, 4)),
++        ],
++    ),
++    (
++        "stalls",
++        &[
++            ("stalled", 4, raw(0xa3, 0x04, 4)),
++            ("stalled_any_load", 4, raw(0xa3, 0x14, 20)),
++            ("stalled_l1_miss", 4, raw(0xa3, 0x0c, 12)),
++            ("stalled_l2_miss", 4, raw(0xa3, 0x05, 5)),
++        ],
++    ),
++    (
++        "stalls2",
++        &[
++            ("stalled_l3_miss", 4, raw(0xa3, 0x06, 6)),
++            ("stalled_stores", 4, raw(0xa6, 0x40, 0)),
++            ("ready_none", 4, raw(0xa6, 0x01, 0)),
++            ("ready_one", 4, raw(0xa6, 0x02, 0)),
++        ],
++    ),
++    (
++        "ready",
++        &[
++            ("ready_two", 4, raw(0xa6, 0x04, 0)),
++            ("ready_three", 4, raw(0xa6, 0x08, 0)),
++            ("ready_four", 4, raw(0xa6, 0x10, 0)),
++            ("store_buffer_full", 4, raw(0xa2, 0x08, 0)),
++        ],
++    ),
++    (
++        "lines",
++        &[
++            ("l1_lines_in", 4, raw(0x51, 0x01, 0)),
++            ("l2_lines_in", 4, raw(0xf1, 0x1f, 0)),
++            ("l3_misses", 4, raw(0x2e, 0x41, 0)),
++            ("l2_demand_read_misses", 4, raw(0x24, 0x21, 0)),
++        ],
++    ),
++    (
++        "loads",
++        &[
++            ("load_l1_hit", 4, raw(0xd1, 0x01, 0)),
++            ("load_l1_miss", 4, raw(0xd1, 0x08, 0)),
++            ("load_l2_miss", 4, raw(0xd1, 0x10, 0)),
++            ("load_l3_miss", 4, raw(0xd1, 0x20, 0)),
++        ],
++    ),
++    (
++        "awkward",
++        &[
++            ("split_loads", 4, raw(0xd0, 0x41, 0)),
++            ("split_stores", 4, raw(0xd0, 0x42, 0)),
++            ("store_forward_blocked", 4, raw(0x03, 0x02, 0)),
++            ("same_4k_address", 4, raw(0x07, 0x01, 0)),
++        ],
++    ),
++    (
++        "pages",
++        &[
++            ("load_walk_cycles", 4, raw(0x08, 0x10, 1)),
++            ("load_walks", 4, raw(0x08, 0x0e, 0)),
++            ("load_second_tlb_hits", 4, raw(0x08, 0x20, 0)),
++            ("store_walk_cycles", 4, raw(0x49, 0x10, 1)),
++        ],
++    ),
++    (
++        "buffers",
++        &[
++            ("load_waits_for_line_in_flight", 4, raw(0xd1, 0x40, 0)),
++            ("fill_buffers_full", 4, raw(0x48, 0x02, 0)),
++            ("l2_queue_full", 4, raw(0xb2, 0x01, 0)),
++            ("l1_miss_cycles", 4, raw(0x48, 0x01, 1)),
++        ],
++    ),
++];
++
++/// Most numbers in a group.
++pub const MOST: usize = 7;
++pub type Counts = [u64; MOST];
++
++pub struct Counters {
++    files: Vec<i64>,
++    pub names: Vec<&'static str>,
++}
++
++#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++unsafe fn syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
++    let r;
++    // SAFETY: the callers pass valid arguments for the system call they make; the clobbers follow the x86-64 Linux ABI.
++    unsafe {
++        std::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e,
++            out("rcx") _, out("r11") _, options(nostack));
++    }
++    r
++}
++
++#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
++unsafe fn syscall(_: i64, _: i64, _: i64, _: i64, _: i64, _: i64) -> i64 {
++    -1
++}
++
++impl Counters {
++    /// Starts counting a group on this thread. Events that this CPU or kernel refuses are left out, with a note.
++    pub fn open(group: &str) -> Option<Counters> {
++        let (_, events) = GROUPS.iter().find(|(name, _)| *name == group)?;
++        let (mut files, mut names) = (Vec::new(), Vec::new());
++        for &(name, kind, config) in ALWAYS.iter().chain(*events) {
++            let mut attr = [0u64; 16];
++            attr[0] = u64::from(kind) | 128 << 32;
++            attr[1] = config;
++            attr[4] = 1 | 2 | 8; // time enabled, time running, all numbers of the group in one read
++            attr[5] = 1 << 5 | 1 << 6; // leave out kernel and hypervisor
++            let leader = files.first().copied().unwrap_or(-1);
++            // SAFETY: attr is a valid perf_event_attr of the stated size; this thread, any CPU, no flags.
++            let file = unsafe { syscall(298, attr.as_ptr() as i64, 0, -1, leader, 0) };
++            if file < 0 {
++                eprintln!("no counter for {name} in {group} (error {file})");
++                continue;
++            }
++            files.push(file);
++            names.push(name);
++        }
++        (!files.is_empty()).then_some(Counters { files, names })
++    }
++
++    pub fn read(&self) -> Counts {
++        let mut all = [0u64; 3 + MOST];
++        // SAFETY: the buffer has room for the largest group.
++        let n = unsafe { syscall(0, self.files[0], all.as_mut_ptr() as i64, size_of_val(&all) as i64, 0, 0) };
++        if n > 0 && all[1] != all[2] {
++            // The counters were shared with somebody else: say so, because the numbers are then too small.
++            static ONCE: std::sync::Once = std::sync::Once::new();
++            ONCE.call_once(|| eprintln!("counters ran {} of {} ns", all[2], all[1]));
++        }
++        std::array::from_fn(|i| all[3 + i])
++    }
++}
++
++impl Drop for Counters {
++    fn drop(&mut self) {
++        for file in self.files.iter().rev() {
++            // SAFETY: closes files that this value opened.
++            unsafe { syscall(3, *file, 0, 0, 0, 0) };
++        }
++    }
++}
+diff --git a/src/encoder.rs b/src/encoder.rs
+index f0f1ef1..8697987 100644
+--- a/src/encoder.rs
++++ b/src/encoder.rs
+@@ -20,7 +20,10 @@ use std::ops::Range;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ /// Frames that go through the matrices together.
+-const BLOCK: usize = 32;
++fn block() -> usize {
++    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *SIZE.get_or_init(|| std::env::var("QUILL_BLOCK").map_or(32, |v| v.parse().expect("a number")))
++}
+ 
+ pub struct Encoder {
+     pub size: Stack,
+@@ -693,7 +696,7 @@ fn rows<const N: usize>(
+     buffers: [&mut [f32]; N],
+ ) -> impl Iterator<Item = (Range<usize>, [&mut [f32]; N])> {
+     let mut buffers = buffers;
+-    blocks(range, BLOCK).map(move |b| {
++    blocks(range, block()).map(move |b| {
+         let parts = buffers
+             .each_mut()
+             .map(|x| x.split_off_mut(..b.len() * width).expect("too small"));
+diff --git a/src/kernels/avx2.rs b/src/kernels/avx2.rs
+index 6e2c23c..7f78202 100644
+--- a/src/kernels/avx2.rs
++++ b/src/kernels/avx2.rs
+@@ -27,6 +27,69 @@ use std::arch::x86_64::*;
+ 
+ pub static BACKEND: Backend = TABLE;
+ 
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
++
++/// Switches for measurements, from `QUILL_TRY` or set by a test program. None of them changes a result.
++pub static TRY: AtomicU32 = AtomicU32::new(u32::MAX);
++/// All sums of a panel are kept close together and copied to their places at the end.
++pub const COMPACT: u32 = 1;
++/// Time stamps between the steps of a product, see [`Lap`].
++pub const LAPS: u32 = 2;
++
++fn tries() -> u32 {
++    match TRY.load(Relaxed) {
++        u32::MAX => {
++            let bits = std::env::var("QUILL_TRY").map_or(0, |v| v.parse().expect("a number"));
++            TRY.store(bits, Relaxed);
++            bits
++        }
++        bits => bits,
++    }
++}
++
++/// Blocks of inputs at once for products with many rows, and panels that take turns with the same inputs before the next
++/// inputs come. 0: not set yet. From `QUILL_KC` (0 there: what [`blocks_at_once`] says) and `QUILL_PANELS`.
++pub static SIZES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
++
++fn sizes(usual: usize) -> (usize, usize) {
++    if SIZES[1].load(Relaxed) == 0 {
++        for (size, (name, usual)) in SIZES.iter().zip([("QUILL_KC", 0), ("QUILL_PANELS", 1)]) {
++            let value = std::env::var(name).map_or(usual, |v| v.parse().expect("a number"));
++            size.store(value, Relaxed);
++        }
++    }
++    let kc = SIZES[0].load(Relaxed) as usize;
++    (if kc == 0 { usual } else { kc }, SIZES[1].load(Relaxed) as usize)
++}
++
++/// Per step, for three kinds of matrices: 4608 outputs, 2304 inputs, all others.
++static SPENT: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
++
++/// Steps of a product with many rows.
++#[derive(Clone, Copy)]
++enum Lap {
++    Inputs,
++    Weights,
++    Rows,
++    Copy,
++}
++
++/// Time stamps so far, per step (inputs, weights, rows, copies) and kind of matrix.
++pub fn laps() -> [[u64; 3]; 4] {
++    std::array::from_fn(|i| std::array::from_fn(|kind| SPENT[i][kind].load(Relaxed)))
++}
++
++/// The time since the last stamp goes to `lap`.
++#[inline]
++fn stamp(on: bool, last: &mut u64, lap: Lap, kind: usize) {
++    if on {
++        // SAFETY: every x86-64 CPU has a time stamp counter.
++        let now = unsafe { _rdtsc() };
++        SPENT[lap as usize][kind].fetch_add(now.wrapping_sub(*last), Relaxed);
++        *last = now;
++    }
++}
++
+ /// The same as a constant, so that other backends can take over what they do not do themselves.
+ pub(super) const TABLE: Backend = Backend {
+     name: "avx2",
+@@ -1125,8 +1188,18 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
+     let data_end = data.as_ptr_range().end;
+     let q4 = w.format() == Format::Q4;
+     let nibbles = q4 && n < UNPACK_FROM;
++    let (timed, compact) = (tries() & LAPS != 0 && !nibbles, tries() & COMPACT != 0 && !nibbles);
++    let kind = match (outputs, cols) {
++        (4608, _) => 0,
++        (_, 2304) => 1,
++        _ => 2,
++    };
++    // SAFETY: as in `stamp`.
++    let mut last = if timed { unsafe { _rdtsc() } } else { 0 };
+     let packed_bytes = if q4 { CHUNK_BYTES / 2 } else { CHUNK_BYTES };
+-    let kc = blocks_at_once(w.format(), nibbles, n) * CHUNKS_PER_BLOCK;
++    let usual = blocks_at_once(w.format(), nibbles, n);
++    let (kc, group) = if nibbles { (usual, 1) } else { sizes(usual) };
++    let kc = kc * CHUNKS_PER_BLOCK;
+     let most_rows = match (q4, nibbles) {
+         (true, true) => NIBBLE_ROWS,
+         (true, false) => 4,
+@@ -1151,6 +1224,7 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
+                 }
+             }
+         }
++        stamp(timed, &mut last, Lap::Inputs, kind);
+         let x = Inputs {
+             q,
+             stride,
+@@ -1167,77 +1241,112 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
+             .cast::<i16>();
+         let start = paired.add(most * NR * 2).cast::<i32>();
+         let bytes = start.add(MOST_BLOCKS * NR).cast::<i8>();
+-        let spare = s.acc.reserve(n * NR * 4).cast::<f32>();
++        let spare = s.acc.reserve(group * n * NR * 4).cast::<f32>();
++        let (panels, ys) = (outputs.div_ceil(NR), y.as_mut_ptr());
+ 
+-        for p in 0..outputs.div_ceil(NR) {
+-            let panel = data.as_ptr().add(p * l.size);
+-            let outs = (outputs - p * NR).min(NR);
+-            let y = Out {
+-                t: y.as_mut_ptr().add(p * NR),
+-                stride: outputs,
++        for p0 in (0..panels).step_by(group) {
++            // Where panel p ends up, how many outputs it has, and whether its sums go there at once.
++            let place = |p: usize| {
++                let outs = (outputs - p * NR).min(NR);
++                let to = Out {
++                    t: ys.add(p * NR),
++                    stride: outputs,
++                };
++                (to, outs, outs == NR && !compact)
++            };
++            let near = |p: usize| Out {
++                t: spare.add((p - p0) * n * NR),
++                stride: NR,
+             };
+-            let t = if outs == NR { y } else { Out { t: spare, stride: NR } };
+-            let mut b = [0.0f32; NR];
+-            if let Some(bias) = bias {
+-                b[..outs].copy_from_slice(&bias[p * NR..][..outs]);
+-            }
+-            let end = (panel.add(l.base).cast::<f32>(), b.as_ptr());
+             let mut g0 = 0;
+             while g0 < l.chunks {
+                 let chunks = (l.chunks - g0).min(kc);
+                 let b0 = g0 / CHUNKS_PER_BLOCK;
+-                let packed = panel.add(l.weights + g0 * packed_bytes);
+-                let mut ready = Prepared {
+-                    w: packed.cast(),
+-                    sw: paired,
+-                    start: panel.add(l.start_values).cast::<i32>().wrapping_add(b0 * NR),
+-                };
+-                if !nibbles {
+-                    pair_all(panel, w.format(), g0, chunks, paired.cast());
+-                    if q4 {
+-                        unpack_q4(packed, chunks, bytes, paired, start);
+-                        (ready.w, ready.start) = (bytes, start);
++                for p in p0..(p0 + group).min(panels) {
++                    let panel = data.as_ptr().add(p * l.size);
++                    let (to, outs, direct) = place(p);
++                    let t = if direct { to } else { near(p) };
++                    let mut b = [0.0f32; NR];
++                    if let Some(bias) = bias {
++                        b[..outs].copy_from_slice(&bias[p * NR..][..outs]);
+                     }
+-                }
+-                // While these weights are in use, fetch the ones that come next, spread evenly over the work.
+-                let calls = n.div_ceil(most_rows) * chunks.div_ceil(CHUNKS_PER_BLOCK) * if nibbles { 3 } else { 1 };
+-                let next = packed.wrapping_add(chunks * packed_bytes);
+-                let mut ahead = Ahead::new(next, kc.min(l.chunks) * packed_bytes + l.weights, data_end, calls);
+-                let end = (g0 + chunks == l.chunks).then_some(end);
+-                let (first, a) = (g0 == 0, &mut ahead);
+-                let mut i = 0;
+-                while i < n {
+-                    let (x, out) = (x.at(i, b0), t.row(i));
+-                    let r = next_rows(n - i, most_rows);
+-                    if nibbles {
+-                        let sw = panel.cast::<i16>().add(b0 * NR);
+-                        match r {
+-                            1 => nibble_rows::<1>(x, packed, sw, chunks, out, first, end, a),
+-                            2 => nibble_rows::<2>(x, packed, sw, chunks, out, first, end, a),
+-                            3 => nibble_rows::<3>(x, packed, sw, chunks, out, first, end, a),
+-                            4 => nibble_rows::<4>(x, packed, sw, chunks, out, first, end, a),
+-                            _ => nibble_rows::<6>(x, packed, sw, chunks, out, first, end, a),
++                    let end = (panel.add(l.base).cast::<f32>(), b.as_ptr());
++                    let packed = panel.add(l.weights + g0 * packed_bytes);
++                    let mut ready = Prepared {
++                        w: packed.cast(),
++                        sw: paired,
++                        start: panel.add(l.start_values).cast::<i32>().wrapping_add(b0 * NR),
++                    };
++                    if !nibbles {
++                        pair_all(panel, w.format(), g0, chunks, paired.cast());
++                        if q4 {
++                            unpack_q4(packed, chunks, bytes, paired, start);
++                            (ready.w, ready.start) = (bytes, start);
+                         }
++                    }
++                    stamp(timed, &mut last, Lap::Weights, kind);
++                    // While these weights are in use, fetch the ones that come next, spread evenly over the work.
++                    let calls = n.div_ceil(most_rows) * chunks.div_ceil(CHUNKS_PER_BLOCK) * if nibbles { 3 } else { 1 };
++                    let (next, bytes_next) = if group == 1 {
++                        let next = packed.wrapping_add(chunks * packed_bytes);
++                        (next, kc.min(l.chunks) * packed_bytes + l.weights)
+                     } else {
+-                        match (q4, r) {
+-                            (true, 1) => rows::<1, 8>(x, &ready, chunks, out, first, end, a),
+-                            (true, 2) => rows::<2, 8>(x, &ready, chunks, out, first, end, a),
+-                            (true, 3) => rows::<3, 8>(x, &ready, chunks, out, first, end, a),
+-                            (true, _) => rows::<4, 8>(x, &ready, chunks, out, first, end, a),
+-                            (false, 1) => rows::<1, 2>(x, &ready, chunks, out, first, end, a),
+-                            (false, 2) => rows::<2, 2>(x, &ready, chunks, out, first, end, a),
+-                            (false, _) => rows::<3, 2>(x, &ready, chunks, out, first, end, a),
++                        let (p, g) = if p + 1 < (p0 + group).min(panels) {
++                            (p + 1, g0)
++                        } else if g0 + chunks < l.chunks {
++                            (p0, g0 + chunks)
++                        } else {
++                            (p + 1, 0)
++                        };
++                        let next = data.as_ptr().wrapping_add(p * l.size + l.weights + g * packed_bytes);
++                        (next, (l.chunks - g).min(kc) * packed_bytes)
++                    };
++                    let mut ahead = Ahead::new(next, bytes_next, data_end, calls);
++                    let end = (g0 + chunks == l.chunks).then_some(end);
++                    let (first, a) = (g0 == 0, &mut ahead);
++                    let mut i = 0;
++                    while i < n {
++                        let (x, out) = (x.at(i, b0), t.row(i));
++                        let r = next_rows(n - i, most_rows);
++                        if nibbles {
++                            let sw = panel.cast::<i16>().add(b0 * NR);
++                            match r {
++                                1 => nibble_rows::<1>(x, packed, sw, chunks, out, first, end, a),
++                                2 => nibble_rows::<2>(x, packed, sw, chunks, out, first, end, a),
++                                3 => nibble_rows::<3>(x, packed, sw, chunks, out, first, end, a),
++                                4 => nibble_rows::<4>(x, packed, sw, chunks, out, first, end, a),
++                                _ => nibble_rows::<6>(x, packed, sw, chunks, out, first, end, a),
++                            }
++                        } else {
++                            match (q4, r) {
++                                (true, 1) => rows::<1, 8>(x, &ready, chunks, out, first, end, a),
++                                (true, 2) => rows::<2, 8>(x, &ready, chunks, out, first, end, a),
++                                (true, 3) => rows::<3, 8>(x, &ready, chunks, out, first, end, a),
++                                (true, _) => rows::<4, 8>(x, &ready, chunks, out, first, end, a),
++                                (false, 1) => rows::<1, 2>(x, &ready, chunks, out, first, end, a),
++                                (false, 2) => rows::<2, 2>(x, &ready, chunks, out, first, end, a),
++                                (false, _) => rows::<3, 2>(x, &ready, chunks, out, first, end, a),
++                            }
+                         }
++                        i += r;
+                     }
+-                    i += r;
++                    stamp(timed, &mut last, Lap::Rows, kind);
+                 }
+                 g0 += chunks;
+             }
+-            if outs < NR {
+-                for i in 0..n {
+-                    std::ptr::copy_nonoverlapping(spare.add(i * NR), y.row(i).t, outs);
++            for p in p0..(p0 + group).min(panels) {
++                let (to, outs, direct) = place(p);
++                for i in 0..if direct { 0 } else { n } {
++                    let (from, to) = (near(p).row(i).t, to.row(i).t);
++                    if outs < NR {
++                        std::ptr::copy_nonoverlapping(from, to, outs);
++                    } else {
++                        // A fixed size becomes three plain vector copies.
++                        to.cast::<[f32; NR]>().write_unaligned(from.cast::<[f32; NR]>().read());
++                    }
+                 }
+             }
++            stamp(timed, &mut last, Lap::Copy, kind);
+         }
+     }
+ }
+diff --git a/src/kernels/bytes.rs b/src/kernels/bytes.rs
+index efe0697..d588950 100644
+--- a/src/kernels/bytes.rs
++++ b/src/kernels/bytes.rs
+@@ -24,11 +24,34 @@ enum Owner {
+ #[repr(C, align(64))]
+ struct Line([u8; 64]);
+ 
++/// For measurements: the same bytes in other kinds of pages, by `QUILL_PAGES`.
++fn other_pages(map: memmap2::Mmap) -> std::io::Result<memmap2::Mmap> {
++    #[cfg(target_os = "linux")]
++    {
++        use memmap2::Advice;
++        let kind = std::env::var("QUILL_PAGES").unwrap_or_default();
++        match kind.as_str() {
++            "touched" => map.advise(Advice::PopulateRead)?,
++            "advised" => map.advise(Advice::HugePage)?,
++            "small" | "large" => {
++                // Room to begin at a multiple of 2 MB is not needed: the kernel places large maps there by itself.
++                let mut copy = memmap2::MmapMut::map_anon(map.len())?;
++                copy.advise(if kind == "large" { Advice::HugePage } else { Advice::NoHugePage })?;
++                copy.copy_from_slice(&map);
++                return copy.make_read_only();
++            }
++            _ => {}
++        }
++    }
++    Ok(map)
++}
++
+ impl Bytes {
+     pub fn map(file: &File) -> std::io::Result<Bytes> {
+         // SAFETY: the map is read-only. Changing or cutting the file while it is mapped would be undefined behaviour, so
+         // files are only ever replaced by renaming a finished one over them, which leaves the mapped one alone.
+         let map = unsafe { memmap2::Mmap::map(file)? };
++        let map = other_pages(map)?;
+         Ok(Bytes {
+             range: 0..map.len(),
+             owner: Owner::File(Arc::new(map)),
+diff --git a/src/kernels/mod.rs b/src/kernels/mod.rs
+index 1a06c78..7af4d61 100644
+--- a/src/kernels/mod.rs
++++ b/src/kernels/mod.rs
+@@ -38,6 +38,14 @@ pub mod vnni;
+ #[cfg(target_arch = "aarch64")]
+ pub mod neon;
+ 
++/// For measurements: time stamps spent in the steps of the quantized products with many rows, see `avx2::Lap`.
++pub fn avx2_laps() -> [[u64; 3]; 4] {
++    #[cfg(target_arch = "x86_64")]
++    return avx2::laps();
++    #[cfg(not(target_arch = "x86_64"))]
++    [[0; 3]; 4]
++}
++
+ #[cfg(test)]
+ mod tests;
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+index be3a02f..e849040 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4,6 +4,8 @@
+ pub mod audio;
+ mod chunk;
+ pub mod config;
++#[allow(unsafe_code)]
++pub mod counters;
+ mod decoder;
+ mod encoder;
+ #[allow(unsafe_code)]
+diff --git a/src/main.rs b/src/main.rs
+index 799a84e..7199434 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -203,6 +203,22 @@ fn run() -> Result<()> {
+             eprintln!("  {:<20} {spent:8.3} s {share:5.1} %", format!("{part:?}"));
+         }
+         eprintln!("  {:<20} {all:8.3} s, {:.2} times real time", "all", seconds / all);
++        // One line per part for a script: seconds, then the counters of the group.
++        if let Some(p) = &session.workers[0].profile
++            && let Some(counters) = &p.counters
++        {
++            for part in PARTS {
++                let mut line = serde_json::json!({"part": format!("{part:?}"), "seconds": p.seconds[part as usize]});
++                for (name, count) in counters.names.iter().zip(p.counts[part as usize]) {
++                    line[*name] = count.into();
++                }
++                eprintln!("COUNTS {line}");
++            }
++        }
++        let laps = quill::kernels::avx2_laps();
++        if laps != [[0; 3]; 4] {
++            eprintln!("LAPS {laps:?}");
++        }
+         let [left, rows] = session.workers[0].rows;
+         if rows > 0 {
+             eprintln!("  feed-forward rows left: {:.1} %", 100. * left as f64 / rows as f64);
+diff --git a/src/worker.rs b/src/worker.rs
+index 669ddaa..efb24d7 100644
+--- a/src/worker.rs
++++ b/src/worker.rs
+@@ -1,4 +1,5 @@
+ //! What one thread owns, and how frames are shared out among threads.
++use crate::counters::{Counters, Counts, MOST};
+ use crate::kernels::Scratch;
+ use cpu_time::ThreadTime;
+ use std::collections::BTreeMap;
+@@ -55,6 +56,13 @@ impl Worker {
+             let now = clock();
+             p.seconds[part as usize] += now.saturating_sub(p.last).as_secs_f64();
+             p.last = now;
++            if let Some(counters) = &p.counters {
++                let now = counters.read();
++                for (i, sum) in p.counts[part as usize].iter_mut().enumerate() {
++                    *sum += now[i] - p.last_counts[i];
++                }
++                p.last_counts = now;
++            }
+         }
+     }
+ 
+@@ -62,6 +70,9 @@ impl Worker {
+     pub fn start(&mut self) {
+         if let Some(p) = &mut self.profile {
+             p.last = clock();
++            if let Some(counters) = &p.counters {
++                p.last_counts = counters.read();
++            }
+         }
+     }
+ }
+@@ -74,6 +85,9 @@ fn clock() -> Duration {
+ pub struct Profile {
+     last: Duration,
+     pub seconds: [f64; PARTS.len()],
++    pub counters: Option<Counters>,
++    last_counts: Counts,
++    pub counts: [Counts; PARTS.len()],
+ }
+ 
+ impl Profile {
+@@ -81,6 +95,11 @@ impl Profile {
+         Profile {
+             last: Duration::ZERO,
+             seconds: [0.; PARTS.len()],
++            counters: std::env::var("QUILL_EVENTS")
++                .ok()
++                .and_then(|group| Counters::open(&group)),
++            last_counts: [0; MOST],
++            counts: [[0; MOST]; PARTS.len()],
+         }
+     }
+ }

@@ -1,0 +1,1020 @@
+diff --git a/README.md b/README.md
+index 3bfd9dc..0bf6181 100644
+--- a/README.md
++++ b/README.md
+@@ -63,7 +63,7 @@ Run `quill --help` for all of them.
+ 
+ - **Weights** are stored with 4 or 8 bits and unpacked inside the inner loops. Inputs are rounded to 8 bits, with one scale for every 128 values, because some of them are far larger than the rest.
+ - **The packed file** is mapped into memory and used in place. Nothing is converted at the start. [FORMAT.md](FORMAT.md) describes it.
+-- **Live calls.** The model was trained on whole recordings. The lower half of its encoder runs while somebody speaks, in steps of about two seconds. When the speaker pauses, the upper half and the decoder run over the whole turn and write the final text. No training was needed.
++- **Live calls.** The model was trained on whole recordings. The lower half of its encoder runs while somebody speaks, in steps of about two seconds. When the speaker pauses, the upper half and the decoder run over the whole turn and write the final text. No training was needed. Every text is close to the one before it, so the decoder checks several tokens of that one in a single step. The words are exactly those it would write one by one.
+ 
+ ## Tests
+ 
+diff --git a/src/decoder.rs b/src/decoder.rs
+index fdf54ad..4b82b4c 100644
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -49,7 +49,8 @@ pub struct Cache {
+     /// Per layer and key head: `capacity` rows of `head`.
+     values: Vec<f32>,
+     rotary: Rotary,
+-    /// How much the newest token looked at every encoder frame.
++    /// How much the newest tokens looked at every encoder frame: one row for the last one that was certain, and one for every
++    /// guess after it.
+     look: Vec<f32>,
+     /// The latest encoder frame that a token looked at most.
+     farthest: usize,
+@@ -77,6 +78,16 @@ impl Cache {
+         (self.length, self.farthest) = (0, 0);
+     }
+ 
++    /// Ends a step: only the first `right` of its guesses were right. What is remembered of the others lies behind the end, and
++    /// the next tokens write over it.
++    pub fn accept(&mut self, right: usize, frames: usize) {
++        self.length += right;
++        for look in self.look.chunks_exact(frames.max(1)).take(1 + right) {
++            self.farthest = self.farthest.max(largest(look));
++        }
++        self.look.clear();
++    }
++
+     fn reserve(&mut self, tokens: usize, size: &Stack) {
+         self.rotary.reserve(tokens);
+         if tokens <= self.capacity {
+@@ -103,6 +114,8 @@ impl Cache {
+ pub struct Sequence<'a> {
+     /// Tokens the decoder has not seen yet.
+     pub tokens: &'a [u32],
++    /// How many of them, at the end, are only guesses. At least one is not.
++    pub guesses: usize,
+     /// What [`Decoder::begin`] wrote for its clip.
+     pub memory: &'a [f32],
+     /// Its encoder frames.
+@@ -170,7 +183,8 @@ impl Decoder {
+         );
+     }
+ 
+-    /// Adds the new tokens of every sequence and writes what may follow, `vocab` scores per sequence.
++    /// Adds the new tokens of every sequence and writes what may follow: `vocab` scores for the last token that is certain, and as
++    /// many for every guess after it. [`Cache::accept`] has to be called before the next step.
+     ///
+     /// A step is limited by reading the weights from memory. Several sequences in one step read them once, and as no row of a
+     /// product depends on the other rows, each gets the same scores as alone.
+@@ -198,17 +212,16 @@ impl Decoder {
+             }
+         }
+ 
+-        // Only the last token of each sequence says something new.
+-        let count = sequences.len();
++        // Only the last token of each sequence says something new, and the guesses after it.
++        let count: usize = sequences.iter().map(|s| 1 + s.guesses).sum();
+         let (last, h) = room(&mut w.space, 2 * count * width).split_at_mut(count * width);
+-        let mut end = 0;
+-        for (s, last) in sequences.iter_mut().zip(last.chunks_exact_mut(width)) {
++        let (mut end, mut free) = (0, &mut last[..]);
++        for s in sequences.iter_mut() {
+             end += s.tokens.len();
+-            last.copy_from_slice(&x[(end - 1) * width..end * width]);
+-            s.cache.length += s.tokens.len();
+-            let look = &mut s.cache.look;
+-            s.cache.farthest = s.cache.farthest.max(largest(look));
+-            look.clear();
++            let from = &x[(end - 1 - s.guesses) * width..end * width];
++            let to = free.split_off_mut(..from.len()).expect("one row for each");
++            to.copy_from_slice(from);
++            s.cache.length += s.tokens.len() - s.guesses;
+         }
+         kernels::rms_norm(last, self.norm.as_f32(), self.eps, h);
+         kernels::matmul(&self.output, h, count, None, logits, &mut w.scratch);
+@@ -323,7 +336,7 @@ impl Decoder {
+             let (n, t) = (s.tokens.len(), s.frames);
+             let size = kernels::attention_len(t, head);
+             let memory = &s.memory[i * self.size.heads * size..];
+-            s.cache.look.resize(t, 0.);
++            s.cache.look.resize((1 + s.guesses) * t, 0.);
+             for (at, packed) in (0..heads).step_by(head).zip(memory.chunks_exact(size)) {
+                 let seen = looking.then_some(&mut s.cache.look[..]);
+                 let q = &mut q[row * heads + at..];
+diff --git a/src/encoder.rs b/src/encoder.rs
+index f0f1ef1..8195610 100644
+--- a/src/encoder.rs
++++ b/src/encoder.rs
+@@ -853,16 +853,16 @@ fn around(r: usize, length: usize) -> Range<usize> {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
+     use super::*;
+     use crate::kernels::Format;
+     use crate::tokenizer::Tokenizer;
+ 
+     /// A small network with random weights.
+-    struct Random(Config);
++    pub(crate) struct Random(pub Config, pub Format);
+ 
+     impl Random {
+-        fn new() -> Random {
++        pub(crate) fn new() -> Random {
+             let size = Stack {
+                 layers: 3,
+                 width: 16,
+@@ -872,7 +872,7 @@ mod tests {
+                 head: 8,
+                 theta: 1e4,
+             };
+-            Random(Config {
++            let config = Config {
+                 mels: 16,
+                 sub_channels: 4,
+                 encoder: size.clone(),
+@@ -881,10 +881,11 @@ mod tests {
+                 end_token: 3,
+                 max_tokens: 16,
+                 eps: 1e-9,
+-            })
++            };
++            Random(config, Format::F32)
+         }
+ 
+-        fn numbers(name: &str, count: usize) -> Vec<f32> {
++        pub(crate) fn numbers(name: &str, count: usize) -> Vec<f32> {
+             let mut seed = name
+                 .bytes()
+                 .fold(7u32, |s, b| s.wrapping_mul(31).wrapping_add(b.into()));
+@@ -911,7 +912,7 @@ mod tests {
+ 
+         fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed> {
+             let w = Random::numbers(name, rows * cols);
+-            Ok(Packed::from_f32(&w, rows, cols, Format::F32))
++            Ok(Packed::from_f32(&w, rows, cols, self.1))
+         }
+ 
+         fn vector(&self, name: &str, len: usize) -> Result<Bytes> {
+diff --git a/src/guess.rs b/src/guess.rs
+new file mode 100644
+index 0000000..528cb9c
+--- /dev/null
++++ b/src/guess.rs
+@@ -0,0 +1,130 @@
++//! Guesses for the next tokens.
++//!
++//! A decoder step reads all its weights from memory, whether for one token or for ten. So whoever knows roughly what the text
++//! will be hands over several tokens at once. The step then says for each of them what should follow, and those that agree are
++//! kept. A row of a product never depends on the other rows, so the text is the one that single steps would have given, however
++//! bad the guesses are. Bad ones only cost time.
++
++/// How far from the expected place a token is looked for.
++const NEAR: usize = 4;
++
++/// Texts that are probably close to the one being written, the best one first.
++#[derive(Default)]
++pub struct Guesses {
++    texts: Vec<Likely>,
++    /// Tokens to guess at once: `most` while they are right, fewer after a mistake.
++    reach: usize,
++    most: usize,
++}
++
++struct Likely {
++    tokens: Vec<u32>,
++    /// Where the text being written should go on.
++    at: usize,
++    /// The last token written stands right before that place.
++    sure: bool,
++}
++
++impl Guesses {
++    /// At most `most` tokens at once. 0 for no guesses at all.
++    pub fn new(texts: impl IntoIterator<Item = Vec<u32>>, most: usize) -> Guesses {
++        let likely = |tokens| Likely {
++            tokens,
++            at: 0,
++            sure: true,
++        };
++        Guesses {
++            texts: texts.into_iter().filter(|t| !t.is_empty()).map(likely).collect(),
++            reach: most,
++            most,
++        }
++    }
++
++    /// These tokens were written.
++    pub fn see(&mut self, tokens: &[u32]) {
++        for text in &mut self.texts {
++            tokens.iter().for_each(|&t| text.see(t));
++        }
++    }
++
++    /// What may come next, up to `room` tokens.
++    pub fn next(&self, room: usize) -> &[u32] {
++        let Some(text) = self.texts.iter().find(|t| t.sure && t.at < t.tokens.len()) else {
++            return &[];
++        };
++        let rest = &text.tokens[text.at..];
++        &rest[..rest.len().min(self.reach).min(room)]
++    }
++
++    /// Of `guessed` tokens the first `right` ones were right.
++    pub fn learn(&mut self, guessed: usize, right: usize) {
++        if guessed > 0 {
++            self.reach = match right == guessed {
++                true => 2 * self.reach,
++                false => right / 2 + 1,
++            };
++            self.reach = self.reach.min(self.most);
++        }
++    }
++}
++
++impl Likely {
++    fn see(&mut self, token: u32) {
++        let here = |at: usize| self.tokens.get(at) == Some(&token);
++        // A word more or a word less, and the texts go on together.
++        let near = (0..=NEAR).flat_map(|d| [Some(self.at + d), self.at.checked_sub(d)]);
++        let found = near.flatten().find(|&at| here(at));
++        self.sure = found.is_some();
++        self.at = found.unwrap_or(self.at).saturating_add(1).min(self.tokens.len());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_text_is_followed_over_small_differences() {
++        let mut g = Guesses::new([vec![1, 2, 3, 4, 5, 6, 7, 8]], 3);
++        assert_eq!(g.next(9), [1, 2, 3]);
++        assert_eq!(g.next(2), [1, 2]);
++        g.see(&[1, 2]);
++        assert_eq!(g.next(9), [3, 4, 5]);
++        // Another token instead of 3: nobody knows how it goes on, until 4 comes.
++        g.see(&[30]);
++        assert!(g.next(9).is_empty());
++        g.see(&[4]);
++        assert_eq!(g.next(9), [5, 6, 7]);
++        // One token more than expected.
++        g.see(&[50, 5]);
++        assert_eq!(g.next(9), [6, 7, 8]);
++        // One less.
++        g.see(&[7]);
++        assert_eq!(g.next(9), [8]);
++        g.see(&[8, 9, 10]);
++        assert!(g.next(9).is_empty());
++    }
++
++    #[test]
++    fn the_second_text_helps_where_the_first_one_ends() {
++        let mut g = Guesses::new([vec![], vec![1, 2, 9], vec![1, 2, 3, 4]], 8);
++        g.see(&[1]);
++        assert_eq!(g.next(8), [2, 9]);
++        g.see(&[2, 3]);
++        assert_eq!(g.next(8), [4]);
++    }
++
++    #[test]
++    fn mistakes_make_guesses_short() {
++        let mut g = Guesses::new([vec![1; 100]], 8);
++        g.learn(8, 3);
++        assert_eq!(g.next(100).len(), 2);
++        g.learn(2, 0);
++        assert_eq!(g.next(100).len(), 1);
++        for want in [2, 4, 8, 8] {
++            g.learn(1, 1);
++            assert_eq!(g.next(100).len(), want);
++        }
++        assert!(Guesses::new([vec![1; 100]], 0).next(100).is_empty());
++    }
++}
+diff --git a/src/kernels/avx2.rs b/src/kernels/avx2.rs
+index 6e2c23c..9d1a42d 100644
+--- a/src/kernels/avx2.rs
++++ b/src/kernels/avx2.rs
+@@ -1692,10 +1692,11 @@ unsafe fn attention(
+                 attention_weights(std::slice::from_raw_parts_mut(scores.add(r * frames), t));
+             }
+             let last = std::slice::from_raw_parts(scores.add((m - 1) * frames), t);
+-            if first + m == n
+-                && let Some(seen) = &mut seen
+-            {
+-                add_scaled(seen, last, 1.0);
++            if let Some(seen) = &mut seen {
++                let (to, from) = last_rows(seen.len(), m * t, (n - first - m) * t);
++                for (r, seen) in (from.start / t..m).zip(seen[to].chunks_exact_mut(t)) {
++                    add_scaled(seen, std::slice::from_raw_parts(scores.add(r * frames), t), 1.0);
++                }
+             }
+             let mut count = 0;
+             if m == 1 {
+diff --git a/src/kernels/mod.rs b/src/kernels/mod.rs
+index 1a06c78..17c7e65 100644
+--- a/src/kernels/mod.rs
++++ b/src/kernels/mod.rs
+@@ -42,6 +42,7 @@ pub mod neon;
+ mod tests;
+ 
+ use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
++use std::ops::Range;
+ use std::ptr::NonNull;
+ use std::sync::OnceLock;
+ 
+@@ -696,7 +697,8 @@ pub fn attention_pack(
+ }
+ 
+ /// q = softmax(q * k^T) * v for n rows, in place. A row does not depend on the other rows of the call.
+-/// `seen` (t values) gets the softmax weights of the last row added. No rows change nothing; with t = 0 the result is zero.
++/// `seen` (t values for each of the last rows, one row or more) gets their softmax weights added. No rows change nothing; with
++/// t = 0 the result is zero.
+ /// Backends agree within a few units in the last place of the softmax, not bit for bit.
+ #[allow(clippy::too_many_arguments)]
+ pub fn attention(
+@@ -760,8 +762,9 @@ impl Backend {
+             "packed is not attention_len long"
+         );
+         assert!(
+-            seen.as_ref().is_none_or(|s| s.len() == t),
+-            "seen is not one value per frame"
++            seen.as_ref()
++                .is_none_or(|s| s.len() <= n.max(1) * t && (t == 0 || s.len().is_multiple_of(t))),
++            "seen is not one value per frame for some of the rows"
+         );
+         if n > 0 {
+             assert!(
+@@ -773,9 +776,17 @@ impl Backend {
+     }
+ }
+ 
++/// `seen` holds the last rows of all scores, and `scores` a block of them that `after` more follow (all counted in values). Where
++/// the block goes in `seen`, and which part of it. Both are empty if the block comes too early.
++pub(crate) fn last_rows(seen: usize, scores: usize, after: usize) -> (Range<usize>, Range<usize>) {
++    let end = seen.saturating_sub(after);
++    let len = end.min(scores);
++    (end - len..end, scores - len..scores)
++}
++
+ /// Attention made of a backend's own product and softmax: turned keys, then the values.
+ pub(crate) mod portable {
+-    use super::{Backend, Scratch};
++    use super::{Backend, Scratch, last_rows};
+ 
+     const BLOCK: usize = 32;
+ 
+@@ -819,10 +830,9 @@ pub(crate) mod portable {
+             let (q, scores) = (&mut q[first * q_stride..], &mut scores[..m * t]);
+             backend.gemm_f32(m, t, head, q, q_stride, keys, t, scores, t, s);
+             backend.softmax_rows(scores, t);
+-            if first + m == n
+-                && let Some(seen) = &mut seen
+-            {
+-                backend.add_scaled(seen, &scores[(m - 1) * t..], 1.0);
++            if let Some(seen) = &mut seen {
++                let (to, from) = last_rows(seen.len(), scores.len(), (n - first - m) * t);
++                backend.add_scaled(&mut seen[to], &scores[from], 1.0);
+             }
+             backend.gemm_f32(m, head, t, scores, t, values, head, q, q_stride, s);
+         }
+diff --git a/src/kernels/neon.rs b/src/kernels/neon.rs
+index 8817c03..aee882c 100644
+--- a/src/kernels/neon.rs
++++ b/src/kernels/neon.rs
+@@ -18,7 +18,7 @@
+ //! Everything inside a block of inputs is integer, as the module text asks, so results equal `scalar`'s.
+ #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+ 
+-use super::{Backend, Format, Packed, Quantized, Scratch, X_BLOCK, w_group};
++use super::{Backend, Format, Packed, Quantized, Scratch, X_BLOCK, last_rows, w_group};
+ use std::arch::aarch64::*;
+ use std::arch::is_aarch64_feature_detected;
+ use std::sync::OnceLock;
+@@ -1347,10 +1347,9 @@ fn attention_as(
+             panels_f32(values, m, head, t, scores, t, None, q, q_stride);
+         }
+         row += m;
+-        if row == n
+-            && let Some(seen) = &mut seen
+-        {
+-            add_scaled(seen, &scores[(m - 1) * t..], 1.);
++        if let Some(seen) = &mut seen {
++            let (to, from) = last_rows(seen.len(), scores.len(), (n - row) * t);
++            add_scaled(&mut seen[to], &scores[from], 1.);
+         }
+     }
+     buffers.scores = scores;
+diff --git a/src/kernels/tests.rs b/src/kernels/tests.rs
+index 551f54d..44b683a 100644
+--- a/src/kernels/tests.rs
++++ b/src/kernels/tests.rs
+@@ -674,19 +674,22 @@ fn attention_matches_its_definition() {
+             let mut packed = vec![f32::NAN; (b.attention_len)(t, head)];
+             b.attention_pack(&k, sk, &v, sv, t, head, &mut packed);
+ 
+-            let (mut q, mut seen) = (start.clone(), vec![1.0; t]);
++            // The weights of the last row, of a few, or of all.
++            let rows = [1, 1 + rng.below(12), n][case % 3].clamp(1, n.max(1));
++            let (mut q, mut seen) = (start.clone(), vec![1.0; rows * t]);
+             b.attention(&packed, t, head, &mut q, sq, n, Some(&mut seen), &mut s);
+             let what = format!("{} t={t} head={head} n={n}", b.name);
+             let limit = attention_limit(b, head);
+             let worst = &mut worst[usize::from(limit > 1e-3)];
+-            let mut last = vec![0.0f64; t];
++            let mut weights = vec![0.0f64; rows.saturating_sub(n) * t];
+             for (q, start) in q.chunks(sq).zip(start.chunks(sq)) {
+                 let scores: Vec<f64> = (0..t)
+                     .map(|i| (0..head).map(|d| start[d] as f64 * k[i * sk + d] as f64).sum())
+                     .collect();
+                 let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                 let sum: f64 = scores.iter().map(|x| (x - top).exp()).sum();
+-                last = scores.iter().map(|x| (x - top).exp() / sum).collect();
++                weights.extend(scores.iter().map(|x| (x - top).exp() / sum));
++                let last = &weights[weights.len() - t..];
+                 for d in 0..head {
+                     let want: f64 = (0..t).map(|i| last[i] * v[i * sv + d] as f64).sum();
+                     let error = (q[d] as f64 - want).abs();
+@@ -695,7 +698,7 @@ fn attention_matches_its_definition() {
+                 }
+                 assert_eq!(q[head..], start[head..], "{what}: wrote beside the head");
+             }
+-            for (got, want) in seen.iter().zip(&last) {
++            for (got, want) in seen.iter().zip(&weights[weights.len() - seen.len()..]) {
+                 assert!(
+                     (*got as f64 - 1.0 - want).abs() < limit,
+                     "{what}: seen {got}, not 1 + {want}"
+diff --git a/src/lib.rs b/src/lib.rs
+index be3a02f..99a45b6 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -6,6 +6,7 @@ mod chunk;
+ pub mod config;
+ mod decoder;
+ mod encoder;
++mod guess;
+ #[allow(unsafe_code)]
+ pub mod kernels;
+ pub mod live;
+@@ -22,6 +23,7 @@ use audio::Wav;
+ use config::Config;
+ use decoder::{Cache, Sequence, largest};
+ use encoder::{Input, Past};
++use guess::Guesses;
+ use kernels::Format;
+ use pack::{ModelFile, Recorder};
+ use std::ops::Range;
+@@ -134,6 +136,8 @@ static NEVER: AtomicBool = AtomicBool::new(false);
+ 
+ /// How many pieces of a long recording are written at the same time.
+ const TOGETHER: usize = 4;
++/// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.
++const GUESSES: usize = 7;
+ 
+ /// The working memory for one clip at a time. Keep it for the next clip.
+ pub struct Session<'a> {
+@@ -141,6 +145,9 @@ pub struct Session<'a> {
+     pub workers: Vec<Worker>,
+     /// Finished clips: neighbouring frames at least this similar (cosine) share their feed-forward in the encoder.
+     pub share: Option<f32>,
++    /// Where something close to the text is known, at most this many tokens of it are checked in one step. 0 for one token after
++    /// the other. The texts are the same with any number.
++    pub guesses: usize,
+     rotary: encoder::Rotary,
+     /// One for a short clip, up to [`TOGETHER`] for a long one.
+     pieces: Vec<Piece>,
+@@ -157,7 +164,10 @@ struct Piece {
+     memory: Range<usize>,
+     frames: usize,
+     cache: Cache,
++    /// While a step runs, the last `guessed` of them are only guesses.
+     tokens: Vec<u32>,
++    guessed: usize,
++    guesses: Guesses,
+     /// Tokens the decoder has seen.
+     seen: usize,
+     done: bool,
+@@ -175,6 +185,8 @@ impl Piece {
+                 frames: 0,
+                 cache: Cache::new(&model.config.decoder),
+                 tokens: Vec::new(),
++                guessed: 0,
++                guesses: Guesses::default(),
+                 seen: 0,
+                 done: true,
+                 limit: 0,
+@@ -182,9 +194,40 @@ impl Piece {
+         }
+         let piece = &mut pieces[i];
+         (piece.seen, piece.done, piece.limit) = (0, true, model.config.max_tokens);
++        (piece.guesses, piece.guessed) = (Guesses::default(), 0);
+         piece.cache.clear();
+         piece
+     }
++
++    /// Puts guesses behind the text. The last token that is allowed needs none after it.
++    fn guess(&mut self) {
++        let room = self.limit.saturating_sub(self.tokens.len() + 1);
++        let guesses = self.guesses.next(room);
++        self.guessed = guesses.len();
++        self.tokens.extend_from_slice(guesses);
++    }
++
++    /// Goes through the scores after the last certain token and after every guess, up to the first guess that is wrong. Returns
++    /// how many tokens that gave.
++    fn check(&mut self, scores: &[f32], vocab: usize, end: u32) -> usize {
++        let known = self.tokens.len() - self.guessed;
++        let mut right = 0;
++        for scores in scores.chunks_exact(vocab) {
++            let (next, at) = (largest(scores) as u32, known + right);
++            self.done = next == end || at + 1 >= self.limit;
++            if self.done || self.tokens.get(at) != Some(&next) {
++                self.tokens.truncate(at);
++                self.tokens.push(next);
++                break;
++            }
++            right += 1;
++        }
++        self.cache.accept(right, self.frames);
++        self.guesses.learn(self.guessed, right);
++        self.guesses.see(&self.tokens[known..]);
++        (self.seen, self.guessed) = (known + right, 0);
++        right + 1
++    }
+ }
+ 
+ impl<'a> Session<'a> {
+@@ -193,6 +236,7 @@ impl<'a> Session<'a> {
+             model,
+             workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
+             share: None,
++            guesses: GUESSES,
+             rotary: encoder::Rotary::new(&model.config.encoder),
+             pieces: Vec::new(),
+             logits: Vec::new(),
+@@ -200,12 +244,20 @@ impl<'a> Session<'a> {
+     }
+ 
+     pub fn transcribe(&mut self, wav: &mut Wav, request: &Request) -> Result<Transcript> {
++        self.transcribe_like(wav, request, &[])
++    }
++
++    /// The same text in less time, if `likely` is close to it: for every piece the tokens after the prompt, from another run or
++    /// from anywhere else. Pieces without any are written as always.
++    pub fn transcribe_like(&mut self, wav: &mut Wav, request: &Request, likely: &[Vec<u32>]) -> Result<Transcript> {
+         let prompt = self.model.prompt(request)?;
+         let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
+         while at < wav.len {
+             let mut count = 0;
+             while at < wav.len && count < TOGETHER {
+                 at += self.listen(count, wav, at, &prompt)?;
++                let likely = likely.get(tokens.len() + count).cloned();
++                self.pieces[count].guesses = Guesses::new(likely, self.guesses);
+                 count += 1;
+             }
+             self.write(count, &NEVER);
+@@ -320,11 +372,13 @@ impl<'a> Session<'a> {
+     }
+ 
+     /// Goes on writing after `tokens` about encoder frames, which may come in several parts. Returns all tokens and the latest
+-    /// frame that one of the new ones looked at most, or nothing if it was stopped. It writes at most `most` new ones.
++    /// frame that one of the new ones looked at most, or nothing if it was stopped. It writes at most `most` new ones. The
++    /// guesses have seen what there is of the text.
+     fn answer(
+         &mut self,
+         encoded: &[&[f32]],
+         tokens: Vec<u32>,
++        guesses: Guesses,
+         most: usize,
+         stop: &AtomicBool,
+     ) -> Option<(Vec<u32>, usize)> {
+@@ -332,6 +386,7 @@ impl<'a> Session<'a> {
+         let piece = Piece::fresh(&mut self.pieces, 0, model);
+         let known: usize = encoded.iter().map(|x| x.len()).sum();
+         piece.frames = known / model.config.encoder.width;
++        piece.guesses = guesses;
+         let size = model.decoder.space(piece.frames);
+         let (x, memory) = room(&mut piece.arena, known + size).split_at_mut(known);
+         let mut at = 0;
+@@ -356,11 +411,13 @@ impl<'a> Session<'a> {
+         let pieces = &mut self.pieces[..count];
+         self.workers[0].start();
+         loop {
++            pieces.iter_mut().filter(|p| !p.done).for_each(Piece::guess);
+             let mut sequences: Vec<Sequence> = pieces
+                 .iter_mut()
+                 .filter(|p| !p.done)
+                 .map(|p| Sequence {
+                     tokens: &p.tokens[p.seen..],
++                    guesses: p.guessed,
+                     memory: &p.arena[p.memory.clone()],
+                     frames: p.frames,
+                     cache: &mut p.cache,
+@@ -372,14 +429,138 @@ impl<'a> Session<'a> {
+             if stop.load(Ordering::Relaxed) {
+                 return false;
+             }
+-            let logits = room(&mut self.logits, sequences.len() * vocab);
++            let rows: usize = sequences.iter().map(|s| 1 + s.guesses).sum();
++            let mut logits = room(&mut self.logits, rows * vocab);
+             self.model.decoder.step(&mut sequences, logits, &mut self.workers[0]);
+-            for (p, logits) in pieces.iter_mut().filter(|p| !p.done).zip(logits.chunks_exact(vocab)) {
+-                p.seen = p.tokens.len();
+-                let next = largest(logits) as u32;
+-                p.tokens.push(next);
+-                p.done = next == config.end_token || p.tokens.len() >= p.limit;
++            self.workers[0].steps[0] += 1;
++            for p in pieces.iter_mut().filter(|p| !p.done) {
++                let scores = logits.split_off_mut(..(1 + p.guessed) * vocab);
++                let written = p.check(scores.expect("rows for each"), vocab, config.end_token);
++                self.workers[0].steps[1] += written;
+             }
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::encoder::tests::Random;
++
++    const VOCAB: usize = 40;
++    const PROMPT: [u32; 3] = [5, 6, 7];
++
++    /// A small model that writes nonsense, but always the same.
++    fn model(format: Format) -> Model {
++        let mut source = Random::new();
++        source.1 = format;
++        let config = &mut source.0;
++        (config.vocab, config.max_tokens) = (VOCAB, 48);
++        config.decoder = config::Stack {
++            layers: 3,
++            width: 32,
++            inner: 48,
++            heads: 4,
++            kv_heads: 2,
++            head: 16,
++            theta: 1e4,
++        };
++        Model {
++            mel: mel::Mel::new(config.mels),
++            encoder: encoder::Encoder::load(&source).unwrap(),
++            decoder: decoder::Decoder::load(&source).unwrap(),
++            tokenizer: tokenizer::Tokenizer::new((0..VOCAB).map(|_| "a"), 5),
++            config: source.0,
++        }
++    }
++
++    /// Encoder frames that no encoder has made.
++    fn frames(clip: usize) -> Vec<f32> {
++        Random::numbers(&format!("clip {clip}"), (9 + 5 * clip) * 16)
++    }
++
++    /// Texts that are more or less like `text`, down to not at all.
++    fn likely(text: &[u32]) -> Vec<Vec<u32>> {
++        let other = |t: u32| (t + 1) % VOCAB as u32;
++        let every = |n: usize, f: &dyn Fn(u32) -> Vec<u32>| -> Vec<u32> {
++            let change = |(i, &t)| if i % n == n - 1 { f(t) } else { vec![t] };
++            text.iter().enumerate().flat_map(change).collect()
++        };
++        vec![
++            text.to_vec(),
++            text[..text.len() / 2].to_vec(),
++            [text, &[9; 30]].concat(),
++            [text, text].concat(),
++            every(5, &|t| vec![other(t)]),
++            every(4, &|_| vec![]),
++            every(6, &|t| vec![t, t]),
++            every(3, &|_| vec![3]),
++            every(1, &|t| vec![other(t)]),
++            text.iter().rev().copied().collect(),
++            vec![3; 20],
++        ]
++    }
++
++    #[test]
++    fn guesses_never_change_a_text() {
++        let mut lengths = Vec::new();
++        for format in [Format::F32, Format::Q8, Format::Q4] {
++            let model = model(format);
++            let mut session = Session::new(&model, 1);
++            for clip in 0..12 {
++                let encoded = frames(clip);
++                for most in [usize::MAX, 1, 2, 9] {
++                    let mut answer = |guesses| {
++                        session.workers[0].steps = [0; 2];
++                        let answer = session.answer(&[&encoded], PROMPT.to_vec(), guesses, most, &NEVER);
++                        (answer.unwrap(), session.workers[0].steps)
++                    };
++                    let (want, [steps, written]) = answer(Guesses::default());
++                    let text = &want.0[PROMPT.len()..];
++                    assert!(steps == written && written == text.len());
++                    lengths.push(text.len());
++                    for (i, likely) in likely(text).into_iter().enumerate() {
++                        for ahead in [0, 1, 3, 7, 60] {
++                            let (got, [steps, written]) = answer(Guesses::new([likely.clone()], ahead));
++                            let what = format!("{format:?}, clip {clip}, at most {most}, guess {i}, {ahead} ahead");
++                            assert_eq!(got, want, "{what}");
++                            assert_eq!(written, text.len(), "{what}");
++                            if i == 0 && ahead == 7 {
++                                assert_eq!(steps, text.len().div_ceil(8), "{what}");
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        // Some texts end by themselves, and some are cut off.
++        let longest = 48 - PROMPT.len();
++        println!("lengths {lengths:?}");
++        assert!(lengths.contains(&longest) && lengths.iter().any(|&n| n > 9 && n < longest));
++    }
++
++    #[test]
++    fn pieces_with_and_without_guesses_go_together() {
++        let model = model(Format::Q4);
++        let mut session = Session::new(&model, 1);
++        let mut alone = |clip| session.answer(&[&frames(clip)], PROMPT.to_vec(), Guesses::default(), 40, &NEVER);
++        let want: Vec<_> = (0..3).map(|clip| alone(clip).unwrap()).collect();
++        for (i, want) in want.iter().enumerate() {
++            let encoded = frames(i);
++            let piece = Piece::fresh(&mut session.pieces, i, &model);
++            piece.frames = encoded.len() / 16;
++            let size = model.decoder.space(piece.frames);
++            let memory = room(&mut piece.arena, size);
++            model.decoder.begin(&encoded, memory, &mut session.workers);
++            (piece.memory, piece.tokens, piece.done) = (0..size, PROMPT.to_vec(), false);
++            piece.limit = PROMPT.len() + 40;
++            // Good ones, none and bad ones.
++            let likely = [want.0[PROMPT.len()..].to_vec(), vec![], vec![11; 30]];
++            piece.guesses = Guesses::new([likely[i].clone()], 5);
++        }
++        assert!(session.write(3, &NEVER));
++        for (piece, want) in session.pieces.iter().zip(&want) {
++            assert_eq!((&piece.tokens, piece.cache.farthest()), (&want.0, want.1));
++        }
++    }
++}
+diff --git a/src/live.rs b/src/live.rs
+index 680e0a5..d31cf74 100644
+--- a/src/live.rs
++++ b/src/live.rs
+@@ -12,10 +12,14 @@
+ //! - **Early words.** They come from steps through all layers ([`Call::early`]). After a pause in a long turn the upper half
+ //!   and the text start afresh. What was said before then comes from a pass over the turn so far, like a final text.
+ //!
++//! Each of these texts is close to the one before it, so the decoder gets the last ones as guesses ([`crate::guess`]). That makes it
++//! faster and changes nothing else.
++//!
+ //! A [`Call`] holds only what one conversation has to remember. The working memory is in a [`Session`], which any number of
+ //! calls on the same thread can share. The rules and numbers are those of the simulator that the measurements were made with.
+ use crate::audio::RATE;
+ use crate::encoder::{self, MELS, Past};
++use crate::guess::Guesses;
+ use crate::mel::{self, Level};
+ use crate::{Model, NEVER, Request, Result, Session, chunk, tokenizer};
+ use std::ops::Range;
+@@ -118,6 +122,9 @@ pub struct Call<'a> {
+     parts: Vec<String>,
+     /// The text of everything up to a pause that still lasts.
+     ready: Option<Vec<u32>>,
++    /// The last text of everything up to some pause, and whether it knows more than the last early words. Only good for guesses.
++    passed: Vec<u32>,
++    newer: bool,
+     pub alarms: Alarms,
+     /// What to do after the last alarm.
+     next: Pass,
+@@ -134,7 +141,7 @@ pub struct Call<'a> {
+     /// Frames that the last step saw.
+     seen: usize,
+     /// The text from before that.
+-    said: String,
++    said: Vec<u32>,
+     /// A pause that was long enough to start afresh in is over, and nobody had the time.
+     missed: Option<Fresh>,
+     /// What the last pass wrote, and how much of it is settled.
+@@ -207,6 +214,8 @@ enum Pass {
+ pub struct Job {
+     work: Work,
+     prompt: Vec<u32>,
++    /// Texts that should be close.
++    likely: [Vec<u32>; 2],
+     heard: usize,
+     /// For every frame, how many frames with speech come after it.
+     after: Vec<u16>,
+@@ -260,7 +269,8 @@ impl Job {
+         let partly = matches!(self.work, Work::Upper(_));
+         // One token more than allowed is enough to know.
+         let most = if partly { self.most + 1 } else { usize::MAX };
+-        let (tokens, farthest) = session.answer(&[&encoded], self.prompt.clone(), most, stop)?;
++        let guesses = Guesses::new(self.likely, session.guesses);
++        let (tokens, farthest) = session.answer(&[&encoded], self.prompt.clone(), guesses, most, stop)?;
+         done.tokens = strip(tokens, self.prompt.len(), model.config.end_token);
+         let unheard = self.after.get(farthest).copied().unwrap_or(0);
+         if partly && done.tokens.len() > self.most {
+@@ -318,6 +328,8 @@ impl<'a> Call<'a> {
+             flat: true,
+             parts: Vec::new(),
+             ready: None,
++            passed: Vec::new(),
++            newer: false,
+             alarms: Alarms::default(),
+             next: Pass::Full,
+             lower: Past::new(size, 0..lower),
+@@ -327,7 +339,7 @@ impl<'a> Call<'a> {
+             encoded: Vec::new(),
+             open: Vec::new(),
+             seen: 0,
+-            said: String::new(),
++            said: Vec::new(),
+             missed: None,
+             tokens: Vec::new(),
+             settled: 0,
+@@ -450,6 +462,7 @@ impl<'a> Call<'a> {
+         Some(Job {
+             work,
+             prompt: self.prompt.clone(),
++            likely: self.likely(),
+             heard: self.heard,
+             after: self.pauses.speech_after(count),
+             most: MOST + MOST * self.pauses.speech(count) / 100,
+@@ -457,6 +470,15 @@ impl<'a> Call<'a> {
+         })
+     }
+ 
++    /// What the turn so far says, as far as anybody knows, the newest text first.
++    fn likely(&self) -> [Vec<u32>; 2] {
++        let mut both = [self.passed.clone(), [&self.said[..], &self.tokens].concat()];
++        if !self.newer {
++            both.reverse();
++        }
++        both
++    }
++
+     /// Where the final text ends. Without the quiet that is with the last speech. If there was none, whoever spoke was too soft for us.
+     fn end(&self) -> usize {
+         match self.steps.trim && self.pauses.heard {
+@@ -505,6 +527,7 @@ impl<'a> Call<'a> {
+     /// Keeps a finished job in case the turn ends in this pause. If the speaker has gone on, it is dropped. Returns false if the
+     /// text is wrong and a [`Call::next_job`] should take its place. That happens twice at most.
+     pub fn keep(&mut self, done: Done) -> bool {
++        (self.passed, self.newer) = (done.tokens.clone(), true);
+         if let Some(alarm) = done.alarm {
+             self.alarmed(alarm);
+             return false;
+@@ -524,10 +547,10 @@ impl<'a> Call<'a> {
+     pub fn cut(&mut self, session: &mut Session) {
+         let from = chunk::EARLIEST - self.start;
+         let end = chunk::EARLIEST + chunk::quietest(&self.samples[from..from + chunk::LONGEST - chunk::EARLIEST]);
+-        let text = self.pass(self.energy_until(end), false, session);
++        let tokens = self.pass(self.energy_until(end), false, session);
+         let rest = self.samples.split_off(end - self.start);
+         self.clear();
+-        self.parts.push(text);
++        self.parts.push(self.model.tokenizer.decode(&tokens));
+         // The recording goes on in the middle of speech, so there is nothing to wait for.
+         self.hear(&rest);
+     }
+@@ -538,26 +561,27 @@ impl<'a> Call<'a> {
+             self.cut(session);
+         }
+         let last = match self.ready.take() {
+-            Some(tokens) => self.model.tokenizer.decode(&tokens),
++            Some(tokens) => tokens,
+             None => self.pass(self.energy_until(self.end()), true, session),
+         };
+         self.clear();
+         self.onset = self.steps.onset();
+         let mut parts = std::mem::take(&mut self.parts);
+-        parts.push(last);
++        parts.push(self.model.tokenizer.decode(&last));
+         tokenizer::join(&parts, self.spaced)
+     }
+ 
+     /// The text of these rows of energy, at once and in every way it takes. `last` if the turn ends with them.
+-    fn pass(&mut self, mut energy: Vec<f32>, last: bool, session: &mut Session) -> String {
++    fn pass(&mut self, mut energy: Vec<f32>, last: bool, session: &mut Session) -> Vec<u32> {
+         let mut pass = self.first();
+         loop {
+             let done = self
+                 .job_for(energy.clone(), pass, session, &NEVER)
+                 .and_then(|job| job.run(session, &NEVER));
+-            let Some(done) = done else { return String::new() };
++            let Some(done) = done else { return Vec::new() };
++            (self.passed, self.newer) = (done.tokens.clone(), true);
+             let Some(alarm) = done.alarm else {
+-                return self.model.tokenizer.decode(&done.tokens);
++                return done.tokens;
+             };
+             self.alarmed(alarm);
+             pass = self.next;
+@@ -577,6 +601,7 @@ impl<'a> Call<'a> {
+         (self.lead, self.quiet) = (Vec::new(), 0);
+         self.flat = true;
+         self.ready = None;
++        self.passed.clear();
+         self.lower.restart(0);
+         self.middle = Vec::new();
+         self.said.clear();
+@@ -715,7 +740,7 @@ impl<'a> Call<'a> {
+                 speaking,
+             } = self.fresh();
+             self.said = match tokens {
+-                Some(tokens) => self.model.tokenizer.decode(&tokens),
++                Some(tokens) => tokens,
+                 None => {
+                     let rows = frame * MELS * self.model.config.mels;
+                     self.pass(self.energy[..rows].to_vec(), false, session)
+@@ -761,7 +786,7 @@ impl<'a> Call<'a> {
+         if !whole.starts_with(&settled) {
+             settled.clear();
+         }
+-        let mut parts = [&self.parts[..], &[self.said.clone(), settled]].concat();
++        let mut parts = [&self.parts[..], &[decode(&self.said), settled]].concat();
+         let settled = tokenizer::join(&parts, self.spaced);
+         *parts.last_mut()? = whole;
+         let text = tokenizer::join(&parts, self.spaced);
+@@ -778,7 +803,10 @@ impl<'a> Call<'a> {
+         // One token more than anybody can say is enough to know.
+         let most = MOST + MOST * self.speech() / 100;
+         let new = (most + 1).saturating_sub(self.settled);
+-        let (tokens, _) = session.answer(&[&self.encoded, &self.open], tokens, new, &NEVER)?;
++        let mut guesses = Guesses::new(self.likely(), session.guesses);
++        guesses.see(&self.said);
++        guesses.see(&self.tokens[..self.settled]);
++        let (tokens, _) = session.answer(&[&self.encoded, &self.open], tokens, guesses, new, &NEVER)?;
+         let tokens = strip(tokens, self.prompt.len(), self.model.config.end_token);
+         if tokens.len() > most {
+             // It goes round in circles. The last text is better.
+@@ -786,7 +814,7 @@ impl<'a> Call<'a> {
+         }
+         let starts = |token| self.spaced == Some(false) || self.model.tokenizer.starts_word(token);
+         self.settled = agreed(&self.tokens, &tokens, self.settled, starts);
+-        self.tokens = tokens;
++        (self.tokens, self.newer) = (tokens, false);
+         Some(())
+     }
+ 
+diff --git a/src/main.rs b/src/main.rs
+index 799a84e..84f8e27 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -27,6 +27,7 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
+   --pause 0.4       live: seconds a pause has to last before the final text is prepared
+   --whole           live: take the final text from a full pass over the turn
+   --trim            live: leave out the quiet before the first sound of a turn and after its last speech (a trial)
++  --guesses 7       live: check up to so many tokens of the text so far in one step. 0 is slower and gives the same texts
+   --steps 24,12,24,100  live, in frames of 80 ms: how many become final at once, how many are heard after them, how often
+                     early words come in between, and how far they go back before they start afresh in a pause
+   --profile         print the CPU time of every part
+@@ -42,6 +43,7 @@ struct Options {
+     wait: bool,
+     steady: bool,
+     steps: Steps,
++    guesses: Option<usize>,
+     profile: bool,
+     trace: Option<PathBuf>,
+     pack: Option<PathBuf>,
+@@ -61,6 +63,7 @@ fn options() -> Result<Options> {
+         wait: false,
+         steady: false,
+         steps: Steps::default(),
++        guesses: None,
+         profile: false,
+         trace: None,
+         pack: None,
+@@ -101,6 +104,7 @@ fn options() -> Result<Options> {
+                 };
+             }
+             "--pause" => o.steps.pause = (value()?.parse::<f64>()? * 100.).round() as usize,
++            "--guesses" => o.guesses = Some(value()?.parse()?),
+             "--steps" => {
+                 let numbers = value()?;
+                 let numbers: Vec<usize> = numbers
+@@ -155,6 +159,7 @@ fn run() -> Result<()> {
+         return Err("--share is only for finished clips".into());
+     }
+     session.share = o.share;
++    session.guesses = o.guesses.unwrap_or(session.guesses);
+     if o.live && o.clips.is_empty() {
+         serve::serve(&model, &mut session, &o.request, o.steps, o.steady)?;
+     }
+@@ -203,6 +208,8 @@ fn run() -> Result<()> {
+             eprintln!("  {:<20} {spent:8.3} s {share:5.1} %", format!("{part:?}"));
+         }
+         eprintln!("  {:<20} {all:8.3} s, {:.2} times real time", "all", seconds / all);
++        let [steps, tokens] = session.workers[0].steps;
++        eprintln!("  the decoder wrote {tokens} tokens in {steps} steps");
+         let [left, rows] = session.workers[0].rows;
+         if rows > 0 {
+             eprintln!("  feed-forward rows left: {:.1} %", 100. * left as f64 / rows as f64);
+diff --git a/src/worker.rs b/src/worker.rs
+index 669ddaa..b87c879 100644
+--- a/src/worker.rs
++++ b/src/worker.rs
+@@ -46,6 +46,8 @@ pub struct Worker {
+     pub trace: Option<Trace>,
+     /// Rows that went through the feed-forward when frames share them, and rows there were.
+     pub rows: [usize; 2],
++    /// Steps of the decoder, and the tokens they gave.
++    pub steps: [usize; 2],
+ }
+ 
+ impl Worker {

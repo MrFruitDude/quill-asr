@@ -1,0 +1,678 @@
+diff --git a/src/judge.rs b/src/judge.rs
+new file mode 100644
+index 0000000..004dac7
+--- /dev/null
++++ b/src/judge.rs
+@@ -0,0 +1,363 @@
++//! Rules written by hand that say three things about a call every 10 ms: is somebody speaking, is this a pause, and is it time to
++//! prepare the final text. Nothing here was trained, and it needs no spectrum: some sums over the samples are enough.
++//!
++//! - **How loud.** The energy of `x - DEEP * before`, in dB, as the mean of this step and the two before it. Taking half of the
++//!   sample before away makes deep tones 6 dB softer and high ones 3.5 dB louder: rumble, hum and wind count less.
++//! - **How loud the speaker is** (`peak`). Rises at once, sinks by [`FADE`].
++//! - **How loud it is without the speaker** (`floor`). The softest step ever, which rises by [`DRIFT`], or the softest of the last
++//!   two seconds if that is louder: when a line switches from digital silence to its own noise, that noise is known after two
++//!   seconds, not after ten. Nobody speaks that long without a gap between two sounds. It never goes below [`SILENCE`].
++//! - **Loud** is what lies above a line between the two.
++//! - **A voice** repeats itself 80 to 400 times a second. The last 40 ms, at 2 kHz, are compared with the sound a little earlier.
++//!   Rumble is like itself at every short distance, a voice only after a whole period, so what counts is how much better the best
++//!   distance is than a shorter one. 0.7 is reached by 87% of the loud steps in speech, and by 1% of those in hiss, wind or clicks.
++//! - **Speaking** is loud with a voice, or loud and not longer than [`HOLD`] after one: s, f and t have none.
++//! - **The pause.** A final text takes the longer the longer the turn is. If it is short, waiting costs nobody anything: the text is
++//!   there soon after the turn is known to be over. If it is long, an early start pays. So the wait begins at [`WAIT`] steps and
++//!   sinks by [`SOONER`] for every second of the turn, down to [`SHORTEST`].
++//!
++//! What was tried and does not help: how far the voice or its pitch sinks before the pause, how long the speaker's other pauses
++//! were, and how long the last stretch of speech was. In meetings they tell an end from a pause hardly better than chance.
++use crate::audio::RATE;
++
++/// Samples in a step of 10 ms.
++const STEP: usize = RATE / 100;
++/// This much of the sample before is taken away. The features of the model use 0.97, which makes hiss as loud as a soft voice.
++const DEEP: f64 = 0.5;
++/// dB. The noise of a quiet line, 8 of 32,768 steps, lies at -72. What is softer is no sound at all.
++const SILENCE: f64 = -75.;
++/// dB per step. 3 dB in a second: a sentence that ends softly still counts, and a cough is forgotten after a few seconds.
++const FADE: f64 = 0.03;
++/// dB per step. 2 dB in a second: slower than any word, fast enough for a street that gets louder.
++const DRIFT: f64 = 0.02;
++/// Tenths of a second that the floor looks back.
++const LOOK: usize = 20;
++/// The line lies this far up between floor and peak, both in dB: soft ends of words are often only a third as high as vowels.
++const SHARE: f64 = 0.35;
++/// But at least this many dB above the floor, because noise itself goes up and down by 2 or 3 dB,
++const ABOVE: f64 = 6.;
++/// and at least this many below the peak, because the consonants of one word differ that much from its vowels.
++const BELOW: f64 = 15.;
++/// Before anybody has spoken the peak is only noise. A voice stands out by more than this many dB.
++const FIRST: f64 = 10.;
++
++/// Samples that become one for the pitch: 2 kHz hold every pitch and its first overtones.
++const EIGHT: usize = 8;
++/// Of those, in a step.
++const NEW: usize = STEP / EIGHT;
++/// The distances that are compared: 80 Hz are 25 samples at 2 kHz. The shortest that can be a pitch is 5, 400 Hz. Those of 3 and 4
++/// only show what lies before it.
++const NEAREST: usize = 3;
++const HIGHEST: usize = 5;
++const FARTHEST: usize = 25;
++const DISTANCES: usize = FARTHEST - NEAREST + 1;
++/// Steps that are compared at once: 40 ms hold three periods of a deep voice.
++const TOGETHER: usize = 4;
++/// So alike (1 is the same) must the sound be at the pitch, whatever lies before it,
++const ALIKE: f32 = 0.3;
++/// and so much more alike than at some shorter distance.
++const STRONG: f32 = 0.7;
++
++/// Loud steps without a voice that still belong to a word. The longest s or sh lasts about a quarter of a second.
++const HOLD: usize = 25;
++/// Steps with a voice before anybody counts as a speaker: a tenth of a second, the shortest syllable.
++const VOICES: usize = 10;
++/// Loud steps in a row that end a pause even without a voice, because a word may begin with s. A click is shorter.
++const BURST: usize = 4;
++/// Steps of quiet before a final text is prepared, in a turn that has only begun,
++const WAIT: f64 = 70.;
++/// how many fewer for every second of the turn,
++const SOONER: f64 = 3.;
++/// and how many at least: a third of a second. Most gaps within a sentence are shorter.
++const SHORTEST: f64 = 35.;
++
++/// What a step of 10 ms brought.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum Heard {
++    Speech,
++    /// Somebody speaks again, after this many quiet steps.
++    Again(usize),
++    Quiet,
++    /// The pause is long enough: prepare the final text now.
++    Pause,
++}
++
++#[derive(Default)]
++pub struct Judge {
++    level: Level,
++    pitch: Pitch,
++    last: Option<[f64; 2]>,
++    peak: f64,
++    softest: f64,
++    /// The softest steps of the last tenths of a second, and of this one.
++    tenths: [f64; LOOK],
++    now: f64,
++    steps: usize,
++    /// Steps with a voice so far, and steps since the last one.
++    voices: usize,
++    since: usize,
++    /// Loud steps in a row.
++    loud: usize,
++    quiet: usize,
++    /// Quiet steps when the pause was long enough.
++    begun: Option<usize>,
++}
++
++impl Judge {
++    /// Takes in one sample. Has something to say after every 160.
++    pub fn next(&mut self, x: f32) -> Option<Heard> {
++        self.pitch.add(x);
++        let level = self.level.next(f64::from(x))?;
++        let voice = self.pitch.strength() > STRONG;
++        Some(self.step(level, voice))
++    }
++
++    fn step(&mut self, level: f64, voice: bool) -> Heard {
++        let [one, two] = self.last.unwrap_or([level; 2]);
++        self.last = Some([level, one]);
++        let level = (level + one + two) / 3.;
++        if self.steps == 0 {
++            (self.peak, self.softest, self.now) = (level, level, f64::INFINITY);
++        }
++        self.peak = level.max(self.peak - FADE);
++        self.softest = level.min(self.softest + DRIFT);
++        self.now = self.now.min(level);
++        if self.steps % 10 == 9 {
++            self.tenths[self.steps / 10 % LOOK] = std::mem::replace(&mut self.now, f64::INFINITY);
++        }
++        self.steps += 1;
++        let floor = match self.steps >= 10 * LOOK {
++            true => self.tenths.iter().fold(self.now, |a, &b| a.min(b)).max(self.softest),
++            false => self.softest,
++        };
++        let mut line = (floor + (SHARE * (self.peak - floor)).max(ABOVE)).min(self.peak - BELOW);
++        if !self.heard() {
++            line = line.max(floor + FIRST);
++        }
++        let loud = level >= line;
++        self.loud = if loud { self.loud + 1 } else { 0 };
++        self.since += 1;
++        if loud && voice {
++            (self.voices, self.since) = (self.voices + 1, 0);
++        } else if self.loud == BURST {
++            self.since = 0;
++        }
++        if loud && self.since < HOLD && (self.quiet == 0 || self.since == 0) {
++            self.begun = None;
++            return match std::mem::take(&mut self.quiet) {
++                0 => Heard::Speech,
++                quiet => Heard::Again(quiet),
++            };
++        }
++        self.quiet = match self.quiet {
++            // It is still loud, but the voice has been gone for a while.
++            0 if loud => self.since,
++            quiet => quiet + 1,
++        };
++        let turn = (self.steps - self.quiet.min(self.steps)) as f64 / 100.;
++        if self.heard() && self.begun.is_none() && self.quiet as f64 >= (WAIT - SOONER * turn).max(SHORTEST) {
++            self.begun = Some(self.quiet);
++            return Heard::Pause;
++        }
++        Heard::Quiet
++    }
++
++    /// There was a voice.
++    pub fn heard(&self) -> bool {
++        self.voices >= VOICES
++    }
++
++    /// Steps of quiet up to now.
++    pub fn quiet(&self) -> usize {
++        self.quiet
++    }
++
++    /// The pause was long enough at least this many samples ago, and it still lasts.
++    pub fn paused_for(&self, samples: usize) -> bool {
++        self.begun.is_some_and(|b| self.quiet >= b + samples / STEP)
++    }
++}
++
++/// The energy of a step without its deep half, in dB.
++#[derive(Default)]
++struct Level {
++    before: f64,
++    square: f64,
++    product: f64,
++    count: usize,
++}
++
++impl Level {
++    fn next(&mut self, x: f64) -> Option<f64> {
++        self.square += x * x;
++        self.product += x * self.before;
++        self.before = x;
++        self.count += 1;
++        if self.count < STEP {
++            return None;
++        }
++        let energy = ((1. + DEEP * DEEP) * self.square - 2. * DEEP * self.product).max(0.) / STEP as f64;
++        (self.square, self.product, self.count) = (0., 0., 0);
++        Some((10. * (energy + 1e-9).log10()).max(SILENCE))
++    }
++}
++
++/// How much the sound repeats itself.
++#[derive(Default)]
++struct Pitch {
++    sum: f32,
++    count: usize,
++    /// Sound at 2 kHz: what lies before the step, and the step.
++    sound: [[f32; NEW]; 3],
++    /// For the last steps and every distance: the products with the sound that far back, and the energy there. Last its own energy.
++    parts: [([f32; DISTANCES], [f32; DISTANCES], f32); TOGETHER],
++    steps: usize,
++}
++
++impl Pitch {
++    fn add(&mut self, x: f32) {
++        self.sum += x;
++        self.count += 1;
++        if self.count.is_multiple_of(EIGHT) {
++            self.sound[2][self.count / EIGHT - 1] = std::mem::take(&mut self.sum) / EIGHT as f32;
++        }
++    }
++
++    /// After every whole step: how much more alike the sound is at its pitch than at a shorter distance. 0 to 2.
++    fn strength(&mut self) -> f32 {
++        let all = self.sound.as_flattened();
++        let from = 2 * NEW;
++        let new = &all[from..];
++        let part = &mut self.parts[self.steps % TOGETHER];
++        for (i, distance) in (NEAREST..=FARTHEST).enumerate() {
++            let old = &all[from - distance..][..NEW];
++            part.0[i] = new.iter().zip(old).map(|(a, b)| a * b).sum();
++            part.1[i] = old.iter().map(|a| a * a).sum();
++        }
++        part.2 = new.iter().map(|a| a * a).sum();
++        self.steps += 1;
++        self.count = 0;
++        self.sound.rotate_left(1);
++
++        let energy: f32 = self.parts.iter().map(|p| p.2).sum();
++        let (mut best, mut dip) = (0f32, 1f32);
++        for i in 0..DISTANCES {
++            let product: f32 = self.parts.iter().map(|p| p.0[i]).sum();
++            let old: f32 = self.parts.iter().map(|p| p.1[i]).sum();
++            let alike = product / (energy * old + 1e-12).sqrt();
++            if i + NEAREST >= HIGHEST && alike > ALIKE {
++                best = best.max(alike - dip);
++            }
++            dip = dip.min(alike);
++        }
++        best
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::f32::consts::TAU;
++
++    #[derive(Clone, Copy)]
++    enum Sound {
++        Noise(f32),
++        /// 130 Hz with overtones.
++        Voice(f32),
++        /// 25 ms of noise every 0.2 s.
++        Clicks(f32),
++    }
++    use Sound::*;
++
++    /// Sounds and how many seconds they last. Returns when a pause was long enough, when somebody spoke again, and the steps with speech.
++    fn listen(parts: &[(f32, Sound)]) -> (Vec<f32>, Vec<f32>, usize) {
++        let (mut judge, mut seed, mut at) = (Judge::default(), 1u32, 0);
++        let (mut pauses, mut again, mut speech) = (Vec::new(), Vec::new(), 0);
++        for &(seconds, sound) in parts {
++            for i in 0..(seconds * RATE as f32) as usize {
++                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                let noise = (seed >> 16) as f32 / 32768. - 1.;
++                let turn = i as f32 / RATE as f32 * 130. * TAU;
++                let x = match sound {
++                    Noise(size) => noise * size,
++                    Voice(size) => (1..6).map(|n| (turn * n as f32).cos()).sum::<f32>() / 5. * size + noise * 0.001,
++                    Clicks(size) if i % (RATE / 5) < RATE / 40 => noise * size,
++                    Clicks(_) => noise * 0.001,
++                };
++                at += 1;
++                let now = at as f32 / RATE as f32;
++                match judge.next(x) {
++                    Some(Heard::Pause) => pauses.push(now),
++                    Some(Heard::Again(_)) => again.push(now),
++                    Some(Heard::Speech) => speech += 1,
++                    _ => {}
++                }
++            }
++        }
++        (pauses, again, speech)
++    }
++
++    #[test]
++    fn long_turns_wait_less() {
++        // 0.7 s less 0.03 s for every second of the turn, and up to four steps until the mean has sunk.
++        for (seconds, wait) in [(1f32, 0.655), (6., 0.505), (30., 0.35)] {
++            let (pauses, ..) = listen(&[(0.5, Noise(0.001)), (seconds, Voice(0.2)), (2., Noise(0.001))]);
++            assert_eq!(pauses.len(), 1, "{pauses:?}");
++            let got = pauses[0] - 0.5 - seconds;
++            assert!((wait - 0.02..wait + 0.04).contains(&got), "{seconds} s: {got}");
++        }
++    }
++
++    #[test]
++    fn noise_is_not_speech() {
++        for sound in [Noise(0.), Noise(0.001), Noise(0.3), Clicks(0.3)] {
++            assert_eq!(listen(&[(5., sound)]).0, []);
++        }
++        // Nor is it if it goes up and down: it never begins a final text.
++        assert_eq!(
++            listen(&[
++                (1., Noise(0.002)),
++                (1., Noise(0.05)),
++                (1., Noise(0.002)),
++                (1., Noise(0.05))
++            ])
++            .0,
++            []
++        );
++    }
++
++    #[test]
++    fn a_pause_is_found_in_the_noise_of_a_line() {
++        // A voice over digital silence, then the noise of the line.
++        let (pauses, ..) = listen(&[(0.3, Noise(0.)), (3., Voice(0.01)), (1., Noise(0.0005))]);
++        assert_eq!(pauses.len(), 1, "{pauses:?}");
++        // The voice stops, and the noise after it is as loud as a soft voice.
++        let (pauses, ..) = listen(&[(0.4, Noise(0.0005)), (4., Voice(0.2)), (1.5, Noise(0.05))]);
++        assert!(pauses.iter().any(|p| (4.9..5.5).contains(p)), "{pauses:?}");
++    }
++
++    #[test]
++    fn speech_ends_a_pause() {
++        let quiet = |seconds| (seconds, Noise(0.001));
++        let (pauses, again, speech) = listen(&[
++            quiet(0.3),
++            (2., Voice(0.2)),
++            quiet(0.2),
++            (2., Voice(0.2)),
++            quiet(1.),
++            (1., Voice(0.2)),
++        ]);
++        assert_eq!(pauses.len(), 1, "{pauses:?}");
++        assert!((5.49..5.55).contains(again.last().unwrap()), "{again:?}");
++        assert!((480..=505).contains(&speech), "{speech}");
++        // A word that begins with s does so too, before its voice is there.
++        let (_, again, _) = listen(&[
++            quiet(0.3),
++            (2., Voice(0.2)),
++            quiet(1.),
++            (0.15, Noise(0.1)),
++            (0.5, Voice(0.2)),
++        ]);
++        assert!((3.3..3.36).contains(again.last().unwrap()), "{again:?}");
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index be3a02f..c3deba9 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -6,6 +6,7 @@ mod chunk;
+ pub mod config;
+ mod decoder;
+ mod encoder;
++mod judge;
+ #[allow(unsafe_code)]
+ pub mod kernels;
+ pub mod live;
+diff --git a/src/live.rs b/src/live.rs
+index 680e0a5..781ddfe 100644
+--- a/src/live.rs
++++ b/src/live.rs
+@@ -16,6 +16,7 @@
+ //! calls on the same thread can share. The rules and numbers are those of the simulator that the measurements were made with.
+ use crate::audio::RATE;
+ use crate::encoder::{self, MELS, Past};
++use crate::judge::{Heard, Judge};
+ use crate::mel::{self, Level};
+ use crate::{Model, NEVER, Request, Result, Session, chunk, tokenizer};
+ use std::ops::Range;
+@@ -38,6 +39,8 @@ pub struct Steps {
+     pub whole: bool,
+     /// A pause has to last this many steps of 10 ms before the final text is prepared. Shorter ones are mostly within a sentence.
+     pub pause: usize,
++    /// Instead of `pause`: rules written by hand decide how long, and hear better where the noise of a line changes ([`Judge`]).
++    pub judge: bool,
+     /// Leave out the quiet before the first sound of a turn and after its last speech.
+     pub trim: bool,
+ }
+@@ -46,6 +49,10 @@ impl Steps {
+     fn onset(&self) -> Option<Onset> {
+         self.trim.then(Onset::default)
+     }
++
++    fn judge(&self) -> Option<Judge> {
++        self.judge.then(Judge::default)
++    }
+ }
+ 
+ impl Default for Steps {
+@@ -58,6 +65,7 @@ impl Default for Steps {
+             stretch: 100,
+             whole: false,
+             pause: 40,
++            judge: false,
+             trim: false,
+         }
+     }
+@@ -112,6 +120,10 @@ pub struct Call<'a> {
+     /// Logarithms of the energy, one row per 10 ms, for every frame that is completely heard.
+     energy: Vec<f32>,
+     pauses: Pauses,
++    /// Decides about pauses, and whether early words are worth their price, in place of `pauses`. The final text still goes by that.
++    judge: Option<Judge>,
++    /// For every step of 10 ms, whether the judge heard somebody speak.
++    talk: Vec<bool>,
+     /// No band has ever changed: digital silence.
+     flat: bool,
+     /// Final texts of the parts of a turn that was too long for one pass.
+@@ -315,6 +327,8 @@ impl<'a> Call<'a> {
+             heard: 0,
+             energy: Vec::new(),
+             pauses: Pauses::new(steps.pause),
++            judge: steps.judge(),
++            talk: Vec::new(),
+             flat: true,
+             parts: Vec::new(),
+             ready: None,
+@@ -369,7 +383,14 @@ impl<'a> Call<'a> {
+         }
+         let mut paused = false;
+         for &x in samples {
+-            match self.pauses.next(x) {
++            let mut change = self.pauses.next(x);
++            if let Some(judge) = &mut self.judge {
++                let heard = judge.next(x);
++                self.talk
++                    .extend(heard.map(|h| matches!(h, Heard::Speech | Heard::Again(_))));
++                change = heard.and_then(Change::of);
++            }
++            match change {
+                 Some(Change::Paused) => paused = true,
+                 Some(Change::Speaking(quiet)) => {
+                     paused = false;
+@@ -400,9 +421,41 @@ impl<'a> Call<'a> {
+         paused
+     }
+ 
++    /// The final text is there already, should the turn end now.
++    pub fn prepared(&self) -> bool {
++        self.ready.is_some()
++    }
++
+     /// The pause that [`Call::push`] has reported still lasts.
+     pub fn in_pause(&self) -> bool {
+-        self.pauses.quiet >= self.pauses.least
++        self.quiet_since(0)
++    }
++
++    /// Without a voice so far nobody waits for early words.
++    fn nobody(&self) -> bool {
++        self.judge.as_ref().is_some_and(|j| !j.heard())
++    }
++
++    /// For every step of 10 ms, whether somebody spoke.
++    fn talk(&self) -> &[bool] {
++        match self.judge {
++            None => &self.pauses.loud,
++            Some(_) if self.nobody() => &[],
++            Some(_) => &self.talk,
++        }
++    }
++
++    /// Steps of 10 ms that nobody has spoken for.
++    fn silence(&self) -> usize {
++        self.judge.as_ref().map_or(self.pauses.quiet, Judge::quiet)
++    }
++
++    /// Nobody has spoken in the last `samples`, and the pause was noticed before that.
++    fn quiet_since(&self, samples: usize) -> bool {
++        match &self.judge {
++            Some(judge) => judge.paused_for(samples),
++            None => self.pauses.quiet_since(samples),
++        }
+     }
+ 
+     /// The energy of frames `range`, as if the turn ended at sample `end`.
+@@ -509,7 +562,7 @@ impl<'a> Call<'a> {
+             self.alarmed(alarm);
+             return false;
+         }
+-        if self.pauses.quiet_since(self.heard - done.heard) {
++        if self.quiet_since(self.heard - done.heard) {
+             self.ready = Some(done.tokens);
+         }
+         true
+@@ -573,6 +626,8 @@ impl<'a> Call<'a> {
+         (self.start, self.heard, self.seen) = (0, 0, 0);
+         self.energy = Vec::new();
+         self.pauses = Pauses::new(self.steps.pause);
++        self.judge = self.steps.judge();
++        self.talk.clear();
+         self.all = Pauses::new(self.steps.pause);
+         (self.lead, self.quiet) = (Vec::new(), 0);
+         self.flat = true;
+@@ -619,7 +674,7 @@ impl<'a> Call<'a> {
+             return Some((first + keep + self.steps.ahead, keep));
+         }
+         let last = self.seen.max(first);
+-        let new = self.pauses.loud.get(self.seen * MELS..).unwrap_or_default();
++        let new = self.talk().get(self.seen * MELS..).unwrap_or_default();
+         let speech = new.iter().filter(|&&l| l).count() as f32;
+         let peek = self.steps.peek > 0 && there >= last + self.steps.peek && speech > NEWS * new.len() as f32;
+         // Of several looks that are due, only the last one tells something new.
+@@ -628,7 +683,7 @@ impl<'a> Call<'a> {
+ 
+     /// Steps of 10 ms with speech since the early words last started afresh.
+     fn speech(&self) -> usize {
+-        let new = self.pauses.loud.get(self.begun * MELS..).unwrap_or_default();
++        let new = self.talk().get(self.begun * MELS..).unwrap_or_default();
+         new.iter().filter(|&&l| l).count()
+     }
+ 
+@@ -642,7 +697,7 @@ impl<'a> Call<'a> {
+     /// Whether the early words should start afresh now.
+     fn tired(&self) -> bool {
+         let long = self.there() >= self.begun + 2 * self.steps.stretch;
+-        self.missed.is_some() || (self.stale() && (long || self.pauses.quiet >= REST))
++        self.missed.is_some() || (self.stale() && (long || self.silence() >= REST))
+     }
+ 
+     /// Where they do so.
+@@ -651,8 +706,8 @@ impl<'a> Call<'a> {
+             return missed;
+         }
+         let there = self.there();
+-        if self.pauses.quiet >= REST {
+-            let middle = (self.pauses.loud.len() - self.pauses.quiet / 2) / MELS;
++        if self.silence() >= REST {
++            let middle = (self.pauses.loud.len() - self.silence() / 2) / MELS;
+             let (frame, tokens) = (middle.min(there), self.ready.clone());
+             return Fresh {
+                 frame,
+@@ -733,7 +788,7 @@ impl<'a> Call<'a> {
+             // The upper half has its own start. That may be later than the open frames, or earlier.
+             let from = self.upper.frames();
+             self.open.clear();
+-            if seen > from {
++            if seen > from && !self.nobody() {
+                 let kept = (first + keep).saturating_sub(from);
+                 if from < first {
+                     rows = [&self.middle[from * width..first * width], &rows].concat();
+@@ -885,6 +940,7 @@ impl Onset {
+ pub struct Ear {
+     onset: Option<Onset>,
+     pauses: Pauses,
++    judge: Option<Judge>,
+ }
+ 
+ impl Ear {
+@@ -893,11 +949,19 @@ impl Ear {
+         Ear {
+             onset: steps.onset(),
+             pauses: Pauses::new(steps.pause),
++            judge: steps.judge(),
+         }
+     }
+ 
+     /// Takes in new sound. Returns true if somebody began to speak again.
+     pub fn resumed(&mut self, samples: &[f32]) -> bool {
++        if let Some(judge) = &mut self.judge {
++            let again = samples
++                .iter()
++                .filter(|&&x| matches!(judge.next(x), Some(Heard::Again(_))))
++                .count();
++            return again > 0;
++        }
+         let Some(onset) = &mut self.onset else {
+             return self.pauses.resumed(samples);
+         };
+@@ -955,6 +1019,16 @@ enum Change {
+     Speaking(usize),
+ }
+ 
++impl Change {
++    fn of(heard: Heard) -> Option<Change> {
++        match heard {
++            Heard::Pause => Some(Change::Paused),
++            Heard::Again(quiet) => Some(Change::Speaking(quiet)),
++            Heard::Speech | Heard::Quiet => None,
++        }
++    }
++}
++
+ impl Pauses {
+     const STEP: usize = RATE / 100;
+ 
+diff --git a/src/main.rs b/src/main.rs
+index 799a84e..558a0d7 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -25,6 +25,7 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
+   --steady          serving calls: do all work after every packet, however fast they come (for tests)
+   --early 1.92      live: early words every 0.96 or 1.92 s of speech, or off
+   --pause 0.4       live: seconds a pause has to last before the final text is prepared
++  --judge           live: rules written by hand say how long a pause has to last (instead of --pause)
+   --whole           live: take the final text from a full pass over the turn
+   --trim            live: leave out the quiet before the first sound of a turn and after its last speech (a trial)
+   --steps 24,12,24,100  live, in frames of 80 ms: how many become final at once, how many are heard after them, how often
+@@ -91,6 +92,7 @@ fn options() -> Result<Options> {
+             "--wait" => o.wait = true,
+             "--steady" => o.steady = true,
+             "--whole" => o.steps.whole = true,
++            "--judge" => o.steps.judge = true,
+             "--trim" => o.steps.trim = true,
+             "--early" => {
+                 (o.steps.words, o.steps.peek) = match value()?.as_str() {
+diff --git a/src/serve.rs b/src/serve.rs
+index 78304fc..edbf406 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -30,6 +30,8 @@ struct Line<'a> {
+     shown: String,
+     /// Alarms up to the end of the last turn.
+     alarms: Alarms,
++    /// Final texts that were begun in pauses of this turn.
++    passes: usize,
+ }
+ 
+ /// `steady` is for tests: do all work that is due after every packet, however fast they come, as if there were always time.
+@@ -122,6 +124,7 @@ fn handle<'a>(
+             resumed: Arc::default(),
+             shown: String::new(),
+             alarms: Alarms::default(),
++            passes: 0,
+         });
+     }
+     let Some(line) = lines.get_mut(&id) else { return Ok(()) };
+@@ -131,14 +134,17 @@ fn handle<'a>(
+             line.paused = line.call.push(&samples) || (line.paused && line.call.in_pause());
+         }
+         Event::TurnEnd => {
++            let prepared = line.call.prepared();
+             let text = line.call.finish(session);
+             let alarms = line.call.alarms.since(line.alarms);
+             line.alarms = line.call.alarms;
+             say(
+                 &json!({"call": id, "turn": line.turn, "kind": "final", "text": text, "alarms": alarms.all(),
+-                "unheard": alarms.unheard, "too_much": alarms.too_much, "empty": alarms.empty}),
++                "unheard": alarms.unheard, "too_much": alarms.too_much, "empty": alarms.empty,
++                "passes": line.passes, "prepared": prepared}),
+             )?;
+             line.turn += 1;
++            line.passes = 0;
+             line.paused = false;
+             line.shown.clear();
+         }
+@@ -152,6 +158,7 @@ fn handle<'a>(
+ /// Prepares the final text in a pause, until it is ready or the speaker goes on.
+ fn prepare(line: &mut Line, session: &mut Session) {
+     line.paused = false;
++    line.passes += 1;
+     // Early words that start afresh need this text even if the speaker goes on.
+     let resumed = match line.call.stale() {
+         true => Arc::default(),

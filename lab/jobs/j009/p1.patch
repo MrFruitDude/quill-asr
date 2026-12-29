@@ -1,0 +1,931 @@
+diff --git a/examples/kernel_bench.rs b/examples/kernel_bench.rs
+index d69c190..2925893 100644
+--- a/examples/kernel_bench.rs
++++ b/examples/kernel_bench.rs
+@@ -105,6 +105,47 @@ fn products(b: &Bench, backend: &'static Backend) {
+     }
+ }
+ 
++/// A whole feed-forward of the encoder: norm, both products, SwiGLU and the sum.
++fn feed_forward(b: &Bench) {
++    let (width, inner) = (768, 2304);
++    for n in [6, 12, 29, 32] {
++        let name = format!("feed-forward n={n}");
++        if !b.wants(&name) {
++            continue;
++        }
++        let copies = |rows: usize, cols: usize, seed: u64| -> Vec<Packed> {
++            let first = Packed::from_f32(&noise(rows * cols, seed), rows, cols, Format::Q4);
++            (0..24)
++                .map(|_| Packed::from_bytes(k::Bytes::from_slice(first.as_bytes()), rows, cols, Format::Q4).unwrap())
++                .collect()
++        };
++        let (input, output) = (copies(2 * inner, width, 7), copies(width, inner, 8));
++        let (norm, bias) = (noise(width, 1), noise(2 * inner, 2));
++        let start = noise(n * width, 3);
++        let (mut x, mut h) = (start.clone(), vec![0.0; n * width]);
++        let (mut both, mut y, mut s) = (vec![0.0; 2 * n * inner], vec![0.0; n * inner], Scratch::new());
++        b.run(&name, (3 * n * width * inner) as f64, |i| {
++            x.copy_from_slice(&start);
++            let ff = k::FeedForward {
++                norm: &norm,
++                input: &input[i % 24],
++                input_bias: Some(&bias),
++                output: &output[i % 24],
++                output_bias: Some(&bias[..width]),
++            };
++            if !k::feed_forward(&ff, &mut x, 1e-9, &mut s) {
++                k::rms_norm(&x, &norm, 1e-9, &mut h);
++                k::matmul(ff.input, &h, n, ff.input_bias, &mut both, &mut s);
++                for (both, y) in both.chunks_exact(2 * inner).zip(y.chunks_exact_mut(inner)) {
++                    k::swiglu(&both[..inner], &both[inner..], y);
++                }
++                k::matmul(ff.output, &y, n, ff.output_bias, &mut h, &mut s);
++                k::add_scaled(&mut x, &h, 1.0);
++            }
++        });
++    }
++}
++
+ /// The same products with the weights in a mapped file, in small pages, as the engine uses them.
+ fn mapped(b: &Bench) {
+     for (cols, rows, n) in [(768, 4608, 6), (768, 4608, 32), (1024, 6144, 1)] {
+@@ -247,6 +288,7 @@ fn main() {
+     );
+     memory(&b);
+     products(&b, backend);
++    feed_forward(&b);
+     mapped(&b);
+     helpers(&b, backend);
+ }
+diff --git a/src/encoder.rs b/src/encoder.rs
+index f0f1ef1..2651614 100644
+--- a/src/encoder.rs
++++ b/src/encoder.rs
+@@ -84,6 +84,16 @@ impl FeedForward {
+     pub fn add(&self, x: &mut [f32], eps: f32, space: &mut Vec<f32>, scratch: &mut Scratch) {
+         let (width, inner) = (self.output.weight.rows(), self.output.weight.cols());
+         let n = x.len() / width;
++        let all = kernels::FeedForward {
++            norm: self.norm.as_f32(),
++            input: &self.input.weight,
++            input_bias: self.input.bias.as_ref().map(Bytes::as_f32),
++            output: &self.output.weight,
++            output_bias: self.output.bias.as_ref().map(Bytes::as_f32),
++        };
++        if kernels::feed_forward(&all, x, eps, scratch) {
++            return;
++        }
+         let space = room(space, n * (width + 3 * inner));
+         let (h, space) = space.split_at_mut(n * width);
+         let (both, y) = space.split_at_mut(2 * n * inner);
+diff --git a/src/kernels/avx2.rs b/src/kernels/avx2.rs
+index 6e2c23c..c4d2164 100644
+--- a/src/kernels/avx2.rs
++++ b/src/kernels/avx2.rs
+@@ -45,6 +45,7 @@ pub(super) const TABLE: Backend = Backend {
+             }
+         }
+     },
++    feed_forward: |_, _, _, _| false,
+     gemm_f32: |m, n, k, a, sa, b, sb, c, sc, s| {
+         // SAFETY: as above; `Backend::gemm_f32` checked all sizes.
+         unsafe { gemm(m, n, k, a, sa, b, sb, c, sc, s) }
+diff --git a/src/kernels/mod.rs b/src/kernels/mod.rs
+index 1a06c78..951d8aa 100644
+--- a/src/kernels/mod.rs
++++ b/src/kernels/mod.rs
+@@ -178,6 +178,8 @@ pub struct Backend {
+     /// Writes the real weights of one output into `out` (cols values).
+     pub unpack_row: fn(w: &Packed, row: usize, out: &mut [f32]),
+     pub matmul: fn(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f32], s: &mut Scratch),
++    /// See [`feed_forward`].
++    pub feed_forward: fn(ff: &FeedForward, x: &mut [f32], eps: f32, s: &mut Scratch) -> bool,
+     pub gemm_f32: fn(usize, usize, usize, &[f32], usize, &[f32], usize, &mut [f32], usize, &mut Scratch),
+     pub depthwise_9: fn(x: &[f32], t: usize, channels: usize, kernel: &[f32], bias: &[f32], y: &mut [f32]),
+     pub weighted_sum_9: fn(rows: [&[f32]; 9], kernel: &[f32], bias: &[f32], y: &mut [f32]),
+@@ -502,6 +504,27 @@ pub fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f3
+     (w.backend.matmul)(w, x, n, bias, y, scratch)
+ }
+ 
++/// The constants of a feed-forward: x += output(silu(gate) * up), where gate and up are the two halves of input(norm(x)).
++pub struct FeedForward<'a> {
++    /// Weights of the RMS norm.
++    pub norm: &'a [f32],
++    pub input: &'a Packed,
++    pub input_bias: Option<&'a [f32]>,
++    pub output: &'a Packed,
++    pub output_bias: Option<&'a [f32]>,
++}
++
++/// The whole feed-forward for all rows of `x`, where a backend has it in one go. The result has the same bits as `rms_norm`,
++/// `matmul`, `swiglu`, `matmul` and `add_scaled` one after the other. Returns false, with `x` as it was, if that is what the
++/// caller has to do.
++pub fn feed_forward(ff: &FeedForward, x: &mut [f32], eps: f32, scratch: &mut Scratch) -> bool {
++    let (width, inner) = (ff.output.rows, ff.output.cols);
++    assert!(ff.norm.len() == width && ff.input.cols == width && ff.input.rows == 2 * inner);
++    assert!(width > 0 && x.len().is_multiple_of(width), "x is not n x width");
++    assert!(ff.input_bias.is_none_or(|b| b.len() == 2 * inner) && ff.output_bias.is_none_or(|b| b.len() == width));
++    (ff.input.backend.feed_forward)(ff, x, eps, scratch)
++}
++
+ /// Plain f32 product for attention, C = A * B, with strides. A: m x k, B: k x n, C: m x n (overwritten).
+ #[allow(clippy::too_many_arguments)]
+ pub fn gemm_f32(
+diff --git a/src/kernels/neon.rs b/src/kernels/neon.rs
+index 8817c03..3b82a46 100644
+--- a/src/kernels/neon.rs
++++ b/src/kernels/neon.rs
+@@ -23,6 +23,8 @@ use std::arch::aarch64::*;
+ use std::arch::is_aarch64_feature_detected;
+ use std::sync::OnceLock;
+ 
++mod four;
++
+ /// Outputs per panel.
+ const PANEL: usize = 8;
+ /// Most rows of `x` that one kernel call works on.
+@@ -70,12 +72,16 @@ const fn backend<const STEP: usize>(name: &'static str) -> Backend {
+         unpack_row: unpack_row::<STEP>,
+         matmul: |w, x, n, bias, y, s| match w.format {
+             Format::F32 => panels_f32(w.data.as_f32(), n, w.rows, w.cols, x, w.cols, bias, y, w.rows),
++            _ if STEP == 4 && four::fits(w, n) && !four::trial().old => {
++                four::matmul(w, x, n, bias, y, &mut s.neon.four)
++            }
+             Format::Q8 | Format::Q4 => {
+                 let shape = Shape::new(w.rows, w.cols, w.format, STEP);
+                 let choice = Choice::best(STEP, w.format);
+                 matmul_as(shape, w.data.as_slice(), x, n, bias, y, &mut s.neon, choice);
+             }
+         },
++        feed_forward: |ff, x, eps, s| STEP == 4 && four::feed_forward(ff, x, eps, &mut s.neon.four),
+         gemm_f32: |m, n, k, a, a_stride, b, b_stride, c, c_stride, s| {
+             gemm_f32(m, n, k, a, a_stride, b, b_stride, c, c_stride, &mut s.neon);
+         },
+@@ -108,6 +114,7 @@ pub struct Buffers {
+     b: Vec<f32>,
+     scores: Vec<f32>,
+     a_half: Vec<u16>,
++    four: four::Buffers,
+ }
+ 
+ /// Which of the variants with equal results to use.
+diff --git a/src/kernels/neon/four.rs b/src/kernels/neon/four.rs
+new file mode 100644
+index 0000000..96b6789
+--- /dev/null
++++ b/src/kernels/neon/four.rs
+@@ -0,0 +1,741 @@
++//! Products of 4-bit weights with several rows, and a whole feed-forward in one go. For CPUs with the dot product.
++//!
++//! They read the same packed weights as the general kernels and give the same bits, but take fewer instructions around each
++//! `sdot`. For 8 rows, 8 outputs and a block of 128 inputs there are 512 `sdot`, and beside them:
++//!
++//! - **32 masks, but only for the first tile of rows.** It keeps the masked weights in the first-level cache for the others.
++//! - **40 instructions at the end of the block, 5 for each row**, where the plain way takes 9. The sums do not start at zero
++//!   but at the bits of the number M = 1.5 * 2^23, less 8 X (see the top of `neon.rs`). An f32 of that size counts in
++//!   ones, so the bits of the sum *are* the number M + low, without a conversion. For the high halves the difference of the two
++//!   sums is M + 16 high in the same way. Then one fused multiply-add gives `(M + low) * sw - M * sw`: M * sw is exact, so the
++//!   only rounding is that of low * sw, the same as when the integer product is converted.
++//!
++//! The assembly is there because 16 sums, 8 inputs and 4 weights leave no register to spare.
++use super::{PANEL, TILE, TINY, put, share};
++use crate::kernels::{FeedForward, Format, Packed, X_BLOCK};
++use std::arch::aarch64::*;
++use std::arch::is_aarch64_feature_detected;
++
++/// 1.5 * 2^23.
++const M: f32 = 12_582_912.;
++/// Bytes of a panel for one block of inputs: 8 group scales, then 32 steps of 4 inputs.
++const BLOCK_BYTES: usize = PANEL * 2 + X_BLOCK / 4 * 16;
++/// Vectors of 16 inputs in a block.
++const PARTS: usize = X_BLOCK / 16;
++/// Rows that are worked on together. Their quantized inputs stay in a first-level cache of 128 KB, even 2304 of each.
++const BATCH: usize = 32;
++
++/// TEMPORARY switches for the comparison: asm or rust, mask every time, fetch ahead, steps instead of the fused routine.
++#[derive(Clone, Copy)]
++pub(super) struct Trial {
++    rust: bool,
++    again: bool,
++    ahead: bool,
++    steps: bool,
++    pub(super) old: bool,
++}
++
++pub(super) fn trial() -> Trial {
++    static TRIAL: std::sync::OnceLock<Trial> = std::sync::OnceLock::new();
++    *TRIAL.get_or_init(|| {
++        let set = std::env::var("QUILL_FF").unwrap_or_default();
++        let has = |name: &str| set.split(',').any(|s| s == name);
++        Trial {
++            rust: has("rust"),
++            again: has("again"),
++            ahead: has("ahead"),
++            steps: has("steps"),
++            old: has("old"),
++        }
++    })
++}
++
++/// Working memory. It grows to the largest size asked for and stays.
++#[derive(Default)]
++pub struct Buffers {
++    inputs: Rows,
++    hidden: Rows,
++    panel: Panel,
++    /// Gate and up of one block of hidden units, for every row.
++    both: Vec<[[f32; X_BLOCK]; 2]>,
++    normed: Vec<f32>,
++}
++
++/// Quantized rows. A tile of `m` rows holds 16 inputs of its first row, 16 of the second and so on, then the next 16 of the
++/// first. Scales and starts go the same way: one block of every row, then the next block.
++#[derive(Default)]
++struct Rows {
++    blocks: usize,
++    q: Vec<int8x16_t>,
++    /// Where the sums of the masked and of the whole weights start.
++    starts: Vec<[int32x4_t; 2]>,
++    scales: Vec<f32>,
++}
++
++/// What all tiles share of the panel at hand.
++#[derive(Default)]
++struct Panel {
++    masked: Vec<int8x16_t>,
++    /// For every block: sw of outputs 0 to 3, sw / 16 of outputs 4 to 7, and both times -M.
++    factors: Vec<[float32x4_t; 4]>,
++}
++
++/// Part of a batch that goes through a kernel together.
++#[derive(Clone, Copy)]
++struct Tile {
++    first: usize,
++    rows: usize,
++}
++
++/// `n` rows in tiles. With two rows or more no tile has only one.
++fn tiles(n: usize) -> impl Iterator<Item = Tile> {
++    let mut first = 0;
++    std::iter::from_fn(move || {
++        (first < n).then(|| {
++            let rows = share(n - first, TILE);
++            first += rows;
++            Tile {
++                first: first - rows,
++                rows,
++            }
++        })
++    })
++}
++
++/// How many of the `left` rows the next batch takes. A few more are better than a small batch at the end.
++fn batch(left: usize) -> usize {
++    if left <= BATCH + TILE { left } else { BATCH }
++}
++
++pub(super) fn fits(w: &Packed, n: usize) -> bool {
++    n > 1 && w.format == Format::Q4 && w.cols.is_multiple_of(X_BLOCK) && is_aarch64_feature_detected!("dotprod")
++}
++
++/// y = x * W^T + bias, if [`fits`] says so.
++pub(super) fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f32], buffers: &mut Buffers) {
++    assert!(fits(w, n) && x.len() == n * w.cols && y.len() == n * w.rows);
++    // SAFETY: `fits` asked the CPU.
++    unsafe { matmul_here(w, x, n, bias, y, buffers) }
++}
++
++#[target_feature(enable = "neon,dotprod")]
++fn matmul_here(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f32], buffers: &mut Buffers) {
++    let (rows, cols) = (w.rows, w.cols);
++    let Buffers { inputs, panel, .. } = buffers;
++    let mut done = 0;
++    while done < n {
++        let batch = batch(n - done);
++        inputs.fit(batch, cols);
++        for tile in tiles(batch) {
++            for r in 0..tile.rows {
++                inputs.put_row(tile, r, &x[(done + tile.first + r) * cols..][..cols]);
++            }
++        }
++        for (p, data) in w.data.as_slice().chunks_exact(panel_bytes(cols)).enumerate() {
++            let first = p * PANEL;
++            let used = PANEL.min(rows - first);
++            let mut offset = [0f32; PANEL];
++            if let Some(bias) = bias {
++                offset[..used].copy_from_slice(&bias[first..][..used]);
++            }
++            panel.run(data, inputs, batch, &offset, |row, values| {
++                let mut out = [0f32; PANEL];
++                store(&mut out, values);
++                put(&mut y[(done + row) * rows + first..][..used], &out);
++            });
++        }
++        done += batch;
++    }
++}
++
++/// x += out(silu(gate) * up) with (gate, up) = in(norm(x)), or false if the general way has to do it.
++///
++/// Norm and rounding go together. Then the hidden units are done 128 at a time: gate, up, their product and its rounding.
++/// So nothing but the rounded hidden rows leaves the first-level cache.
++pub(super) fn feed_forward(ff: &FeedForward, x: &mut [f32], eps: f32, buffers: &mut Buffers) -> bool {
++    let n = x.len() / ff.norm.len();
++    if !(fits(ff.input, n) && fits(ff.output, n)) || trial().steps || trial().old {
++        return false;
++    }
++    // SAFETY: `fits` asked the CPU.
++    unsafe { feed_forward_here(ff, x, eps, buffers) }
++    true
++}
++
++#[target_feature(enable = "neon,dotprod")]
++fn feed_forward_here(ff: &FeedForward, x: &mut [f32], eps: f32, buffers: &mut Buffers) {
++    let (width, inner) = (ff.output.rows, ff.output.cols);
++    let Buffers {
++        inputs,
++        hidden,
++        panel,
++        both,
++        normed,
++    } = buffers;
++    normed.resize(width, 0.);
++    let offset = |bias: Option<&[f32]>, first: usize| -> [f32; PANEL] {
++        bias.map_or([0.; PANEL], |b| std::array::from_fn(|i| b[first + i]))
++    };
++    let input = ff.input.data.as_slice();
++    let mut rest = x;
++    while !rest.is_empty() {
++        let batch = batch(rest.len() / width);
++        let (x, after) = rest.split_at_mut(batch * width);
++        rest = after;
++        inputs.fit(batch, width);
++        hidden.fit(batch, inner);
++        both.resize(both.len().max(batch), [[0.; X_BLOCK]; 2]);
++        for tile in tiles(batch) {
++            for r in 0..tile.rows {
++                super::rms_norm(&x[(tile.first + r) * width..][..width], ff.norm, eps, normed);
++                inputs.put_row(tile, r, normed);
++            }
++        }
++        for b in 0..inner / X_BLOCK {
++            for half in 0..2 {
++                for i in 0..X_BLOCK / PANEL {
++                    let first = half * inner + b * X_BLOCK + i * PANEL;
++                    let data = &input[first / PANEL * panel_bytes(width)..][..panel_bytes(width)];
++                    panel.run(data, inputs, batch, &offset(ff.input_bias, first), |row, values| {
++                        store(&mut both[row][half].as_chunks_mut::<PANEL>().0[i], values);
++                    });
++                }
++            }
++            for tile in tiles(batch) {
++                for r in 0..tile.rows {
++                    let [gate, up] = &both[tile.first + r];
++                    let mut product = [0f32; X_BLOCK];
++                    let largest = swiglu(gate, up, &mut product);
++                    hidden.put(tile, r, b, &product, largest);
++                }
++            }
++        }
++        for (p, data) in ff.output.data.as_slice().chunks_exact(panel_bytes(inner)).enumerate() {
++            let first = p * PANEL;
++            panel.run(data, hidden, batch, &offset(ff.output_bias, first), |row, values| {
++                let x = &mut x[row * width + first..].as_chunks_mut::<PANEL>().0[0];
++                let old = load(x);
++                store(x, [vaddq_f32(old[0], values[0]), vaddq_f32(old[1], values[1])]);
++            });
++        }
++    }
++}
++
++const fn panel_bytes(cols: usize) -> usize {
++    PANEL * 4 + cols / X_BLOCK * BLOCK_BYTES
++}
++
++#[inline]
++#[target_feature(enable = "neon")]
++fn load(x: &[f32; PANEL]) -> [float32x4_t; 2] {
++    // SAFETY: the array has the 8 values.
++    unsafe { [vld1q_f32(x.as_ptr()), vld1q_f32(x.as_ptr().add(4))] }
++}
++
++#[inline]
++#[target_feature(enable = "neon")]
++fn store(to: &mut [f32; PANEL], values: [float32x4_t; 2]) {
++    // SAFETY: the array has room for the 8 values.
++    unsafe {
++        vst1q_f32(to.as_mut_ptr(), values[0]);
++        vst1q_f32(to.as_mut_ptr().add(4), values[1]);
++    }
++}
++
++impl Rows {
++    #[target_feature(enable = "neon")]
++    fn fit(&mut self, n: usize, cols: usize) {
++        self.blocks = cols / X_BLOCK;
++        let count = n * self.blocks;
++        if self.starts.len() < count {
++            self.q.resize(count * PARTS, vdupq_n_s8(0));
++            self.starts.resize(count, [vdupq_n_s32(0); 2]);
++            // The kernels always read 8 scales, also for the last block of a small tile.
++            self.scales.resize(count + TILE, 0.);
++        }
++    }
++
++    #[target_feature(enable = "neon,dotprod")]
++    fn put_row(&mut self, tile: Tile, r: usize, x: &[f32]) {
++        for (b, x) in x.as_chunks::<X_BLOCK>().0.iter().enumerate() {
++            let mut max = [vdupq_n_f32(0.); 4];
++            for x in x.as_chunks::<PANEL>().0.as_chunks::<2>().0 {
++                let ([a, b], [c, d]) = (load(&x[0]), load(&x[1]));
++                for (max, x) in max.iter_mut().zip([a, b, c, d]) {
++                    *max = vmaxq_f32(*max, vabsq_f32(x));
++                }
++            }
++            let largest = vmaxvq_f32(vmaxq_f32(vmaxq_f32(max[0], max[1]), vmaxq_f32(max[2], max[3])));
++            self.put(tile, r, b, x, largest);
++        }
++    }
++
++    /// Rounds block `b` of row `r` of a tile. `largest` is its largest magnitude.
++    #[inline]
++    #[target_feature(enable = "neon,dotprod")]
++    fn put(&mut self, tile: Tile, r: usize, b: usize, x: &[f32; X_BLOCK], largest: f32) {
++        let m = tile.rows;
++        let at = tile.first * self.blocks + b * m;
++        // Not a number and infinity are neither below nor hidden: they make the whole result not a number.
++        let silent = largest < TINY;
++        self.scales[at + r] = if silent { 0. } else { largest / 127. };
++        let inverse = if silent { 0. } else { 127. / largest };
++        let mut sum = vdupq_n_s32(0);
++        let q = &mut self.q[at * PARTS..][..m * PARTS];
++        for (q, x) in q.chunks_exact_mut(m).zip(x.as_chunks::<PANEL>().0.as_chunks::<2>().0) {
++            // Everything is within -127..=127, so dropping the upper bits is enough.
++            let eight = |x: &[f32; PANEL]| {
++                let x = load(x).map(|x| vreinterpretq_s16_s32(vcvtnq_s32_f32(vmulq_n_f32(x, inverse))));
++                vreinterpretq_s8_s16(vuzp1q_s16(x[0], x[1]))
++            };
++            let all = vuzp1q_s8(eight(&x[0]), eight(&x[1]));
++            sum = vdotq_s32(sum, all, vdupq_n_s8(1));
++            q[r] = all;
++        }
++        let offset = vdupq_n_s32(8 * vaddvq_s32(sum));
++        let one = M.to_bits() as i32;
++        self.starts[at + r] = [
++            vsubq_s32(vdupq_n_s32(one), offset),
++            vsubq_s32(vdupq_n_s32(one.wrapping_mul(2)), offset),
++        ];
++    }
++}
++
++/// What a tile kernel reads and writes. All of it is read front to back.
++struct Pointers {
++    /// The panel, from its first group scales.
++    w: *const u8,
++    masked: *mut int8x16_t,
++    factors: *const [float32x4_t; 4],
++    q: *const int8x16_t,
++    starts: *const [int32x4_t; 2],
++    scales: *const f32,
++    totals: *mut [float32x4_t; 2],
++    blocks: usize,
++    ahead: usize,
++}
++
++impl Panel {
++    /// Multiplies the first `n` of `rows` by a panel, and hands the results plus `offset` to `each`, row by row.
++    #[inline]
++    #[target_feature(enable = "neon,dotprod")]
++    fn run(
++        &mut self,
++        data: &[u8],
++        rows: &Rows,
++        n: usize,
++        offset: &[f32; PANEL],
++        mut each: impl FnMut(usize, [float32x4_t; 2]),
++    ) {
++        let blocks = rows.blocks;
++        // What the unsafe code below relies on.
++        assert_eq!(data.len(), panel_bytes(blocks * X_BLOCK));
++        assert!(rows.starts.len() >= n * blocks && rows.q.len() >= n * blocks * PARTS);
++        assert!(rows.scales.len() >= n * blocks + TILE);
++        if self.factors.len() < blocks {
++            self.factors.resize(blocks, [vdupq_n_f32(0.); 4]);
++            self.masked.resize(blocks * X_BLOCK / 4, vdupq_n_s8(0));
++        }
++        let (base, data) = data.split_at(PANEL * 4);
++        // SAFETY: that is 8 numbers.
++        let base = unsafe { [vld1q_f32(base.as_ptr().cast()), vld1q_f32(base.as_ptr().add(16).cast())] };
++        for (factors, data) in self.factors.iter_mut().zip(data.chunks_exact(BLOCK_BYTES)) {
++            // SAFETY: a block starts with 8 scales of 16 bits.
++            let sw = unsafe { vld1q_s16(data.as_ptr().cast()) };
++            let low = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sw)));
++            let high = vcvtq_n_f32_s32::<4>(vmovl_high_s16(sw));
++            *factors = [low, high, vmulq_n_f32(low, -M), vmulq_n_f32(high, -M)];
++        }
++        let offset = load(offset);
++        for tile in tiles(n) {
++            let mut totals = [[vdupq_n_f32(0.); 2]; TILE];
++            let at = tile.first * blocks;
++            let pointers = Pointers {
++                w: data.as_ptr(),
++                masked: self.masked.as_mut_ptr(),
++                factors: self.factors.as_ptr(),
++                q: rows.q[at * PARTS..].as_ptr(),
++                starts: rows.starts[at..].as_ptr(),
++                scales: rows.scales[at..].as_ptr(),
++                totals: totals.as_mut_ptr(),
++                blocks,
++                ahead: if trial().ahead { data.len() + PANEL * 4 } else { 0 },
++            };
++            // SAFETY: the sizes were checked above, this function has the CPU features, and the first tile of a panel has left the
++            // masked weights for the others.
++            unsafe {
++                if tile.first == 0 || trial().again {
++                    any::<true>(tile.rows, pointers);
++                } else {
++                    any::<false>(tile.rows, pointers);
++                }
++            }
++            for (r, total) in totals.iter().enumerate().take(tile.rows) {
++                let values = std::array::from_fn(|h| vfmaq_f32(offset[h], total[h], base[h]));
++                each(tile.first + r, values);
++            }
++        }
++    }
++}
++
++#[inline]
++#[target_feature(enable = "neon,dotprod")]
++unsafe fn any<const FIRST: bool>(rows: usize, p: Pointers) {
++    // SAFETY: the same promises as the caller's.
++    unsafe {
++        if trial().rust {
++            return match rows {
++                2 => tile_rust::<2, FIRST>(p),
++                3 => tile_rust::<3, FIRST>(p),
++                4 => tile_rust::<4, FIRST>(p),
++                5 => tile_rust::<5, FIRST>(p),
++                6 => tile_rust::<6, FIRST>(p),
++                7 => tile_rust::<7, FIRST>(p),
++                8 => tile_rust::<8, FIRST>(p),
++                _ => unreachable!("tiles have 2 to 8 rows"),
++            };
++        }
++        match rows {
++            2 => tile_2::<FIRST>(p),
++            3 => tile_3::<FIRST>(p),
++            4 => tile_4::<FIRST>(p),
++            5 => tile_5::<FIRST>(p),
++            6 => tile_6::<FIRST>(p),
++            7 => tile_7::<FIRST>(p),
++            8 => tile_8::<FIRST>(p),
++            _ => unreachable!("tiles have 2 to 8 rows"),
++        }
++    }
++}
++
++/// The next two vectors of weights: masked in v24 and v26, whole in v25 and v27.
++macro_rules! weights {
++    () => {
++        "ldp q25, q27, [{w}], #32
++        .if {first}
++        and v24.16b, v25.16b, v30.16b
++        and v26.16b, v27.16b, v30.16b
++        stp q24, q26, [{masked}], #32
++        .else
++        ldp q24, q26, [{masked}], #32
++        .endif
++        "
++    };
++}
++
++/// A panel times a number of rows. For each row: the registers of its masked sum, whole sum and inputs, where its starts and
++/// totals are, and its scale. `$load` fetches 16 inputs of every row.
++macro_rules! tile {
++    ($name:ident, $rows:literal, $load:literal, $($masked:literal $whole:literal $x:literal $at:literal $scale:literal),*) => {
++        #[target_feature(enable = "neon,dotprod")]
++        unsafe fn $name<const FIRST: bool>(p: Pointers) {
++            /// 4 inputs times two vectors of weights, for all rows.
++            macro_rules! step {
++                ($lane:literal, $a:literal, $b:literal) => {
++                    concat!($(
++                        "sdot v", $masked, ".4s, v", $a, ".16b, v", $x, ".4b[", $lane, "]\n",
++                        "sdot v", $whole, ".4s, v", $b, ".16b, v", $x, ".4b[", $lane, "]\n",
++                    )*)
++                };
++            }
++            // SAFETY: the caller hands over a whole panel and a whole tile, with room for its masked weights and totals.
++            unsafe {
++                std::arch::asm!(
++                    "movi v30.16b, #15",
++                    "2:",
++                    $(concat!("ldp q", $masked, ", q", $whole, ", [{starts}, #", $at, "]"),)*
++                    "add {starts}, {starts}, {starts_bytes}",
++                    "add {w}, {w}, #16",
++                    "mov {turns:w}, #8",
++                    "3:",
++                    $load,
++                    "add {q}, {q}, {q_bytes}",
++                    ".if {first}",
++                    "prfm pldl1keep, [{w}, {ahead}]",
++                    ".endif",
++                    weights!(),
++                    step!(0, 24, 25),
++                    step!(1, 26, 27),
++                    weights!(),
++                    step!(2, 24, 25),
++                    step!(3, 26, 27),
++                    "subs {turns:w}, {turns:w}, #1",
++                    "b.ne 3b",
++                    "ldp q24, q25, [{factors}]",
++                    "ldp q28, q29, [{scales}]",
++                    "add {scales}, {scales}, {scales_bytes}",
++                    $(concat!(
++                        "sub v", $whole, ".4s, v", $whole, ".4s, v", $masked, ".4s\n",
++                        "ldp q16, q17, [{factors}, #32]\n",
++                        "ldp q18, q19, [{totals}, #", $at, "]\n",
++                        "fmla v16.4s, v", $masked, ".4s, v24.4s\n",
++                        "fmla v17.4s, v", $whole, ".4s, v25.4s\n",
++                        "fmla v18.4s, v16.4s, ", $scale, "\n",
++                        "fmla v19.4s, v17.4s, ", $scale, "\n",
++                        "stp q18, q19, [{totals}, #", $at, "]",
++                    ),)*
++                    "add {factors}, {factors}, #64",
++                    "subs {blocks}, {blocks}, #1",
++                    "b.ne 2b",
++                    first = const FIRST as usize,
++                    starts_bytes = const $rows * 32,
++                    q_bytes = const $rows * 16,
++                    scales_bytes = const $rows * 4,
++                    w = inout(reg) p.w => _,
++                    masked = inout(reg) p.masked => _,
++                    factors = inout(reg) p.factors => _,
++                    q = inout(reg) p.q => _,
++                    starts = inout(reg) p.starts => _,
++                    scales = inout(reg) p.scales => _,
++                    blocks = inout(reg) p.blocks => _,
++                    totals = in(reg) p.totals,
++                    ahead = in(reg) p.ahead,
++                    turns = out(reg) _,
++                    out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
++                    out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _,
++                    out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _,
++                    out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _,
++                    out("v29") _, out("v30") _,
++                    options(nostack),
++                );
++            }
++        }
++    };
++}
++
++tile!(tile_2, 2, "ldp q16, q17, [{q}]",
++    0 8 16 0 "v28.s[0]", 1 9 17 32 "v28.s[1]");
++tile!(tile_3, 3, "ldp q16, q17, [{q}]\nldr q18, [{q}, #32]",
++    0 8 16 0 "v28.s[0]", 1 9 17 32 "v28.s[1]", 2 10 18 64 "v28.s[2]");
++tile!(tile_4, 4, "ldp q16, q17, [{q}]\nldp q18, q19, [{q}, #32]",
++    0 8 16 0 "v28.s[0]", 1 9 17 32 "v28.s[1]", 2 10 18 64 "v28.s[2]", 3 11 19 96 "v28.s[3]");
++tile!(tile_5, 5, "ldp q16, q17, [{q}]\nldp q18, q19, [{q}, #32]\nldr q20, [{q}, #64]",
++    0 8 16 0 "v28.s[0]", 1 9 17 32 "v28.s[1]", 2 10 18 64 "v28.s[2]", 3 11 19 96 "v28.s[3]",
++    4 12 20 128 "v29.s[0]");
++tile!(tile_6, 6, "ldp q16, q17, [{q}]\nldp q18, q19, [{q}, #32]\nldp q20, q21, [{q}, #64]",
++    0 8 16 0 "v28.s[0]", 1 9 17 32 "v28.s[1]", 2 10 18 64 "v28.s[2]", 3 11 19 96 "v28.s[3]",
++    4 12 20 128 "v29.s[0]", 5 13 21 160 "v29.s[1]");
++tile!(tile_7, 7, "ldp q16, q17, [{q}]\nldp q18, q19, [{q}, #32]\nldp q20, q21, [{q}, #64]\nldr q22, [{q}, #96]",
++    0 8 16 0 "v28.s[0]", 1 9 17 32 "v28.s[1]", 2 10 18 64 "v28.s[2]", 3 11 19 96 "v28.s[3]",
++    4 12 20 128 "v29.s[0]", 5 13 21 160 "v29.s[1]", 6 14 22 192 "v29.s[2]");
++tile!(tile_8, 8, "ldp q16, q17, [{q}]\nldp q18, q19, [{q}, #32]\nldp q20, q21, [{q}, #64]\nldp q22, q23, [{q}, #96]",
++    0 8 16 0 "v28.s[0]", 1 9 17 32 "v28.s[1]", 2 10 18 64 "v28.s[2]", 3 11 19 96 "v28.s[3]",
++    4 12 20 128 "v29.s[0]", 5 13 21 160 "v29.s[1]", 6 14 22 192 "v29.s[2]", 7 15 23 224 "v29.s[3]");
++
++/// TEMPORARY: the same in Rust, to see what the assembly is worth.
++#[target_feature(enable = "neon,dotprod")]
++unsafe fn tile_rust<const R: usize, const FIRST: bool>(p: Pointers) {
++    let Pointers {
++        mut w,
++        mut masked,
++        factors,
++        mut q,
++        mut starts,
++        mut scales,
++        totals,
++        blocks,
++        ahead,
++    } = p;
++    // SAFETY: as in the assembly.
++    unsafe {
++        for b in 0..blocks {
++            let mut sum: [[int32x4_t; 2]; R] = std::array::from_fn(|r| *starts.add(r));
++            starts = starts.add(R);
++            w = w.add(16);
++            for _ in 0..8 {
++                let x: [int8x16_t; R] = std::array::from_fn(|r| *q.add(r));
++                q = q.add(R);
++                if FIRST && ahead > 0 {
++                    std::arch::asm!("prfm pldl1keep, [{}]", in(reg) w.wrapping_add(ahead), options(readonly, nostack));
++                }
++                macro_rules! step {
++                    ($($lane:literal)*) => {$(
++                        let whole = vld1q_s8(w.cast());
++                        w = w.add(16);
++                        let low = if FIRST {
++                            let low = vandq_s8(whole, vdupq_n_s8(15));
++                            *masked = low;
++                            low
++                        } else {
++                            *masked
++                        };
++                        masked = masked.add(1);
++                        for r in 0..R {
++                            sum[r][0] = vdotq_laneq_s32::<$lane>(sum[r][0], low, x[r]);
++                            sum[r][1] = vdotq_laneq_s32::<$lane>(sum[r][1], whole, x[r]);
++                        }
++                    )*};
++                }
++                step!(0 1 2 3);
++            }
++            let f = *factors.add(b);
++            for r in 0..R {
++                let scale = *scales.add(r);
++                let high = vsubq_s32(sum[r][1], sum[r][0]);
++                let low = vfmaq_f32(f[2], vreinterpretq_f32_s32(sum[r][0]), f[0]);
++                let high = vfmaq_f32(f[3], vreinterpretq_f32_s32(high), f[1]);
++                let total = &mut *totals.add(r);
++                total[0] = vfmaq_n_f32(total[0], low, scale);
++                total[1] = vfmaq_n_f32(total[1], high, scale);
++            }
++            scales = scales.add(R);
++        }
++    }
++}
++
++/// y = silu(gate) * up, bit for bit as in `super::swiglu` but in fewer instructions, and the largest magnitude in y.
++///
++/// `super::sigmoid4` turns the sign of x, rounds n, makes it an integer and then the exponent of 2^n. Here
++/// b = -(-x) keeps its sign, and the odd terms of the polynomial change theirs instead. Adding 1.5 * 2^23 + 128 rounds n and
++/// leaves n + 128 in the lowest bits, which a shift makes into 2^(n + 1). The polynomial has half its size, to make up for it.
++#[inline]
++#[target_feature(enable = "neon")]
++fn swiglu(gate: &[f32; X_BLOCK], up: &[f32; X_BLOCK], y: &mut [f32; X_BLOCK]) -> f32 {
++    let end = super::SIGMOID_END;
++    let four = |gate: float32x4_t, up: float32x4_t| {
++        let a = vmaxq_f32(gate, vdupq_n_f32(-end));
++        let b = vminq_f32(a, vdupq_n_f32(end));
++        let shifted = vaddq_f32(vmulq_n_f32(b, -std::f32::consts::LOG2_E), vdupq_n_f32(M + 128.));
++        let n = vsubq_f32(shifted, vdupq_n_f32(M + 128.));
++        let r = vfmaq_n_f32(b, n, 0.693_359_4);
++        let r = vfmaq_n_f32(r, n, -2.121_944_4e-4);
++        let mut e = vdupq_n_f32(0.008_290_306 / 2.);
++        for c in [0.041_897_975, 0.166_676_37, 0.499_991_5, 0.999_999_7, 1.] {
++            e = vfmsq_f32(vdupq_n_f32(c / 2.), e, r);
++        }
++        let power = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vreinterpretq_s32_f32(shifted)));
++        let one = vdupq_n_f32(1.);
++        let y = vmulq_f32(vmulq_f32(a, vdivq_f32(one, vfmaq_f32(one, e, power))), up);
++        (y, vabsq_f32(y))
++    };
++    let mut max = [vdupq_n_f32(0.); 2];
++    let rows = gate.as_chunks::<PANEL>().0.iter().zip(up.as_chunks::<PANEL>().0);
++    for ((gate, up), y) in rows.zip(y.as_chunks_mut::<PANEL>().0) {
++        let (gate, up) = (load(gate), load(up));
++        let (low, high) = (four(gate[0], up[0]), four(gate[1], up[1]));
++        store(y, [low.0, high.0]);
++        max = [vmaxq_f32(max[0], low.1), vmaxq_f32(max[1], high.1)];
++    }
++    vmaxvq_f32(vmaxq_f32(max[0], max[1]))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::kernels::neon::{BACKEND, Choice, Shape, matmul_as};
++    use crate::kernels::{Backend, Scratch};
++
++    fn random(n: usize, seed: u64) -> Vec<f32> {
++        let mut s = seed | 1;
++        (0..n)
++            .map(|_| {
++                s ^= s << 13;
++                s ^= s >> 7;
++                s ^= s << 17;
++                (s >> 40) as f32 / (1u64 << 23) as f32 - 1.
++            })
++            .collect()
++    }
++
++    fn same(a: &[f32], b: &[f32]) -> bool {
++        let equal = |(a, b): (&f32, &f32)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
++        a.len() == b.len() && a.iter().zip(b).all(equal)
++    }
++
++    /// Inputs with silence, outliers, values beyond the range, and in the last row one that is not a number.
++    fn inputs(n: usize, cols: usize, seed: u64) -> Vec<f32> {
++        let mut x = random(n * cols, seed);
++        x[..cols.min(200)].fill(0.);
++        x.iter_mut().skip(cols).step_by(301).for_each(|x| *x = 5000.);
++        x[(n - 1) * cols + cols / 2] = [1., f32::NAN, f32::INFINITY][seed as usize % 3];
++        x
++    }
++
++    #[test]
++    fn products_equal_the_general_kernel() {
++        if !is_aarch64_feature_detected!("dotprod") {
++            return;
++        }
++        let (mut old, mut new) = (crate::kernels::neon::Buffers::default(), Buffers::default());
++        for (rows, cols) in [(1, 128), (8, 256), (21, 768), (16, 2304)] {
++            let w = Packed::from_f32_with(&BACKEND, &random(rows * cols, 5), rows, cols, Format::Q4);
++            let bias = random(rows, 6);
++            for n in (2..=18).chain([31, 32, 33, 40, 41, 75]) {
++                let x = inputs(n, cols, n as u64);
++                let (mut want, mut got) = (vec![0.; n * rows], vec![f32::NAN; n * rows]);
++                let bias = (n % 2 == 0).then_some(&bias[..]);
++                let shape = Shape::new(rows, cols, Format::Q4, 4);
++                let choice = Choice::best(4, Format::Q4);
++                matmul_as(shape, w.as_bytes(), &x, n, bias, &mut want, &mut old, choice);
++                matmul(&w, &x, n, bias, &mut got, &mut new);
++                assert!(same(&got, &want), "{rows} x {cols}, {n} rows");
++            }
++        }
++    }
++
++    #[test]
++    fn swiglu_equals_the_general_one() {
++        let mut gate: Vec<f32> = (-1_000_000..1_000_000).map(|i| i as f32 * 1e-4).collect();
++        gate.extend((0..u32::MAX).step_by(4099).map(f32::from_bits));
++        gate.truncate(gate.len() / X_BLOCK * X_BLOCK);
++        let up = random(gate.len(), 3);
++        let (mut want, mut got) = (vec![0.; gate.len()], vec![0.; gate.len()]);
++        crate::kernels::neon::swiglu(&gate, &up, &mut want);
++        let (gates, ups) = (gate.as_chunks::<X_BLOCK>().0, up.as_chunks::<X_BLOCK>().0);
++        for ((gate, up), got) in gates.iter().zip(ups).zip(got.as_chunks_mut::<X_BLOCK>().0) {
++            // SAFETY: NEON is part of every 64-bit ARM target.
++            let largest = unsafe { swiglu(gate, up, got) };
++            let want = got.iter().fold(0f32, |m, y| m.max(y.abs()));
++            assert!(largest == want || got.iter().any(|y| y.is_nan()) && largest.is_nan());
++        }
++        for i in 0..gate.len() {
++            assert!(
++                same(&got[i..=i], &want[i..=i]),
++                "{}: {}, not {}",
++                gate[i],
++                got[i],
++                want[i]
++            );
++        }
++    }
++
++    #[test]
++    fn feed_forward_equals_its_steps() {
++        if !is_aarch64_feature_detected!("dotprod") {
++            return;
++        }
++        let backend: &Backend = &BACKEND;
++        let (mut new, mut scratch) = (Buffers::default(), Scratch::new());
++        for (width, inner) in [(128, 256), (768, 2304)] {
++            let pack =
++                |rows, cols, seed| Packed::from_f32_with(&BACKEND, &random(rows * cols, seed), rows, cols, Format::Q4);
++            let (input, output) = (pack(2 * inner, width, 1), pack(width, inner, 2));
++            let (norm, input_bias, output_bias) = (random(width, 3), random(2 * inner, 4), random(width, 5));
++            for n in [2, 7, 13, 29, 32, 40, 47] {
++                let with_bias = n % 2 == 1;
++                let ff = FeedForward {
++                    norm: &norm,
++                    input: &input,
++                    input_bias: with_bias.then_some(&input_bias[..]),
++                    output: &output,
++                    output_bias: with_bias.then_some(&output_bias[..]),
++                };
++                let start = inputs(n, width, n as u64);
++                let mut got = start.clone();
++                assert!(feed_forward(&ff, &mut got, 1e-9, &mut new));
++
++                let mut want = start.clone();
++                let mut h = vec![0.; n * width];
++                let (mut both, mut y) = (vec![0.; 2 * n * inner], vec![0.; n * inner]);
++                backend.rms_norm(&start, &norm, 1e-9, &mut h);
++                (backend.matmul)(&input, &h, n, ff.input_bias, &mut both, &mut scratch);
++                for (both, y) in both.chunks_exact(2 * inner).zip(y.chunks_exact_mut(inner)) {
++                    backend.swiglu(&both[..inner], &both[inner..], y);
++                }
++                (backend.matmul)(&output, &y, n, ff.output_bias, &mut h, &mut scratch);
++                backend.add_scaled(&mut want, &h, 1.);
++                assert!(same(&got, &want), "{width} and {inner}, {n} rows");
++            }
++        }
++    }
++}
+diff --git a/src/kernels/scalar.rs b/src/kernels/scalar.rs
+index 8aadfc6..2b6ed3b 100644
+--- a/src/kernels/scalar.rs
++++ b/src/kernels/scalar.rs
+@@ -13,6 +13,7 @@ pub static BACKEND: Backend = Backend {
+     pack_quantized,
+     unpack_row,
+     matmul,
++    feed_forward: |_, _, _, _| false,
+     gemm_f32,
+     depthwise_9,
+     weighted_sum_9,

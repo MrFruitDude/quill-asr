@@ -1,0 +1,26 @@
+{
+ "arch": [
+  "x86",
+  "arm"
+ ],
+ "steps": [
+  "tests",
+  "lint",
+  "tokens",
+  "speed",
+  "kernels"
+ ],
+ "copies": 1,
+ "kernel_filter": "Q4 768->,Q4 2304->,Q4 feed-forward",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {},
+   "patch": "p1.patch"
+  }
+ ]
+}

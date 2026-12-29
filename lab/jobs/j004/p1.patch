@@ -1,0 +1,2058 @@
+diff --git a/binary/arm64.py b/binary/arm64.py
+new file mode 100644
+index 0000000..49b75cd
+--- /dev/null
++++ b/binary/arm64.py
+@@ -0,0 +1,171 @@
++"""ARM64 instructions as 32-bit words. No assembler: every encoding is spelled out here, from the Arm Architecture Reference Manual.
++
++`Code` collects words, labels and a listing. Vector registers are plain numbers 0 to 31, and so are general ones (31 is the stack pointer).
++The listing uses the spelling of llvm-objdump, so that `check_encoding.py` can compare the two line by line.
++"""
++
++SP = 31
++CONDITIONS = {"eq": 0, "ne": 1, "hs": 2, "lo": 3, "hi": 8, "ls": 9, "ge": 10, "lt": 11, "gt": 12, "le": 13}
++
++# name: (word without registers, text of the three operands' shapes)
++THREE = {
++    "sdot": (0x4E809400, "4s 16b 16b"),
++    "smmla": (0x4E80A400, "4s 16b 16b"),
++    "and": (0x4E201C00, "16b 16b 16b"),
++    "eor": (0x6E201C00, "16b 16b 16b"),
++    "add": (0x4EA08400, "4s 4s 4s"),
++    "sub": (0x6EA08400, "4s 4s 4s"),
++    "mul": (0x4EA09C00, "4s 4s 4s"),
++    "fadd": (0x4E20D400, "4s 4s 4s"),
++    "fmul": (0x6E20DC00, "4s 4s 4s"),
++    "fmla": (0x4E20CC00, "4s 4s 4s"),
++    "zip1": (0x4EC03800, "2d 2d 2d"),
++    "zip2": (0x4EC07800, "2d 2d 2d"),
++}
++
++
++def reg(n):
++    assert 0 <= n < 32, n
++    return n
++
++
++def x(n):
++    return "sp" if n == SP else f"x{n}"
++
++
++class Code:
++    def __init__(self):
++        self.words, self.texts, self.labels, self.holes, self.notes = [], [], {}, [], {}
++
++    def emit(self, word, text):
++        assert 0 <= word < 1 << 32, text
++        self.words.append(word)
++        self.texts.append(text)
++
++    def note(self, text):
++        """A remark for the listing, before the next instruction."""
++        self.notes.setdefault(len(self.words), []).append(text)
++
++    def label(self, name):
++        assert name not in self.labels, name
++        self.labels[name] = len(self.words)
++
++    def finish(self):
++        for at, name, field in self.holes:
++            away = self.labels[name] - at
++            assert -(1 << 18) <= away < 1 << 18
++            self.words[at] |= (away & 0x7FFFF) << 5 if field == 19 else away & 0x3FFFFFF
++            self.texts[at] += f"{self.labels[name] * 4:#x}"
++        self.holes = []
++        return self.words
++
++    # ------------------------------------------------------------ vectors
++    def three(self, name, d, n, m):
++        word, shapes = THREE[name]
++        a, b, c = shapes.split()
++        self.emit(word | reg(m) << 16 | reg(n) << 5 | reg(d), f"{name} v{d}.{a}, v{n}.{b}, v{m}.{c}")
++
++    def sdot_lane(self, d, n, m, lane):
++        """d += the 4 bytes of m in `lane`, times every 4 bytes of n."""
++        assert 0 <= lane < 4
++        word = 0x4F80E000 | (lane & 1) << 21 | (lane >> 1) << 11
++        self.emit(word | reg(m) << 16 | reg(n) << 5 | reg(d), f"sdot v{d}.4s, v{n}.16b, v{m}.4b[{lane}]")
++
++    def fmla_lane(self, d, n, m, lane):
++        assert 0 <= lane < 4
++        word = 0x4F801000 | (lane & 1) << 21 | (lane >> 1) << 11
++        self.emit(word | reg(m) << 16 | reg(n) << 5 | reg(d), f"fmla v{d}.4s, v{n}.4s, v{m}.s[{lane}]")
++
++    def mov(self, d, n):
++        self.emit(0x4EA01C00 | reg(n) << 16 | reg(n) << 5 | reg(d), f"mov v{d}.16b, v{n}.16b")
++
++    def fill(self, d, value):
++        """All 16 bytes the same."""
++        assert 0 <= value < 256
++        self.emit(0x4F00E400 | (value >> 5) << 16 | (value & 31) << 5 | reg(d), f"movi v{d}.16b, #{value:#x}")
++
++    def to_float(self, d, n, shift=0):
++        """Whole numbers to f32, divided by 2^shift on the way."""
++        if shift:
++            assert 1 <= shift <= 32
++            self.emit(0x4F00E400 | (64 - shift) << 16 | reg(n) << 5 | reg(d), f"scvtf v{d}.4s, v{n}.4s, #{shift}")
++        else:
++            self.emit(0x4E21D800 | reg(n) << 5 | reg(d), f"scvtf v{d}.4s, v{n}.4s")
++
++    def widen(self, d, n, high):
++        """4 of the 8 shorts of n as 32 bits."""
++        half, two = ("8h", "2") if high else ("4h", "")
++        self.emit(0x0F10A400 | high << 30 | reg(n) << 5 | reg(d), f"sshll{two} v{d}.4s, v{n}.{half}, #0")
++
++    def twice(self, d, n, half):
++        """One half of n in both halves of d."""
++        self.emit(0x4E080400 | half << 20 | reg(n) << 5 | reg(d), f"dup v{d}.2d, v{n}.d[{half}]")
++
++    # ------------------------------------------------------------ memory
++    def _pair(self, word, name, a, b, base, off, size, mode, letter):
++        assert off % size == 0 and -64 <= off // size < 64, off
++        word |= {"off": 2, "post": 1, "pre": 3}[mode] << 23 | (off // size & 127) << 15
++        where = {"off": f"[{x(base)}, #{off:#x}]" if off else f"[{x(base)}]", "post": f"[{x(base)}], #{off:#x}", "pre": f"[{x(base)}, #{off:#x}]!"}[mode]
++        self.emit(word | reg(b) << 10 | reg(base) << 5 | reg(a), f"{name} {letter}{a}, {letter}{b}, {where}")
++
++    def ldp(self, a, b, base, off=0, mode="off"):
++        self._pair(0xAC400000, "ldp", a, b, base, off, 16, mode, "q")
++
++    def stp(self, a, b, base, off=0, mode="off"):
++        self._pair(0xAC000000, "stp", a, b, base, off, 16, mode, "q")
++
++    def ldp_d(self, a, b, base, off=0, mode="off"):
++        self._pair(0x6C400000, "ldp", a, b, base, off, 8, mode, "d")
++
++    def stp_d(self, a, b, base, off=0, mode="off"):
++        self._pair(0x6C000000, "stp", a, b, base, off, 8, mode, "d")
++
++    def ldp_x(self, a, b, base, off=0, mode="off"):
++        self._pair(0xA8400000, "ldp", a, b, base, off, 8, mode, "x")
++
++    def _one(self, load, a, base, off, mode):
++        name = "ldr" if load else "str"
++        if mode == "off":
++            assert off % 16 == 0 and 0 <= off // 16 < 4096
++            where = f"[{x(base)}, #{off:#x}]" if off else f"[{x(base)}]"
++            self.emit(0x3D800000 | load << 22 | off // 16 << 10 | reg(base) << 5 | reg(a), f"{name} q{a}, {where}")
++        else:
++            assert -256 <= off < 256
++            self.emit(0x3C800400 | load << 22 | (off & 511) << 12 | reg(base) << 5 | reg(a), f"{name} q{a}, [{x(base)}], #{off:#x}")
++
++    def ldr(self, a, base, off=0, mode="off"):
++        self._one(1, a, base, off, mode)
++
++    def str(self, a, base, off=0, mode="off"):
++        self._one(0, a, base, off, mode)
++
++    def ldr_x(self, a, base, off):
++        assert off % 8 == 0 and 0 <= off // 8 < 4096
++        self.emit(0xF9400000 | off // 8 << 10 | reg(base) << 5 | reg(a), f"ldr {x(a)}, [{x(base)}, #{off:#x}]" if off else f"ldr {x(a)}, [{x(base)}]")
++
++    def prefetch(self, base, off):
++        assert off % 8 == 0 and 0 <= off // 8 < 4096
++        self.emit(0xF9800000 | off // 8 << 10 | reg(base) << 5, f"prfm pldl1keep, [{x(base)}, #{off:#x}]")
++
++    # ------------------------------------------------------------ whole numbers and jumps
++    def add_x(self, d, n, m):
++        self.emit(0x8B000000 | reg(m) << 16 | reg(n) << 5 | reg(d), f"add {x(d)}, {x(n)}, {x(m)}")
++
++    def add_const(self, d, n, value):
++        assert 0 <= value < 4096
++        self.emit(0x91000000 | value << 10 | reg(n) << 5 | reg(d), f"add {x(d)}, {x(n)}, #{value:#x}")
++
++    def subs_const(self, d, n, value):
++        assert 0 <= value < 4096
++        self.emit(0xF1000000 | value << 10 | reg(n) << 5 | reg(d), f"subs {x(d)}, {x(n)}, #{value:#x}")
++
++    def set_x(self, d, value):
++        assert 0 <= value < 65536
++        self.emit(0xD2800000 | value << 5 | reg(d), f"mov {x(d)}, #{value:#x}")
++
++    def jump_if(self, condition, label):
++        self.holes.append((len(self.words), label, 19))
++        self.emit(0x54000000 | CONDITIONS[condition], f"b.{condition} ")
++
++    def ret(self):
++        self.emit(0xD65F03C0, "ret")
+diff --git a/binary/check_encoding.py b/binary/check_encoding.py
+new file mode 100644
+index 0000000..83053bc
+--- /dev/null
++++ b/binary/check_encoding.py
+@@ -0,0 +1,100 @@
++"""Does a disassembler read the words the way products.py meant them?     python3 binary/check_encoding.py     Needs llvm-objdump.
++
++Compares the text of every instruction, and of a few more with the edges of every field.
++"""
++
++import re
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++from arm64 import SP, THREE, Code
++from products import everything
++
++
++def edges():
++    """Every instruction arm64.py knows, with the smallest and the largest registers and constants."""
++    c = Code()
++    c.label("start")
++    for a, b, d in [(0, 1, 2), (31, 30, 29), (15, 16, 17), (16, 31, 0)]:
++        for name in THREE:
++            if (name, a) != ("mov", b):
++                c.three(name, a, b, d)
++        for lane in range(4):
++            c.sdot_lane(a, b, d, lane)
++            c.fmla_lane(a, b, d, lane)
++        c.mov(a, b)
++        c.to_float(a, b)
++        for shift in (1, 4, 31, 32):
++            c.to_float(a, b, shift)
++        for half in (0, 1):
++            c.widen(a, b, half)
++            c.twice(a, b, half)
++    for value in (0, 15, 128, 255):
++        c.fill(7, value)
++    for base in (0, 17, SP):
++        for pair, size in ((c.ldp, 16), (c.stp, 16), (c.ldp_d, 8), (c.stp_d, 8), (c.ldp_x, 8)):
++            for off in (-64 * size, 0, 63 * size):
++                pair(3, 30, base, off)
++            for mode in ("pre", "post"):
++                pair(3, 30, base, -2 * size, mode)
++                pair(3, 30, base, 2 * size, mode)
++        for one in (c.ldr, c.str):
++            for off in (0, 16, 4095 * 16):
++                one(31, base, off)
++            for off in (-256, 16, 255):
++                one(31, base, off, "post")
++        c.ldr_x(5, base, 0)
++        c.ldr_x(5, base, 4095 * 8)
++        c.prefetch(base, 512)
++        c.add_const(6, base, 4095)
++    c.add_x(1, 2, 3)
++    c.subs_const(4, 5, 4095)
++    c.set_x(9, 65535)
++    c.jump_if("ne", "start")
++    c.jump_if("eq", "end")
++    c.jump_if("lo", "end")
++    c.label("end")
++    c.ret()
++    c.finish()
++    return c
++
++
++def plain(text):
++    text = re.sub(r"\s*(//|<).*", "", text).replace("\t", " ").strip()
++    text = re.sub(r"0x[\da-f]+", lambda m: str(int(m[0], 16)), text)
++    return re.sub(r"\s+", " ", re.sub(r"\{\s*|\s*\}", "", text))
++
++
++def main():
++    codes = [("edges", edges())]
++    codes += [(f"{kind}_{mode}_{i + 1}", c) for (kind, mode), all in everything().items() for i, c in enumerate(all)]
++    total = bad = 0
++    for name, c in codes:
++        # A tiny object file: llvm-objdump reads no bare bytes. ELF header, code, section names, 3 section headers.
++        code = struct.pack(f"<{len(c.words)}I", *c.words)
++        names = b"\0.text\0.names\0"
++        at = 64 + len(code) + len(names)
++        head = b"\x7fELF\2\1\1" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 1, 183, 1, 0, 0, at, 0, 64, 0, 0, 64, 3, 2)
++        section = lambda *v: struct.pack("<IIQQQQIIQQ", *v)
++        table = bytes(64) + section(1, 1, 6, 0, 64, len(code), 0, 0, 4, 0) + section(7, 3, 0, 0, 64 + len(code), len(names), 0, 0, 1, 0)
++        with tempfile.NamedTemporaryFile(suffix=".o") as file:
++            Path(file.name).write_bytes(head + code + names + table)
++            args = ["llvm-objdump", "-d", "--mattr=+dotprod,+i8mm", "--no-show-raw-insn", file.name]
++            read = subprocess.run(args, capture_output=True, text=True, check=True).stdout
++        read = [plain(m[1]) for m in re.finditer(r"^\s*[\da-f]+:\s+(.*)$", read, re.M)]
++        assert len(read) == len(c.texts), f"{name}: {len(read)} instructions read, {len(c.texts)} written"
++        for i, (a, b) in enumerate(zip(c.texts, read)):
++            total += 1
++            if plain(a) != b:
++                bad += 1
++                if bad < 40:
++                    print(f"{name} {i * 4:x}: {c.words[i]:08x} | meant {plain(a)} | read {b}")
++    print(f"{total} instructions, {bad} read differently")
++    sys.exit(bad > 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/binary/products.py b/binary/products.py
+new file mode 100644
+index 0000000..07a5fd0
+--- /dev/null
++++ b/binary/products.py
+@@ -0,0 +1,327 @@
++"""Writes the 4-bit products for ARM64 as machine code.     python3 binary/products.py [--list NAME]
++
++The result is `src/kernels/neon/products.rs`: naked functions made of `.inst` words. `--list NAME` prints one of them with its
++instructions instead. `check_encoding.py` compares all of them with a disassembler.
++
++One function multiplies a tile of 1 to 8 rows by a panel of 8 outputs, over whole blocks of 128 inputs. The formats are those of
++`neon.rs`, the results the same to the last bit. What differs from the version there:
++
++- The low halves are masked out once. The first tile of a batch stores `whole, masked` for every 16 bytes, and the scales as f32, in
++  a buffer that stays in the first-level cache. The other tiles read that. On a core with 4 vector units and 3 loads a cycle, a
++  load costs nothing beside 4 dot products, and a mask costs one of them.
++- A sum starts at `M - 8 X` instead of 0. X is the sum of its inputs, and M the bits of the f32 3 * 2^22. The masked weights are
++  `low + 8`, so their sum ends as `M + L`, L being that of the low halves. Read as f32 these bits are the number 3 * 2^22 + L, with no
++  conversion. The sum over whole bytes starts at `2 M - 8 X`, so the difference of the two is `M + 16 H` for the high halves.
++- One fused multiply-add takes the 3 * 2^22 off again and multiplies by the scale: `(3 * 2^22 + L) * sw - 3 * 2^22 * sw`, rounded once, is
++  the rounded whole number that `scalar.rs` converts. The high halves use a 16th of the scale.
++  So the end of a block takes 5 instructions a row instead of 9.
++- Few rows get two, four or eight sets of sums, because a dot product takes 3 cycles and all units should start one in every cycle.
++"""
++
++import sys
++from pathlib import Path
++
++from arm64 import SP, Code
++
++OUT = Path(__file__).resolve().parents[1] / "src/kernels/neon/products.rs"
++BLOCK, PANEL = 128, 8
++ARGS, WEIGHTS, KEPT, INPUTS, SCALES, STARTS, BLOCKS, BASE, OFFSET, TOTALS, Y, STRIDE, COUNT, FACTORS = range(14)
++MAGIC_AT = 96  # where Args holds -3 * 2^22, four times
++
++
++class Registers:
++    """Hands out the 32 vector registers in the order they are asked for."""
++
++    def __init__(self):
++        self.next = 0
++
++    def take(self, n):
++        first, self.next = self.next, self.next + n
++        assert self.next <= 32, "out of vector registers"
++        return list(range(first, first + n))
++
++
++def begin(c, mask, zero, rows):
++    c.stp_d(8, 9, SP, -64, "pre")
++    for i in range(1, 4):
++        c.stp_d(8 + 2 * i, 9 + 2 * i, SP, 16 * i)
++    for i in range(1, 11, 2):
++        c.ldp_x(i, i + 1, ARGS, 8 * (i - 1))
++    c.ldr_x(STRIDE, ARGS, 80)
++    if mask is not None:
++        c.fill(mask, 15)
++    c.fill(zero, 0)
++    for r in range(rows):
++        c.stp(zero, zero, TOTALS, 32 * r)
++
++
++def end(c):
++    for i in range(1, 4):
++        c.ldp_d(8 + 2 * i, 9 + 2 * i, SP, 16 * i)
++    c.ldp_d(8, 9, SP, 64, "post")
++    c.ret()
++
++
++def load(c, registers, base):
++    """Loads registers one after the other and moves `base` on."""
++    for a, b in zip(registers[::2], registers[1::2]):
++        c.ldp(a, b, base, 32, "post")
++    if len(registers) % 2:
++        c.ldr(registers[-1], base, 16, "post")
++
++
++def weights(c, mode, whole, masked, mask):
++    """The next 16 bytes of weights, as they are and with the high halves masked out."""
++    if mode == "rest":
++        c.ldp(whole, masked, KEPT, 32, "post")
++        return
++    c.ldr(whole, WEIGHTS, 16, "post")
++    c.three("and", masked, whole, mask)
++    if mode == "first":
++        c.stp(whole, masked, KEPT, 32, "post")
++
++
++def start(c, sums, more):
++    """The first set of sums at their start, the others at 0. `sums`: a row's (or pair's) low sums, then as many high ones."""
++    for r, row in enumerate(sums):
++        half = len(row) // 2
++        for i, s in enumerate(row):
++            c.ldr(s, STARTS, 32 * r + 16 * (i // half))
++    c.add_const(STARTS, STARTS, 32 * len(sums))
++    for s in more:
++        c.fill(s, 0)
++
++
++def merge(c, sets):
++    """Adds up all sets of sums."""
++    while len(sets) > 1:
++        half = len(sets) // 2
++        for a, b in zip(sets[:half], sets[half:]):
++            for p, q in zip(sum(a, []), sum(b, [])):
++                c.three("add", p, p, q)
++        sets = sets[:half]
++    return sets[0]
++
++
++def dot(rows, mode):
++    """`sdot`: 4 inputs of one row times 4 outputs."""
++    c, v = Code(), Registers()
++    sets = {1: 8, 2: 4, 3: 2, 4: 2, 5: 2}.get(rows, 1)
++    sums = [[v.take(2) for _ in range(rows)] for _ in range(sets)]
++    xs, (whole, masked), sw = v.take(rows), v.take(2), v.take(2)
++    mask = v.take(1)[0] if mode != "rest" else None
++    begin(c, mask, whole, rows)
++
++    c.label("block")
++    c.note("factors of the weights, and the starts of the sums")
++    c.add_const(FACTORS, KEPT, 0)
++    if mode == "rest":
++        c.ldp(sw[0], sw[1], KEPT, 64, "post")
++    else:
++        c.ldr(sw[0], WEIGHTS, 16, "post")
++        c.ldr(xs[0], ARGS, MAGIC_AT)
++        c.widen(sw[1], sw[0], 1)
++        c.widen(sw[0], sw[0], 0)
++        c.to_float(sw[1], sw[1], 4)
++        c.to_float(sw[0], sw[0])
++        c.three("fmul", whole, sw[0], xs[0])
++        c.three("fmul", masked, sw[1], xs[0])
++        c.stp(sw[0], sw[1], FACTORS)
++        c.stp(whole, masked, FACTORS, 32)
++        if mode == "first":
++            c.add_const(KEPT, KEPT, 64)
++    start(c, sums[0], sum((s for more in sums[1:] for s in more), []))
++
++    turns = max(1, sets // 4)
++    c.set_x(COUNT, BLOCK // 16 // turns)
++    c.label("inputs")
++    for turn in range(turns):
++        c.note("16 inputs of every row")
++        load(c, xs, INPUTS)
++        for lane in range(4):
++            weights(c, mode, whole, masked, mask)
++            to = sums[(turn * 4 + lane) % sets]
++            for r in range(rows):
++                c.sdot_lane(to[r][0], masked, xs[r], lane)
++                c.sdot_lane(to[r][1], whole, xs[r], lane)
++    c.subs_const(COUNT, COUNT, 1)
++    c.jump_if("ne", "inputs")
++
++    c.note("the end of a block")
++    sums = merge(c, sums)
++    free = [r for r in range(32) if r not in {*sw, mask} and r not in sum(sums, [])]
++    scale, t, u = free[: (rows + 3) // 4], free[2:4], free[4:6]
++    for i, s in enumerate(scale):
++        c.ldr(s, SCALES, 16 * i)
++    c.add_const(SCALES, SCALES, 4 * rows)
++    for r, (low, high) in enumerate(sums):
++        c.ldp(u[0], u[1], FACTORS, 32)
++        c.ldp(t[0], t[1], TOTALS, 32 * r)
++        c.three("sub", high, high, low)
++        c.three("fmla", u[0], low, sw[0])
++        c.three("fmla", u[1], high, sw[1])
++        c.fmla_lane(t[0], u[0], scale[r // 4], r % 4)
++        c.fmla_lane(t[1], u[1], scale[r // 4], r % 4)
++        c.stp(t[0], t[1], TOTALS, 32 * r)
++    c.subs_const(BLOCKS, BLOCKS, 1)
++    c.jump_if("ne", "block")
++
++    c.note("bias + total * base")
++    c.ldp(0, 1, BASE)
++    c.ldp(2, 3, OFFSET)
++    for r in range(rows):
++        c.ldp(4, 5, TOTALS, 32 * r)
++        c.mov(6, 2)
++        c.mov(7, 3)
++        c.three("fmla", 6, 4, 0)
++        c.three("fmla", 7, 5, 1)
++        c.stp(6, 7, Y)
++        if r + 1 < rows:
++            c.add_x(Y, Y, STRIDE)
++    end(c)
++    return c
++
++
++def matrix(pairs, mode):
++    """`smmla`: 8 inputs of two rows times 2 outputs. A sum holds row 0 output 0, row 0 output 1, row 1 output 0, row 1 output 1.
++    Starts and scales come ready for that, 4 values for a pair of rows."""
++    c, v = Code(), Registers()
++    rows, sets = 2 * pairs, {1: 4, 2: 2}.get(pairs, 1)
++    # For each pair of rows: low halves of outputs 0-1 and 2-3, then the high halves, which are outputs 4-5 and 6-7.
++    sums = [[v.take(4) for _ in range(pairs)] for _ in range(sets)]
++    xs, (whole, masked), sw = v.take(pairs), v.take(2), v.take(4)
++    mask = v.take(1)[0] if mode != "rest" else None
++    begin(c, mask, whole, rows)
++
++    c.label("block")
++    c.note("factors of the weights, and the starts of the sums")
++    c.add_const(FACTORS, KEPT, 0)
++    if mode == "rest":
++        c.ldp(sw[0], sw[1], KEPT)
++        c.ldp(sw[2], sw[3], KEPT, 32)
++        c.add_const(KEPT, KEPT, 128)
++    else:
++        c.ldr(sw[0], WEIGHTS, 16, "post")
++        c.ldr(xs[0], ARGS, MAGIC_AT)
++        c.widen(sw[2], sw[0], 1)
++        c.widen(sw[0], sw[0], 0)
++        for i, shift in ((0, 0), (2, 4)):
++            c.to_float(sw[i], sw[i], shift)
++            c.twice(sw[i + 1], sw[i], 1)
++            c.twice(sw[i], sw[i], 0)
++            c.three("fmul", whole, sw[i], xs[0])
++            c.three("fmul", masked, sw[i + 1], xs[0])
++            c.stp(sw[i], sw[i + 1], FACTORS, 16 * i)
++            c.stp(whole, masked, FACTORS, 64 + 16 * i)
++        if mode == "first":
++            c.add_const(KEPT, KEPT, 128)
++    start(c, sums[0], sum((s for more in sums[1:] for s in more), []))
++
++    turns = max(2, sets)
++    c.set_x(COUNT, BLOCK // 8 // turns)
++    c.label("inputs")
++    for turn in range(turns):
++        c.note("8 inputs of every row")
++        load(c, xs, INPUTS)
++        to = sums[turn % sets]
++        for o in range(2):
++            weights(c, mode, whole, masked, mask)
++            for p in range(pairs):
++                c.three("smmla", to[p][o], xs[p], masked)
++                c.three("smmla", to[p][o + 2], xs[p], whole)
++    c.subs_const(COUNT, COUNT, 1)
++    c.jump_if("ne", "inputs")
++
++    c.note("the end of a block")
++    sums = merge(c, sums)
++    free = [r for r in range(32) if r not in {*sw, mask} and r not in sum(sums, [])]
++    scale, t, u = free[0], free[1:3], free[3:5]
++    for p, four in enumerate(sums):
++        c.ldr(scale, SCALES, 16 * p)
++        for o in range(2):
++            c.three("sub", four[o + 2], four[o + 2], four[o])
++        for half in range(2):
++            c.ldp(u[0], u[1], FACTORS, 64 + 32 * half)
++            c.ldp(t[0], t[1], TOTALS, 64 * p + 32 * half)
++            for i in range(2):
++                c.three("fmla", u[i], four[2 * half + i], sw[2 * half + i])
++                c.three("fmla", t[i], u[i], scale)
++            c.stp(t[0], t[1], TOTALS, 64 * p + 32 * half)
++    c.add_const(SCALES, SCALES, 16 * pairs)
++    c.subs_const(BLOCKS, BLOCKS, 1)
++    c.jump_if("ne", "block")
++
++    c.note("bias + total * base")
++    c.ldp(0, 1, BASE)
++    c.ldp(2, 3, OFFSET)
++    for p in range(pairs):
++        c.ldp(4, 5, TOTALS, 64 * p)
++        c.ldp(6, 7, TOTALS, 64 * p + 32)
++        for r, name in enumerate(("zip1", "zip2")):
++            c.three(name, 16, 4, 5)
++            c.three(name, 17, 6, 7)
++            c.mov(18, 2)
++            c.mov(19, 3)
++            c.three("fmla", 18, 16, 0)
++            c.three("fmla", 19, 17, 1)
++            c.stp(18, 19, Y)
++            if (p, r) != (pairs - 1, 1):
++                c.add_x(Y, Y, STRIDE)
++    end(c)
++    return c
++
++
++def everything():
++    """All functions by kind and mode: a list with one for 1, 2, 3 ... rows, or pairs of rows."""
++    modes = ("once", "first", "rest")
++    out = {("dot", mode): [dot(rows, mode) for rows in range(1, 9)] for mode in modes}
++    out |= {("matrix", mode): [matrix(pairs, mode) for pairs in range(1, 5)] for mode in modes}
++    for codes in out.values():
++        for c in codes:
++            c.finish()
++    return out
++
++
++def listing(c):
++    names = {at: name for name, at in c.labels.items()}
++    for at, (word, text) in enumerate(zip(c.words, c.texts)):
++        if at in names:
++            yield f"{names[at]}:"
++        yield from (f"            ; {note}" for note in c.notes.get(at, []))
++        yield f"{at * 4:6x}  {word:08x}  {text}"
++
++
++def rust(all):
++    yield "//! Made by `binary/products.py`, which says how it works. `--list` shows the instructions."
++    yield "use super::code::Args;"
++    yield "use std::arch::naked_asm;"
++    yield ""
++    yield "pub type Product = unsafe extern \"C\" fn(*const Args);"
++    for (kind, mode), codes in all.items():
++        what = "rows" if kind == "dot" else "pairs of rows"
++        yield ""
++        yield f"/// By {what}, from 1."
++        yield f"pub static {kind.upper()}_{mode.upper()}: [Product; {len(codes)}] = ["
++        yield from (f"    {kind}_{mode}_{i + 1}," for i in range(len(codes)))
++        yield "];"
++    for (kind, mode), codes in all.items():
++        for i, c in enumerate(codes):
++            yield ""
++            yield "#[unsafe(naked)]"
++            yield f"unsafe extern \"C\" fn {kind}_{mode}_{i + 1}(_: *const Args) {{"
++            yield "    naked_asm!("
++            for at in range(0, len(c.words), 8):
++                yield f"        \".inst {','.join(f'{w:#010x}' for w in c.words[at:at + 8])}\","
++            yield "    )"
++            yield "}"
++
++
++if __name__ == "__main__":
++    all = everything()
++    if sys.argv[1:2] == ["--list"]:
++        kind, mode, n = sys.argv[2].split("_")
++        print("\n".join(listing(all[kind, mode][int(n) - 1])))
++    else:
++        OUT.write_text("\n".join(rust(all)) + "\n")
++        words = [len(c.words) for codes in all.values() for c in codes]
++        print(f"{OUT.name}: {len(words)} functions, {4 * sum(words)} bytes of code")
+diff --git a/src/kernels/neon.rs b/src/kernels/neon.rs
+index 8817c03..7caf108 100644
+--- a/src/kernels/neon.rs
++++ b/src/kernels/neon.rs
+@@ -18,6 +18,10 @@
+ //! Everything inside a block of inputs is integer, as the module text asks, so results equal `scalar`'s.
+ #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+ 
++mod code;
++#[rustfmt::skip]
++mod products;
++
+ use super::{Backend, Format, Packed, Quantized, Scratch, X_BLOCK, w_group};
+ use std::arch::aarch64::*;
+ use std::arch::is_aarch64_feature_detected;
+@@ -105,6 +109,9 @@ pub struct Buffers {
+     scales: Vec<f32>,
+     /// 8 times the sum of the quantized inputs, for every block.
+     offsets: Vec<i32>,
++    starts: Vec<[[i32; 4]; 2]>,
++    pair_scales: Vec<[f32; 4]>,
++    kept: Vec<code::Line>,
+     b: Vec<f32>,
+     scores: Vec<f32>,
+     a_half: Vec<u16>,
+@@ -116,6 +123,8 @@ struct Choice {
+     kind: Kind,
+     /// Rows of `x` per kernel call.
+     tile: usize,
++    /// Use the machine code in `products.rs` where it fits.
++    code: bool,
+ }
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+@@ -143,6 +152,12 @@ impl Kind {
+     }
+ }
+ 
++/// `QUILL_PRODUCTS=rust` leaves the machine code out, for comparisons.
++fn code_wanted() -> bool {
++    static WANTED: OnceLock<bool> = OnceLock::new();
++    *WANTED.get_or_init(|| std::env::var("QUILL_PRODUCTS").map_or(true, |v| v != "rust"))
++}
++
+ impl Choice {
+     fn best(step: usize, format: Format) -> Choice {
+         Choice {
+@@ -153,6 +168,7 @@ impl Choice {
+             },
+             // 8 bits need a second set of sums, for the groups inside a block. With 4 rows all of them fit in registers.
+             tile: if format == Format::Q4 { 8 } else { 4 },
++            code: code_wanted(),
+         }
+     }
+ 
+@@ -374,6 +390,9 @@ fn matmul_as(
+     assert_eq!(y.len(), n * rows);
+     assert!((1..=TILE).contains(&choice.tile));
+     assert!(choice.kind.supported() && choice.kind.step() == step);
++    if choice.code && code::fits(shape, n, choice) {
++        return code::matmul(shape, data, x, n, bias, y, buffers, choice);
++    }
+     let four = format == Format::Q4;
+     let width = cols.next_multiple_of(16);
+     let blocks = cols.div_ceil(X_BLOCK);
+diff --git a/src/kernels/neon/code.rs b/src/kernels/neon/code.rs
+new file mode 100644
+index 0000000..9e0eac2
+--- /dev/null
++++ b/src/kernels/neon/code.rs
+@@ -0,0 +1,192 @@
++//! 4-bit products over whole blocks of inputs, with the machine code in `products.rs`. Every matrix of the model has
++//! such a size. Packed weights and results are those of the rest of this backend.
++use super::products::*;
++use super::{BATCH, Buffers, Choice, Kind, PANEL, Shape, TILE, grown, quantize};
++use crate::kernels::{Format, X_BLOCK};
++
++/// What a function in `products.rs` gets. It reads the fields by their place, 8 bytes each.
++#[repr(C)]
++#[expect(dead_code, reason = "only machine code reads them")]
++pub struct Args {
++    /// The first scales, right after the 8 values of `base`.
++    weights: *const u8,
++    /// Whole and masked weights of this panel, with f32 scales. Written by the first tile, read by the others.
++    kept: *mut Line,
++    inputs: *const i8,
++    scales: *const f32,
++    /// Where the low and the high sums of a row (or a pair of rows) start.
++    starts: *const [[i32; 4]; 2],
++    blocks: usize,
++    base: *const f32,
++    offset: *const f32,
++    /// Room for 8 values a row.
++    totals: *mut Line,
++    y: *mut f32,
++    /// Bytes from one row of `y` to the next.
++    stride: usize,
++    unused: usize,
++    /// Takes [`MAGIC`] off again.
++    magic: [f32; 4],
++}
++
++/// Its bits plus a whole number up to 2^22 are the f32 `MAGIC` plus that number.
++const MAGIC: f32 = 12582912.;
++
++/// Low sums start at `MAGIC - 8 X`, high ones, which the low ones are taken from, at twice that.
++fn start(offset: i32) -> [i32; 2] {
++    let magic = MAGIC.to_bits() as i32;
++    [magic - offset, magic.wrapping_mul(2).wrapping_sub(offset)]
++}
++
++#[derive(Clone, Copy)]
++#[repr(C, align(64))]
++pub struct Line(#[expect(dead_code, reason = "only machine code reads it")] [f32; 16]);
++
++const ZERO: Line = Line([0.; 16]);
++const _: () = assert!(
++    size_of::<Args>() == 112 && std::mem::offset_of!(Args, magic) == 96 && TILE == 8 && PANEL == 8 && X_BLOCK == 128
++);
++
++pub fn fits(shape: Shape, n: usize, choice: Choice) -> bool {
++    let kind = match choice.kind {
++        Kind::Plain => false,
++        Kind::Dot => true,
++        // One row has no partner, and `matrix_row` is made for it.
++        Kind::Matrix => n > 1 && choice.tile > 1,
++    };
++    kind && shape.format == Format::Q4 && shape.cols > 0 && shape.cols.is_multiple_of(X_BLOCK)
++}
++
++/// As `matmul_as`, which has checked all lengths, the CPU's features and [`fits`].
++pub fn matmul(
++    shape: Shape,
++    data: &[u8],
++    x: &[f32],
++    n: usize,
++    bias: Option<&[f32]>,
++    y: &mut [f32],
++    buffers: &mut Buffers,
++    choice: Choice,
++) {
++    let Shape { rows, cols, .. } = shape;
++    assert!(fits(shape, n, choice));
++    assert!(data.len() == shape.byte_len() && x.len() == n * cols && y.len() == n * rows);
++    let pairs = choice.kind == Kind::Matrix;
++    let slots = |m: usize| if pairs { m.next_multiple_of(2) } else { m };
++    let blocks = cols / X_BLOCK;
++    let (once, first, rest) = if pairs {
++        (&MATRIX_ONCE[..], &MATRIX_FIRST[..], &MATRIX_REST[..])
++    } else {
++        (&DOT_ONCE[..], &DOT_FIRST[..], &DOT_REST[..])
++    };
++    // 1024 bytes of weights a block, and 16 factors, each twice for pairs.
++    let kept = grown(
++        &mut buffers.kept,
++        (blocks * (1024 + if pairs { 128 } else { 64 })) / 64,
++        ZERO,
++    );
++    let mut totals = [ZERO; TILE / 2];
++    // For the results of a tile that `y` has no room for as they are.
++    let mut own = [[0f32; PANEL]; TILE];
++
++    let mut done = 0;
++    while done < n {
++        let batch = if n - done <= BATCH + TILE { n - done } else { BATCH };
++        // Only the last tile can lack a partner row. Scales are read 4 at a time, so there are 3 more than needed.
++        let room = batch + 1;
++        let inputs = grown(&mut buffers.inputs, room * cols, 0);
++        let scales = grown(&mut buffers.scales, room * blocks + 3, 0.);
++        let offsets = grown(&mut buffers.offsets, room * blocks, 0);
++        let starts = grown(&mut buffers.starts, room * blocks, [[0; 4]; 2]);
++        let pair_scales = grown(&mut buffers.pair_scales, if pairs { room * blocks } else { 0 }, [0.; 4]);
++        let (mut row, mut slot) = (0, 0);
++        while row < batch {
++            let m = choice.next_tile(batch - row);
++            let m_slots = slots(m);
++            let part = slot * blocks..(slot + m_slots) * blocks;
++            for r in 0..m {
++                quantize(
++                    &x[(done + row + r) * cols..][..cols],
++                    &mut inputs[slot * cols..][..m_slots * cols],
++                    &mut scales[part.clone()],
++                    &mut offsets[part.clone()],
++                    m_slots,
++                    r,
++                    pairs,
++                );
++            }
++            (row, slot) = (row + m, slot + m_slots);
++        }
++        let used = slot * blocks;
++        if pairs {
++            for (i, [a, b]) in offsets[..used].as_chunks::<2>().0.iter().enumerate() {
++                let (a, b) = (start(*a), start(*b));
++                starts[i] = [0, 1].map(|half| [a[half], a[half], b[half], b[half]]);
++            }
++            for (i, [a, b]) in scales[..used].as_chunks::<2>().0.iter().enumerate() {
++                pair_scales[i] = [*a, *a, *b, *b];
++            }
++        } else {
++            starts
++                .iter_mut()
++                .zip(&offsets[..used])
++                .for_each(|(s, o)| *s = start(*o).map(|o| [o; 4]));
++        }
++
++        for (p, panel) in data.chunks_exact(shape.panel_bytes()).enumerate() {
++            let top = p * PANEL;
++            let used = PANEL.min(rows - top);
++            let mut offset = [0f32; PANEL];
++            if let Some(bias) = bias {
++                offset[..used].copy_from_slice(&bias[top..][..used]);
++            }
++            let (mut row, mut slot) = (0, 0);
++            while row < batch {
++                let m = choice.next_tile(batch - row);
++                let m_slots = slots(m);
++                let product = match (row, m == batch) {
++                    (0, true) => once,
++                    (0, false) => first,
++                    _ => rest,
++                }[if pairs { m_slots / 2 } else { m } - 1];
++                let to = &mut y[(done + row) * rows + top..];
++                let direct = used == PANEL && m == m_slots;
++                debug_assert!(!direct || to.len() >= (m - 1) * rows + PANEL);
++                let args = Args {
++                    weights: panel[PANEL * 4..].as_ptr(),
++                    kept: kept.as_mut_ptr(),
++                    inputs: inputs[slot * cols..].as_ptr(),
++                    scales: if pairs {
++                        pair_scales[slot / 2 * blocks..].as_ptr().cast()
++                    } else {
++                        scales[slot * blocks..].as_ptr()
++                    },
++                    starts: starts[if pairs { slot / 2 } else { slot } * blocks..].as_ptr(),
++                    blocks,
++                    base: panel.as_ptr().cast(),
++                    offset: offset.as_ptr(),
++                    totals: totals.as_mut_ptr(),
++                    y: if direct {
++                        to.as_mut_ptr()
++                    } else {
++                        own.as_mut_ptr().cast()
++                    },
++                    stride: if direct { rows * 4 } else { PANEL * 4 },
++                    unused: 0,
++                    magic: [-MAGIC; 4],
++                };
++                // SAFETY: `panel` holds `blocks` whole blocks, the buffers hold a tile of `m_slots` rows from `slot` on, written
++                // above, `kept` holds a panel, and `y` has 8 values left in each of `m_slots` rows, or `own` has. The caller
++                // made sure that the CPU has the instructions.
++                unsafe { product(&args) };
++                if !direct {
++                    for r in 0..m {
++                        to[r * rows..][..used].copy_from_slice(&own[r][..used]);
++                    }
++                }
++                (row, slot) = (row + m, slot + m_slots);
++            }
++        }
++        done += batch;
++    }
++}
+diff --git a/src/kernels/neon/products.rs b/src/kernels/neon/products.rs
+new file mode 100644
+index 0000000..9c1442a
+--- /dev/null
++++ b/src/kernels/neon/products.rs
+@@ -0,0 +1,1108 @@
++//! Made by `binary/products.py`, which says how it works. `--list` shows the instructions.
++use super::code::Args;
++use std::arch::naked_asm;
++
++pub type Product = unsafe extern "C" fn(*const Args);
++
++/// By rows, from 1.
++pub static DOT_ONCE: [Product; 8] = [
++    dot_once_1,
++    dot_once_2,
++    dot_once_3,
++    dot_once_4,
++    dot_once_5,
++    dot_once_6,
++    dot_once_7,
++    dot_once_8,
++];
++
++/// By rows, from 1.
++pub static DOT_FIRST: [Product; 8] = [
++    dot_first_1,
++    dot_first_2,
++    dot_first_3,
++    dot_first_4,
++    dot_first_5,
++    dot_first_6,
++    dot_first_7,
++    dot_first_8,
++];
++
++/// By rows, from 1.
++pub static DOT_REST: [Product; 8] = [
++    dot_rest_1,
++    dot_rest_2,
++    dot_rest_3,
++    dot_rest_4,
++    dot_rest_5,
++    dot_rest_6,
++    dot_rest_7,
++    dot_rest_8,
++];
++
++/// By pairs of rows, from 1.
++pub static MATRIX_ONCE: [Product; 4] = [
++    matrix_once_1,
++    matrix_once_2,
++    matrix_once_3,
++    matrix_once_4,
++];
++
++/// By pairs of rows, from 1.
++pub static MATRIX_FIRST: [Product; 4] = [
++    matrix_first_1,
++    matrix_first_2,
++    matrix_first_3,
++    matrix_first_4,
++];
++
++/// By pairs of rows, from 1.
++pub static MATRIX_REST: [Product; 4] = [
++    matrix_rest_1,
++    matrix_rest_2,
++    matrix_rest_3,
++    matrix_rest_4,
++];
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_once_1(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f5,0x4f00e411,0xad004531,0x9100004d,0x3cc10433,0x3dc01810",
++        ".inst 0x4f10a674,0x0f10a673,0x4f3ce694,0x4e21da73,0x6e30de71,0x6e30de92,0xad0051b3,0xad0149b1",
++        ".inst 0x3dc000a0,0x3dc004a1,0x910080a5,0x4f00e402,0x4f00e403,0x4f00e404,0x4f00e405,0x4f00e406",
++        ".inst 0x4f00e407,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b,0x4f00e40c,0x4f00e40d,0x4f00e40e",
++        ".inst 0x4f00e40f,0xd280008c,0x3cc10470,0x3cc10431,0x4e351e32,0x4f90e240,0x4f90e221,0x3cc10431",
++        ".inst 0x4e351e32,0x4fb0e242,0x4fb0e223,0x3cc10431,0x4e351e32,0x4f90ea44,0x4f90ea25,0x3cc10431",
++        ".inst 0x4e351e32,0x4fb0ea46,0x4fb0ea27,0x3cc10470,0x3cc10431,0x4e351e32,0x4f90e248,0x4f90e229",
++        ".inst 0x3cc10431,0x4e351e32,0x4fb0e24a,0x4fb0e22b,0x3cc10431,0x4e351e32,0x4f90ea4c,0x4f90ea2d",
++        ".inst 0x3cc10431,0x4e351e32,0x4fb0ea4e,0x4fb0ea2f,0xf100058c,0x54fffba1,0x4ea88400,0x4ea98421",
++        ".inst 0x4eaa8442,0x4eab8463,0x4eac8484,0x4ead84a5,0x4eae84c6,0x4eaf84e7,0x4ea48400,0x4ea58421",
++        ".inst 0x4ea68442,0x4ea78463,0x4ea28400,0x4ea38421,0x3dc00082,0x91001084,0xad411da6,0xad401524",
++        ".inst 0x6ea08421,0x4e33cc06,0x4e34cc27,0x4f8210c4,0x4f8210e5,0xad001524,0xf10004c6,0x54fff4c1",
++        ".inst 0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_once_2(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f6,0x4f00e412,0xad004932,0xad014932,0x9100004d,0x3cc10434",
++        ".inst 0x3dc01810,0x4f10a695,0x0f10a694,0x4f3ce6b5,0x4e21da94,0x6e30de92,0x6e30deb3,0xad0055b4",
++        ".inst 0xad014db2,0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x910100a5,0x4f00e404,0x4f00e405",
++        ".inst 0x4f00e406,0x4f00e407,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b,0x4f00e40c,0x4f00e40d",
++        ".inst 0x4f00e40e,0x4f00e40f,0xd280010c,0xacc14470,0x3cc10432,0x4e361e53,0x4f90e260,0x4f90e241",
++        ".inst 0x4f91e262,0x4f91e243,0x3cc10432,0x4e361e53,0x4fb0e264,0x4fb0e245,0x4fb1e266,0x4fb1e247",
++        ".inst 0x3cc10432,0x4e361e53,0x4f90ea68,0x4f90ea49,0x4f91ea6a,0x4f91ea4b,0x3cc10432,0x4e361e53",
++        ".inst 0x4fb0ea6c,0x4fb0ea4d,0x4fb1ea6e,0x4fb1ea4f,0xf100058c,0x54fffcc1,0x4ea88400,0x4ea98421",
++        ".inst 0x4eaa8442,0x4eab8463,0x4eac8484,0x4ead84a5,0x4eae84c6,0x4eaf84e7,0x4ea48400,0x4ea58421",
++        ".inst 0x4ea68442,0x4ea78463,0x3dc00084,0x91002084,0xad4125a8,0xad401d26,0x6ea08421,0x4e34cc08",
++        ".inst 0x4e35cc29,0x4f841106,0x4f841127,0xad001d26,0xad4125a8,0xad411d26,0x6ea28463,0x4e34cc48",
++        ".inst 0x4e35cc69,0x4fa41106,0x4fa41127,0xad011d26,0xf10004c6,0x54fff521,0xad4004e0,0xad400d02",
++        ".inst 0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee",
++        ".inst 0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_once_3(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f3,0x4f00e40f,0xad003d2f,0xad013d2f,0xad023d2f,0x9100004d",
++        ".inst 0x3cc10431,0x3dc0180c,0x4f10a632,0x0f10a631,0x4f3ce652,0x4e21da31,0x6e2cde2f,0x6e2cde50",
++        ".inst 0xad0049b1,0xad0141af,0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x3dc010a4,0x3dc014a5",
++        ".inst 0x910180a5,0x4f00e406,0x4f00e407,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b,0xd280010c",
++        ".inst 0xacc1346c,0x3cc1046e,0x3cc1042f,0x4e331df0,0x4f8ce200,0x4f8ce1e1,0x4f8de202,0x4f8de1e3",
++        ".inst 0x4f8ee204,0x4f8ee1e5,0x3cc1042f,0x4e331df0,0x4face206,0x4face1e7,0x4fade208,0x4fade1e9",
++        ".inst 0x4faee20a,0x4faee1eb,0x3cc1042f,0x4e331df0,0x4f8cea00,0x4f8ce9e1,0x4f8dea02,0x4f8de9e3",
++        ".inst 0x4f8eea04,0x4f8ee9e5,0x3cc1042f,0x4e331df0,0x4facea06,0x4face9e7,0x4fadea08,0x4fade9e9",
++        ".inst 0x4faeea0a,0x4faee9eb,0xf100058c,0x54fffba1,0x4ea68400,0x4ea78421,0x4ea88442,0x4ea98463",
++        ".inst 0x4eaa8484,0x4eab84a5,0x3dc00086,0x91003084,0xad412daa,0xad402528,0x6ea08421,0x4e31cc0a",
++        ".inst 0x4e32cc2b,0x4f861148,0x4f861169,0xad002528,0xad412daa,0xad412528,0x6ea28463,0x4e31cc4a",
++        ".inst 0x4e32cc6b,0x4fa61148,0x4fa61169,0xad012528,0xad412daa,0xad422528,0x6ea484a5,0x4e31cc8a",
++        ".inst 0x4e32ccab,0x4f861948,0x4f861969,0xad022528,0xf10004c6,0x54fff441,0xad4004e0,0xad400d02",
++        ".inst 0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8",
++        ".inst 0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_once_4(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f8,0x4f00e414,0xad005134,0xad015134,0xad025134,0xad035134",
++        ".inst 0x9100004d,0x3cc10436,0x3dc01810,0x4f10a6d7,0x0f10a6d6,0x4f3ce6f7,0x4e21dad6,0x6e30ded4",
++        ".inst 0x6e30def5,0xad005db6,0xad0155b4,0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x3dc010a4",
++        ".inst 0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x910200a5,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b",
++        ".inst 0x4f00e40c,0x4f00e40d,0x4f00e40e,0x4f00e40f,0xd280010c,0xacc14470,0xacc14c72,0x3cc10434",
++        ".inst 0x4e381e95,0x4f90e2a0,0x4f90e281,0x4f91e2a2,0x4f91e283,0x4f92e2a4,0x4f92e285,0x4f93e2a6",
++        ".inst 0x4f93e287,0x3cc10434,0x4e381e95,0x4fb0e2a8,0x4fb0e289,0x4fb1e2aa,0x4fb1e28b,0x4fb2e2ac",
++        ".inst 0x4fb2e28d,0x4fb3e2ae,0x4fb3e28f,0x3cc10434,0x4e381e95,0x4f90eaa0,0x4f90ea81,0x4f91eaa2",
++        ".inst 0x4f91ea83,0x4f92eaa4,0x4f92ea85,0x4f93eaa6,0x4f93ea87,0x3cc10434,0x4e381e95,0x4fb0eaa8",
++        ".inst 0x4fb0ea89,0x4fb1eaaa,0x4fb1ea8b,0x4fb2eaac,0x4fb2ea8d,0x4fb3eaae,0x4fb3ea8f,0xf100058c",
++        ".inst 0x54fffaa1,0x4ea88400,0x4ea98421,0x4eaa8442,0x4eab8463,0x4eac8484,0x4ead84a5,0x4eae84c6",
++        ".inst 0x4eaf84e7,0x3dc00088,0x91004084,0xad4135ac,0xad402d2a,0x6ea08421,0x4e36cc0c,0x4e37cc2d",
++        ".inst 0x4f88118a,0x4f8811ab,0xad002d2a,0xad4135ac,0xad412d2a,0x6ea28463,0x4e36cc4c,0x4e37cc6d",
++        ".inst 0x4fa8118a,0x4fa811ab,0xad012d2a,0xad4135ac,0xad422d2a,0x6ea484a5,0x4e36cc8c,0x4e37ccad",
++        ".inst 0x4f88198a,0x4f8819ab,0xad022d2a,0xad4135ac,0xad432d2a,0x6ea684e7,0x4e36cccc,0x4e37cced",
++        ".inst 0x4fa8198a,0x4fa819ab,0xad032d2a,0xf10004c6,0x54fff181,0xad4004e0,0xad400d02,0xad401524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad431524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_once_5(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5fd,0x4f00e419,0xad006539,0xad016539,0xad026539,0xad036539",
++        ".inst 0xad046539,0x9100004d,0x3cc1043b,0x3dc01814,0x4f10a77c,0x0f10a77b,0x4f3ce79c,0x4e21db7b",
++        ".inst 0x6e34df79,0x6e34df9a,0xad0071bb,0xad0169b9,0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3",
++        ".inst 0x3dc010a4,0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x3dc020a8,0x3dc024a9,0x910280a5,0x4f00e40a",
++        ".inst 0x4f00e40b,0x4f00e40c,0x4f00e40d,0x4f00e40e,0x4f00e40f,0x4f00e410,0x4f00e411,0x4f00e412",
++        ".inst 0x4f00e413,0xd280010c,0xacc15474,0xacc15c76,0x3cc10478,0x3cc10439,0x4e3d1f3a,0x4f94e340",
++        ".inst 0x4f94e321,0x4f95e342,0x4f95e323,0x4f96e344,0x4f96e325,0x4f97e346,0x4f97e327,0x4f98e348",
++        ".inst 0x4f98e329,0x3cc10439,0x4e3d1f3a,0x4fb4e34a,0x4fb4e32b,0x4fb5e34c,0x4fb5e32d,0x4fb6e34e",
++        ".inst 0x4fb6e32f,0x4fb7e350,0x4fb7e331,0x4fb8e352,0x4fb8e333,0x3cc10439,0x4e3d1f3a,0x4f94eb40",
++        ".inst 0x4f94eb21,0x4f95eb42,0x4f95eb23,0x4f96eb44,0x4f96eb25,0x4f97eb46,0x4f97eb27,0x4f98eb48",
++        ".inst 0x4f98eb29,0x3cc10439,0x4e3d1f3a,0x4fb4eb4a,0x4fb4eb2b,0x4fb5eb4c,0x4fb5eb2d,0x4fb6eb4e",
++        ".inst 0x4fb6eb2f,0x4fb7eb50,0x4fb7eb31,0x4fb8eb52,0x4fb8eb33,0xf100058c,0x54fff981,0x4eaa8400",
++        ".inst 0x4eab8421,0x4eac8442,0x4ead8463,0x4eae8484,0x4eaf84a5,0x4eb084c6,0x4eb184e7,0x4eb28508",
++        ".inst 0x4eb38529,0x3dc0008a,0x3dc0048b,0x91005084,0xad413dae,0xad40352c,0x6ea08421,0x4e3bcc0e",
++        ".inst 0x4e3ccc2f,0x4f8a11cc,0x4f8a11ed,0xad00352c,0xad413dae,0xad41352c,0x6ea28463,0x4e3bcc4e",
++        ".inst 0x4e3ccc6f,0x4faa11cc,0x4faa11ed,0xad01352c,0xad413dae,0xad42352c,0x6ea484a5,0x4e3bcc8e",
++        ".inst 0x4e3cccaf,0x4f8a19cc,0x4f8a19ed,0xad02352c,0xad413dae,0xad43352c,0x6ea684e7,0x4e3bccce",
++        ".inst 0x4e3cccef,0x4faa19cc,0x4faa19ed,0xad03352c,0xad413dae,0xad44352c,0x6ea88529,0x4e3bcd0e",
++        ".inst 0x4e3ccd2f,0x4f8b11cc,0x4f8b11ed,0xad04352c,0xf10004c6,0x54ffee81,0xad4004e0,0xad400d02",
++        ".inst 0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad431524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad441524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_once_6(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f6,0x4f00e412,0xad004932,0xad014932,0xad024932,0xad034932",
++        ".inst 0xad044932,0xad054932,0x9100004d,0x3cc10434,0x3dc0180c,0x4f10a695,0x0f10a694,0x4f3ce6b5",
++        ".inst 0x4e21da94,0x6e2cde92,0x6e2cdeb3,0xad0055b4,0xad014db2,0x3dc000a0,0x3dc004a1,0x3dc008a2",
++        ".inst 0x3dc00ca3,0x3dc010a4,0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x3dc020a8,0x3dc024a9,0x3dc028aa",
++        ".inst 0x3dc02cab,0x910300a5,0xd280010c,0xacc1346c,0xacc13c6e,0xacc14470,0x3cc10432,0x4e361e53",
++        ".inst 0x4f8ce260,0x4f8ce241,0x4f8de262,0x4f8de243,0x4f8ee264,0x4f8ee245,0x4f8fe266,0x4f8fe247",
++        ".inst 0x4f90e268,0x4f90e249,0x4f91e26a,0x4f91e24b,0x3cc10432,0x4e361e53,0x4face260,0x4face241",
++        ".inst 0x4fade262,0x4fade243,0x4faee264,0x4faee245,0x4fafe266,0x4fafe247,0x4fb0e268,0x4fb0e249",
++        ".inst 0x4fb1e26a,0x4fb1e24b,0x3cc10432,0x4e361e53,0x4f8cea60,0x4f8cea41,0x4f8dea62,0x4f8dea43",
++        ".inst 0x4f8eea64,0x4f8eea45,0x4f8fea66,0x4f8fea47,0x4f90ea68,0x4f90ea49,0x4f91ea6a,0x4f91ea4b",
++        ".inst 0x3cc10432,0x4e361e53,0x4facea60,0x4facea41,0x4fadea62,0x4fadea43,0x4faeea64,0x4faeea45",
++        ".inst 0x4fafea66,0x4fafea47,0x4fb0ea68,0x4fb0ea49,0x4fb1ea6a,0x4fb1ea4b,0xf100058c,0x54fff881",
++        ".inst 0x3dc0008c,0x3dc0048d,0x91006084,0xad4145b0,0xad403d2e,0x6ea08421,0x4e34cc10,0x4e35cc31",
++        ".inst 0x4f8c120e,0x4f8c122f,0xad003d2e,0xad4145b0,0xad413d2e,0x6ea28463,0x4e34cc50,0x4e35cc71",
++        ".inst 0x4fac120e,0x4fac122f,0xad013d2e,0xad4145b0,0xad423d2e,0x6ea484a5,0x4e34cc90,0x4e35ccb1",
++        ".inst 0x4f8c1a0e,0x4f8c1a2f,0xad023d2e,0xad4145b0,0xad433d2e,0x6ea684e7,0x4e34ccd0,0x4e35ccf1",
++        ".inst 0x4fac1a0e,0x4fac1a2f,0xad033d2e,0xad4145b0,0xad443d2e,0x6ea88529,0x4e34cd10,0x4e35cd31",
++        ".inst 0x4f8d120e,0x4f8d122f,0xad043d2e,0xad4145b0,0xad453d2e,0x6eaa856b,0x4e34cd50,0x4e35cd71",
++        ".inst 0x4fad120e,0x4fad122f,0xad053d2e,0xf10004c6,0x54ffeec1,0xad4004e0,0xad400d02,0xad401524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad431524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x8b0b014a,0xad441524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x8b0b014a,0xad451524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_once_7(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f9,0x4f00e415,0xad005535,0xad015535,0xad025535,0xad035535",
++        ".inst 0xad045535,0xad055535,0xad065535,0x9100004d,0x3cc10437,0x3dc0180e,0x4f10a6f8,0x0f10a6f7",
++        ".inst 0x4f3ce718,0x4e21daf7,0x6e2edef5,0x6e2edf16,0xad0061b7,0xad0159b5,0x3dc000a0,0x3dc004a1",
++        ".inst 0x3dc008a2,0x3dc00ca3,0x3dc010a4,0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x3dc020a8,0x3dc024a9",
++        ".inst 0x3dc028aa,0x3dc02cab,0x3dc030ac,0x3dc034ad,0x910380a5,0xd280010c,0xacc13c6e,0xacc14470",
++        ".inst 0xacc14c72,0x3cc10474,0x3cc10435,0x4e391eb6,0x4f8ee2c0,0x4f8ee2a1,0x4f8fe2c2,0x4f8fe2a3",
++        ".inst 0x4f90e2c4,0x4f90e2a5,0x4f91e2c6,0x4f91e2a7,0x4f92e2c8,0x4f92e2a9,0x4f93e2ca,0x4f93e2ab",
++        ".inst 0x4f94e2cc,0x4f94e2ad,0x3cc10435,0x4e391eb6,0x4faee2c0,0x4faee2a1,0x4fafe2c2,0x4fafe2a3",
++        ".inst 0x4fb0e2c4,0x4fb0e2a5,0x4fb1e2c6,0x4fb1e2a7,0x4fb2e2c8,0x4fb2e2a9,0x4fb3e2ca,0x4fb3e2ab",
++        ".inst 0x4fb4e2cc,0x4fb4e2ad,0x3cc10435,0x4e391eb6,0x4f8eeac0,0x4f8eeaa1,0x4f8feac2,0x4f8feaa3",
++        ".inst 0x4f90eac4,0x4f90eaa5,0x4f91eac6,0x4f91eaa7,0x4f92eac8,0x4f92eaa9,0x4f93eaca,0x4f93eaab",
++        ".inst 0x4f94eacc,0x4f94eaad,0x3cc10435,0x4e391eb6,0x4faeeac0,0x4faeeaa1,0x4fafeac2,0x4fafeaa3",
++        ".inst 0x4fb0eac4,0x4fb0eaa5,0x4fb1eac6,0x4fb1eaa7,0x4fb2eac8,0x4fb2eaa9,0x4fb3eaca,0x4fb3eaab",
++        ".inst 0x4fb4eacc,0x4fb4eaad,0xf100058c,0x54fff761,0x3dc0008e,0x3dc0048f,0x91007084,0xad414db2",
++        ".inst 0xad404530,0x6ea08421,0x4e37cc12,0x4e38cc33,0x4f8e1250,0x4f8e1271,0xad004530,0xad414db2",
++        ".inst 0xad414530,0x6ea28463,0x4e37cc52,0x4e38cc73,0x4fae1250,0x4fae1271,0xad014530,0xad414db2",
++        ".inst 0xad424530,0x6ea484a5,0x4e37cc92,0x4e38ccb3,0x4f8e1a50,0x4f8e1a71,0xad024530,0xad414db2",
++        ".inst 0xad434530,0x6ea684e7,0x4e37ccd2,0x4e38ccf3,0x4fae1a50,0x4fae1a71,0xad034530,0xad414db2",
++        ".inst 0xad444530,0x6ea88529,0x4e37cd12,0x4e38cd33,0x4f8f1250,0x4f8f1271,0xad044530,0xad414db2",
++        ".inst 0xad454530,0x6eaa856b,0x4e37cd52,0x4e38cd73,0x4faf1250,0x4faf1271,0xad054530,0xad414db2",
++        ".inst 0xad464530,0x6eac85ad,0x4e37cd92,0x4e38cdb3,0x4f8f1a50,0x4f8f1a71,0xad064530,0xf10004c6",
++        ".inst 0x54ffec61,0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x8b0b014a,0xad421524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a",
++        ".inst 0xad431524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad441524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad451524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad461524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_once_8(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5fc,0x4f00e418,0xad006138,0xad016138,0xad026138,0xad036138",
++        ".inst 0xad046138,0xad056138,0xad066138,0xad076138,0x9100004d,0x3cc1043a,0x3dc01810,0x4f10a75b",
++        ".inst 0x0f10a75a,0x4f3ce77b,0x4e21db5a,0x6e30df58,0x6e30df79,0xad006dba,0xad0165b8,0x3dc000a0",
++        ".inst 0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x3dc010a4,0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x3dc020a8",
++        ".inst 0x3dc024a9,0x3dc028aa,0x3dc02cab,0x3dc030ac,0x3dc034ad,0x3dc038ae,0x3dc03caf,0x910400a5",
++        ".inst 0xd280010c,0xacc14470,0xacc14c72,0xacc15474,0xacc15c76,0x3cc10438,0x4e3c1f19,0x4f90e320",
++        ".inst 0x4f90e301,0x4f91e322,0x4f91e303,0x4f92e324,0x4f92e305,0x4f93e326,0x4f93e307,0x4f94e328",
++        ".inst 0x4f94e309,0x4f95e32a,0x4f95e30b,0x4f96e32c,0x4f96e30d,0x4f97e32e,0x4f97e30f,0x3cc10438",
++        ".inst 0x4e3c1f19,0x4fb0e320,0x4fb0e301,0x4fb1e322,0x4fb1e303,0x4fb2e324,0x4fb2e305,0x4fb3e326",
++        ".inst 0x4fb3e307,0x4fb4e328,0x4fb4e309,0x4fb5e32a,0x4fb5e30b,0x4fb6e32c,0x4fb6e30d,0x4fb7e32e",
++        ".inst 0x4fb7e30f,0x3cc10438,0x4e3c1f19,0x4f90eb20,0x4f90eb01,0x4f91eb22,0x4f91eb03,0x4f92eb24",
++        ".inst 0x4f92eb05,0x4f93eb26,0x4f93eb07,0x4f94eb28,0x4f94eb09,0x4f95eb2a,0x4f95eb0b,0x4f96eb2c",
++        ".inst 0x4f96eb0d,0x4f97eb2e,0x4f97eb0f,0x3cc10438,0x4e3c1f19,0x4fb0eb20,0x4fb0eb01,0x4fb1eb22",
++        ".inst 0x4fb1eb03,0x4fb2eb24,0x4fb2eb05,0x4fb3eb26,0x4fb3eb07,0x4fb4eb28,0x4fb4eb09,0x4fb5eb2a",
++        ".inst 0x4fb5eb0b,0x4fb6eb2c,0x4fb6eb0d,0x4fb7eb2e,0x4fb7eb0f,0xf100058c,0x54fff661,0x3dc00090",
++        ".inst 0x3dc00491,0x91008084,0xad4155b4,0xad404d32,0x6ea08421,0x4e3acc14,0x4e3bcc35,0x4f901292",
++        ".inst 0x4f9012b3,0xad004d32,0xad4155b4,0xad414d32,0x6ea28463,0x4e3acc54,0x4e3bcc75,0x4fb01292",
++        ".inst 0x4fb012b3,0xad014d32,0xad4155b4,0xad424d32,0x6ea484a5,0x4e3acc94,0x4e3bccb5,0x4f901a92",
++        ".inst 0x4f901ab3,0xad024d32,0xad4155b4,0xad434d32,0x6ea684e7,0x4e3accd4,0x4e3bccf5,0x4fb01a92",
++        ".inst 0x4fb01ab3,0xad034d32,0xad4155b4,0xad444d32,0x6ea88529,0x4e3acd14,0x4e3bcd35,0x4f911292",
++        ".inst 0x4f9112b3,0xad044d32,0xad4155b4,0xad454d32,0x6eaa856b,0x4e3acd54,0x4e3bcd75,0x4fb11292",
++        ".inst 0x4fb112b3,0xad054d32,0xad4155b4,0xad464d32,0x6eac85ad,0x4e3acd94,0x4e3bcdb5,0x4f911a92",
++        ".inst 0x4f911ab3,0xad064d32,0xad4155b4,0xad474d32,0x6eae85ef,0x4e3acdd4,0x4e3bcdf5,0x4fb11a92",
++        ".inst 0x4fb11ab3,0xad074d32,0xf10004c6,0x54ffea21,0xad4004e0,0xad400d02,0xad401524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x8b0b014a,0xad431524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x8b0b014a,0xad441524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x8b0b014a,0xad451524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a",
++        ".inst 0xad461524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad471524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee",
++        ".inst 0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_first_1(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f5,0x4f00e411,0xad004531,0x9100004d,0x3cc10433,0x3dc01810",
++        ".inst 0x4f10a674,0x0f10a673,0x4f3ce694,0x4e21da73,0x6e30de71,0x6e30de92,0xad0051b3,0xad0149b1",
++        ".inst 0x91010042,0x3dc000a0,0x3dc004a1,0x910080a5,0x4f00e402,0x4f00e403,0x4f00e404,0x4f00e405",
++        ".inst 0x4f00e406,0x4f00e407,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b,0x4f00e40c,0x4f00e40d",
++        ".inst 0x4f00e40e,0x4f00e40f,0xd280008c,0x3cc10470,0x3cc10431,0x4e351e32,0xac814851,0x4f90e240",
++        ".inst 0x4f90e221,0x3cc10431,0x4e351e32,0xac814851,0x4fb0e242,0x4fb0e223,0x3cc10431,0x4e351e32",
++        ".inst 0xac814851,0x4f90ea44,0x4f90ea25,0x3cc10431,0x4e351e32,0xac814851,0x4fb0ea46,0x4fb0ea27",
++        ".inst 0x3cc10470,0x3cc10431,0x4e351e32,0xac814851,0x4f90e248,0x4f90e229,0x3cc10431,0x4e351e32",
++        ".inst 0xac814851,0x4fb0e24a,0x4fb0e22b,0x3cc10431,0x4e351e32,0xac814851,0x4f90ea4c,0x4f90ea2d",
++        ".inst 0x3cc10431,0x4e351e32,0xac814851,0x4fb0ea4e,0x4fb0ea2f,0xf100058c,0x54fffaa1,0x4ea88400",
++        ".inst 0x4ea98421,0x4eaa8442,0x4eab8463,0x4eac8484,0x4ead84a5,0x4eae84c6,0x4eaf84e7,0x4ea48400",
++        ".inst 0x4ea58421,0x4ea68442,0x4ea78463,0x4ea28400,0x4ea38421,0x3dc00082,0x91001084,0xad411da6",
++        ".inst 0xad401524,0x6ea08421,0x4e33cc06,0x4e34cc27,0x4f8210c4,0x4f8210e5,0xad001524,0xf10004c6",
++        ".inst 0x54fff3a1,0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_first_2(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f6,0x4f00e412,0xad004932,0xad014932,0x9100004d,0x3cc10434",
++        ".inst 0x3dc01810,0x4f10a695,0x0f10a694,0x4f3ce6b5,0x4e21da94,0x6e30de92,0x6e30deb3,0xad0055b4",
++        ".inst 0xad014db2,0x91010042,0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x910100a5,0x4f00e404",
++        ".inst 0x4f00e405,0x4f00e406,0x4f00e407,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b,0x4f00e40c",
++        ".inst 0x4f00e40d,0x4f00e40e,0x4f00e40f,0xd280010c,0xacc14470,0x3cc10432,0x4e361e53,0xac814c52",
++        ".inst 0x4f90e260,0x4f90e241,0x4f91e262,0x4f91e243,0x3cc10432,0x4e361e53,0xac814c52,0x4fb0e264",
++        ".inst 0x4fb0e245,0x4fb1e266,0x4fb1e247,0x3cc10432,0x4e361e53,0xac814c52,0x4f90ea68,0x4f90ea49",
++        ".inst 0x4f91ea6a,0x4f91ea4b,0x3cc10432,0x4e361e53,0xac814c52,0x4fb0ea6c,0x4fb0ea4d,0x4fb1ea6e",
++        ".inst 0x4fb1ea4f,0xf100058c,0x54fffc41,0x4ea88400,0x4ea98421,0x4eaa8442,0x4eab8463,0x4eac8484",
++        ".inst 0x4ead84a5,0x4eae84c6,0x4eaf84e7,0x4ea48400,0x4ea58421,0x4ea68442,0x4ea78463,0x3dc00084",
++        ".inst 0x91002084,0xad4125a8,0xad401d26,0x6ea08421,0x4e34cc08,0x4e35cc29,0x4f841106,0x4f841127",
++        ".inst 0xad001d26,0xad4125a8,0xad411d26,0x6ea28463,0x4e34cc48,0x4e35cc69,0x4fa41106,0x4fa41127",
++        ".inst 0xad011d26,0xf10004c6,0x54fff481,0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_first_3(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f3,0x4f00e40f,0xad003d2f,0xad013d2f,0xad023d2f,0x9100004d",
++        ".inst 0x3cc10431,0x3dc0180c,0x4f10a632,0x0f10a631,0x4f3ce652,0x4e21da31,0x6e2cde2f,0x6e2cde50",
++        ".inst 0xad0049b1,0xad0141af,0x91010042,0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x3dc010a4",
++        ".inst 0x3dc014a5,0x910180a5,0x4f00e406,0x4f00e407,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b",
++        ".inst 0xd280010c,0xacc1346c,0x3cc1046e,0x3cc1042f,0x4e331df0,0xac81404f,0x4f8ce200,0x4f8ce1e1",
++        ".inst 0x4f8de202,0x4f8de1e3,0x4f8ee204,0x4f8ee1e5,0x3cc1042f,0x4e331df0,0xac81404f,0x4face206",
++        ".inst 0x4face1e7,0x4fade208,0x4fade1e9,0x4faee20a,0x4faee1eb,0x3cc1042f,0x4e331df0,0xac81404f",
++        ".inst 0x4f8cea00,0x4f8ce9e1,0x4f8dea02,0x4f8de9e3,0x4f8eea04,0x4f8ee9e5,0x3cc1042f,0x4e331df0",
++        ".inst 0xac81404f,0x4facea06,0x4face9e7,0x4fadea08,0x4fade9e9,0x4faeea0a,0x4faee9eb,0xf100058c",
++        ".inst 0x54fffb21,0x4ea68400,0x4ea78421,0x4ea88442,0x4ea98463,0x4eaa8484,0x4eab84a5,0x3dc00086",
++        ".inst 0x91003084,0xad412daa,0xad402528,0x6ea08421,0x4e31cc0a,0x4e32cc2b,0x4f861148,0x4f861169",
++        ".inst 0xad002528,0xad412daa,0xad412528,0x6ea28463,0x4e31cc4a,0x4e32cc6b,0x4fa61148,0x4fa61169",
++        ".inst 0xad012528,0xad412daa,0xad422528,0x6ea484a5,0x4e31cc8a,0x4e32ccab,0x4f861948,0x4f861969",
++        ".inst 0xad022528,0xf10004c6,0x54fff3a1,0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_first_4(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f8,0x4f00e414,0xad005134,0xad015134,0xad025134,0xad035134",
++        ".inst 0x9100004d,0x3cc10436,0x3dc01810,0x4f10a6d7,0x0f10a6d6,0x4f3ce6f7,0x4e21dad6,0x6e30ded4",
++        ".inst 0x6e30def5,0xad005db6,0xad0155b4,0x91010042,0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3",
++        ".inst 0x3dc010a4,0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x910200a5,0x4f00e408,0x4f00e409,0x4f00e40a",
++        ".inst 0x4f00e40b,0x4f00e40c,0x4f00e40d,0x4f00e40e,0x4f00e40f,0xd280010c,0xacc14470,0xacc14c72",
++        ".inst 0x3cc10434,0x4e381e95,0xac815454,0x4f90e2a0,0x4f90e281,0x4f91e2a2,0x4f91e283,0x4f92e2a4",
++        ".inst 0x4f92e285,0x4f93e2a6,0x4f93e287,0x3cc10434,0x4e381e95,0xac815454,0x4fb0e2a8,0x4fb0e289",
++        ".inst 0x4fb1e2aa,0x4fb1e28b,0x4fb2e2ac,0x4fb2e28d,0x4fb3e2ae,0x4fb3e28f,0x3cc10434,0x4e381e95",
++        ".inst 0xac815454,0x4f90eaa0,0x4f90ea81,0x4f91eaa2,0x4f91ea83,0x4f92eaa4,0x4f92ea85,0x4f93eaa6",
++        ".inst 0x4f93ea87,0x3cc10434,0x4e381e95,0xac815454,0x4fb0eaa8,0x4fb0ea89,0x4fb1eaaa,0x4fb1ea8b",
++        ".inst 0x4fb2eaac,0x4fb2ea8d,0x4fb3eaae,0x4fb3ea8f,0xf100058c,0x54fffa21,0x4ea88400,0x4ea98421",
++        ".inst 0x4eaa8442,0x4eab8463,0x4eac8484,0x4ead84a5,0x4eae84c6,0x4eaf84e7,0x3dc00088,0x91004084",
++        ".inst 0xad4135ac,0xad402d2a,0x6ea08421,0x4e36cc0c,0x4e37cc2d,0x4f88118a,0x4f8811ab,0xad002d2a",
++        ".inst 0xad4135ac,0xad412d2a,0x6ea28463,0x4e36cc4c,0x4e37cc6d,0x4fa8118a,0x4fa811ab,0xad012d2a",
++        ".inst 0xad4135ac,0xad422d2a,0x6ea484a5,0x4e36cc8c,0x4e37ccad,0x4f88198a,0x4f8819ab,0xad022d2a",
++        ".inst 0xad4135ac,0xad432d2a,0x6ea684e7,0x4e36cccc,0x4e37cced,0x4fa8198a,0x4fa819ab,0xad032d2a",
++        ".inst 0xf10004c6,0x54fff0e1,0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x8b0b014a,0xad431524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea",
++        ".inst 0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_first_5(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5fd,0x4f00e419,0xad006539,0xad016539,0xad026539,0xad036539",
++        ".inst 0xad046539,0x9100004d,0x3cc1043b,0x3dc01814,0x4f10a77c,0x0f10a77b,0x4f3ce79c,0x4e21db7b",
++        ".inst 0x6e34df79,0x6e34df9a,0xad0071bb,0xad0169b9,0x91010042,0x3dc000a0,0x3dc004a1,0x3dc008a2",
++        ".inst 0x3dc00ca3,0x3dc010a4,0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x3dc020a8,0x3dc024a9,0x910280a5",
++        ".inst 0x4f00e40a,0x4f00e40b,0x4f00e40c,0x4f00e40d,0x4f00e40e,0x4f00e40f,0x4f00e410,0x4f00e411",
++        ".inst 0x4f00e412,0x4f00e413,0xd280010c,0xacc15474,0xacc15c76,0x3cc10478,0x3cc10439,0x4e3d1f3a",
++        ".inst 0xac816859,0x4f94e340,0x4f94e321,0x4f95e342,0x4f95e323,0x4f96e344,0x4f96e325,0x4f97e346",
++        ".inst 0x4f97e327,0x4f98e348,0x4f98e329,0x3cc10439,0x4e3d1f3a,0xac816859,0x4fb4e34a,0x4fb4e32b",
++        ".inst 0x4fb5e34c,0x4fb5e32d,0x4fb6e34e,0x4fb6e32f,0x4fb7e350,0x4fb7e331,0x4fb8e352,0x4fb8e333",
++        ".inst 0x3cc10439,0x4e3d1f3a,0xac816859,0x4f94eb40,0x4f94eb21,0x4f95eb42,0x4f95eb23,0x4f96eb44",
++        ".inst 0x4f96eb25,0x4f97eb46,0x4f97eb27,0x4f98eb48,0x4f98eb29,0x3cc10439,0x4e3d1f3a,0xac816859",
++        ".inst 0x4fb4eb4a,0x4fb4eb2b,0x4fb5eb4c,0x4fb5eb2d,0x4fb6eb4e,0x4fb6eb2f,0x4fb7eb50,0x4fb7eb31",
++        ".inst 0x4fb8eb52,0x4fb8eb33,0xf100058c,0x54fff901,0x4eaa8400,0x4eab8421,0x4eac8442,0x4ead8463",
++        ".inst 0x4eae8484,0x4eaf84a5,0x4eb084c6,0x4eb184e7,0x4eb28508,0x4eb38529,0x3dc0008a,0x3dc0048b",
++        ".inst 0x91005084,0xad413dae,0xad40352c,0x6ea08421,0x4e3bcc0e,0x4e3ccc2f,0x4f8a11cc,0x4f8a11ed",
++        ".inst 0xad00352c,0xad413dae,0xad41352c,0x6ea28463,0x4e3bcc4e,0x4e3ccc6f,0x4faa11cc,0x4faa11ed",
++        ".inst 0xad01352c,0xad413dae,0xad42352c,0x6ea484a5,0x4e3bcc8e,0x4e3cccaf,0x4f8a19cc,0x4f8a19ed",
++        ".inst 0xad02352c,0xad413dae,0xad43352c,0x6ea684e7,0x4e3bccce,0x4e3cccef,0x4faa19cc,0x4faa19ed",
++        ".inst 0xad03352c,0xad413dae,0xad44352c,0x6ea88529,0x4e3bcd0e,0x4e3ccd2f,0x4f8b11cc,0x4f8b11ed",
++        ".inst 0xad04352c,0xf10004c6,0x54ffede1,0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x8b0b014a,0xad431524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x8b0b014a,0xad441524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea",
++        ".inst 0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_first_6(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f6,0x4f00e412,0xad004932,0xad014932,0xad024932,0xad034932",
++        ".inst 0xad044932,0xad054932,0x9100004d,0x3cc10434,0x3dc0180c,0x4f10a695,0x0f10a694,0x4f3ce6b5",
++        ".inst 0x4e21da94,0x6e2cde92,0x6e2cdeb3,0xad0055b4,0xad014db2,0x91010042,0x3dc000a0,0x3dc004a1",
++        ".inst 0x3dc008a2,0x3dc00ca3,0x3dc010a4,0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x3dc020a8,0x3dc024a9",
++        ".inst 0x3dc028aa,0x3dc02cab,0x910300a5,0xd280010c,0xacc1346c,0xacc13c6e,0xacc14470,0x3cc10432",
++        ".inst 0x4e361e53,0xac814c52,0x4f8ce260,0x4f8ce241,0x4f8de262,0x4f8de243,0x4f8ee264,0x4f8ee245",
++        ".inst 0x4f8fe266,0x4f8fe247,0x4f90e268,0x4f90e249,0x4f91e26a,0x4f91e24b,0x3cc10432,0x4e361e53",
++        ".inst 0xac814c52,0x4face260,0x4face241,0x4fade262,0x4fade243,0x4faee264,0x4faee245,0x4fafe266",
++        ".inst 0x4fafe247,0x4fb0e268,0x4fb0e249,0x4fb1e26a,0x4fb1e24b,0x3cc10432,0x4e361e53,0xac814c52",
++        ".inst 0x4f8cea60,0x4f8cea41,0x4f8dea62,0x4f8dea43,0x4f8eea64,0x4f8eea45,0x4f8fea66,0x4f8fea47",
++        ".inst 0x4f90ea68,0x4f90ea49,0x4f91ea6a,0x4f91ea4b,0x3cc10432,0x4e361e53,0xac814c52,0x4facea60",
++        ".inst 0x4facea41,0x4fadea62,0x4fadea43,0x4faeea64,0x4faeea45,0x4fafea66,0x4fafea47,0x4fb0ea68",
++        ".inst 0x4fb0ea49,0x4fb1ea6a,0x4fb1ea4b,0xf100058c,0x54fff801,0x3dc0008c,0x3dc0048d,0x91006084",
++        ".inst 0xad4145b0,0xad403d2e,0x6ea08421,0x4e34cc10,0x4e35cc31,0x4f8c120e,0x4f8c122f,0xad003d2e",
++        ".inst 0xad4145b0,0xad413d2e,0x6ea28463,0x4e34cc50,0x4e35cc71,0x4fac120e,0x4fac122f,0xad013d2e",
++        ".inst 0xad4145b0,0xad423d2e,0x6ea484a5,0x4e34cc90,0x4e35ccb1,0x4f8c1a0e,0x4f8c1a2f,0xad023d2e",
++        ".inst 0xad4145b0,0xad433d2e,0x6ea684e7,0x4e34ccd0,0x4e35ccf1,0x4fac1a0e,0x4fac1a2f,0xad033d2e",
++        ".inst 0xad4145b0,0xad443d2e,0x6ea88529,0x4e34cd10,0x4e35cd31,0x4f8d120e,0x4f8d122f,0xad043d2e",
++        ".inst 0xad4145b0,0xad453d2e,0x6eaa856b,0x4e34cd50,0x4e35cd71,0x4fad120e,0x4fad122f,0xad053d2e",
++        ".inst 0xf10004c6,0x54ffee21,0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x8b0b014a,0xad431524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a",
++        ".inst 0xad441524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad451524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee",
++        ".inst 0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_first_7(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f9,0x4f00e415,0xad005535,0xad015535,0xad025535,0xad035535",
++        ".inst 0xad045535,0xad055535,0xad065535,0x9100004d,0x3cc10437,0x3dc0180e,0x4f10a6f8,0x0f10a6f7",
++        ".inst 0x4f3ce718,0x4e21daf7,0x6e2edef5,0x6e2edf16,0xad0061b7,0xad0159b5,0x91010042,0x3dc000a0",
++        ".inst 0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x3dc010a4,0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x3dc020a8",
++        ".inst 0x3dc024a9,0x3dc028aa,0x3dc02cab,0x3dc030ac,0x3dc034ad,0x910380a5,0xd280010c,0xacc13c6e",
++        ".inst 0xacc14470,0xacc14c72,0x3cc10474,0x3cc10435,0x4e391eb6,0xac815855,0x4f8ee2c0,0x4f8ee2a1",
++        ".inst 0x4f8fe2c2,0x4f8fe2a3,0x4f90e2c4,0x4f90e2a5,0x4f91e2c6,0x4f91e2a7,0x4f92e2c8,0x4f92e2a9",
++        ".inst 0x4f93e2ca,0x4f93e2ab,0x4f94e2cc,0x4f94e2ad,0x3cc10435,0x4e391eb6,0xac815855,0x4faee2c0",
++        ".inst 0x4faee2a1,0x4fafe2c2,0x4fafe2a3,0x4fb0e2c4,0x4fb0e2a5,0x4fb1e2c6,0x4fb1e2a7,0x4fb2e2c8",
++        ".inst 0x4fb2e2a9,0x4fb3e2ca,0x4fb3e2ab,0x4fb4e2cc,0x4fb4e2ad,0x3cc10435,0x4e391eb6,0xac815855",
++        ".inst 0x4f8eeac0,0x4f8eeaa1,0x4f8feac2,0x4f8feaa3,0x4f90eac4,0x4f90eaa5,0x4f91eac6,0x4f91eaa7",
++        ".inst 0x4f92eac8,0x4f92eaa9,0x4f93eaca,0x4f93eaab,0x4f94eacc,0x4f94eaad,0x3cc10435,0x4e391eb6",
++        ".inst 0xac815855,0x4faeeac0,0x4faeeaa1,0x4fafeac2,0x4fafeaa3,0x4fb0eac4,0x4fb0eaa5,0x4fb1eac6",
++        ".inst 0x4fb1eaa7,0x4fb2eac8,0x4fb2eaa9,0x4fb3eaca,0x4fb3eaab,0x4fb4eacc,0x4fb4eaad,0xf100058c",
++        ".inst 0x54fff6e1,0x3dc0008e,0x3dc0048f,0x91007084,0xad414db2,0xad404530,0x6ea08421,0x4e37cc12",
++        ".inst 0x4e38cc33,0x4f8e1250,0x4f8e1271,0xad004530,0xad414db2,0xad414530,0x6ea28463,0x4e37cc52",
++        ".inst 0x4e38cc73,0x4fae1250,0x4fae1271,0xad014530,0xad414db2,0xad424530,0x6ea484a5,0x4e37cc92",
++        ".inst 0x4e38ccb3,0x4f8e1a50,0x4f8e1a71,0xad024530,0xad414db2,0xad434530,0x6ea684e7,0x4e37ccd2",
++        ".inst 0x4e38ccf3,0x4fae1a50,0x4fae1a71,0xad034530,0xad414db2,0xad444530,0x6ea88529,0x4e37cd12",
++        ".inst 0x4e38cd33,0x4f8f1250,0x4f8f1271,0xad044530,0xad414db2,0xad454530,0x6eaa856b,0x4e37cd52",
++        ".inst 0x4e38cd73,0x4faf1250,0x4faf1271,0xad054530,0xad414db2,0xad464530,0x6eac85ad,0x4e37cd92",
++        ".inst 0x4e38cdb3,0x4f8f1a50,0x4f8f1a71,0xad064530,0xf10004c6,0x54ffebc1,0xad4004e0,0xad400d02",
++        ".inst 0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad431524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad441524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x8b0b014a,0xad451524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x8b0b014a,0xad461524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_first_8(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5fc,0x4f00e418,0xad006138,0xad016138,0xad026138,0xad036138",
++        ".inst 0xad046138,0xad056138,0xad066138,0xad076138,0x9100004d,0x3cc1043a,0x3dc01810,0x4f10a75b",
++        ".inst 0x0f10a75a,0x4f3ce77b,0x4e21db5a,0x6e30df58,0x6e30df79,0xad006dba,0xad0165b8,0x91010042",
++        ".inst 0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x3dc010a4,0x3dc014a5,0x3dc018a6,0x3dc01ca7",
++        ".inst 0x3dc020a8,0x3dc024a9,0x3dc028aa,0x3dc02cab,0x3dc030ac,0x3dc034ad,0x3dc038ae,0x3dc03caf",
++        ".inst 0x910400a5,0xd280010c,0xacc14470,0xacc14c72,0xacc15474,0xacc15c76,0x3cc10438,0x4e3c1f19",
++        ".inst 0xac816458,0x4f90e320,0x4f90e301,0x4f91e322,0x4f91e303,0x4f92e324,0x4f92e305,0x4f93e326",
++        ".inst 0x4f93e307,0x4f94e328,0x4f94e309,0x4f95e32a,0x4f95e30b,0x4f96e32c,0x4f96e30d,0x4f97e32e",
++        ".inst 0x4f97e30f,0x3cc10438,0x4e3c1f19,0xac816458,0x4fb0e320,0x4fb0e301,0x4fb1e322,0x4fb1e303",
++        ".inst 0x4fb2e324,0x4fb2e305,0x4fb3e326,0x4fb3e307,0x4fb4e328,0x4fb4e309,0x4fb5e32a,0x4fb5e30b",
++        ".inst 0x4fb6e32c,0x4fb6e30d,0x4fb7e32e,0x4fb7e30f,0x3cc10438,0x4e3c1f19,0xac816458,0x4f90eb20",
++        ".inst 0x4f90eb01,0x4f91eb22,0x4f91eb03,0x4f92eb24,0x4f92eb05,0x4f93eb26,0x4f93eb07,0x4f94eb28",
++        ".inst 0x4f94eb09,0x4f95eb2a,0x4f95eb0b,0x4f96eb2c,0x4f96eb0d,0x4f97eb2e,0x4f97eb0f,0x3cc10438",
++        ".inst 0x4e3c1f19,0xac816458,0x4fb0eb20,0x4fb0eb01,0x4fb1eb22,0x4fb1eb03,0x4fb2eb24,0x4fb2eb05",
++        ".inst 0x4fb3eb26,0x4fb3eb07,0x4fb4eb28,0x4fb4eb09,0x4fb5eb2a,0x4fb5eb0b,0x4fb6eb2c,0x4fb6eb0d",
++        ".inst 0x4fb7eb2e,0x4fb7eb0f,0xf100058c,0x54fff5e1,0x3dc00090,0x3dc00491,0x91008084,0xad4155b4",
++        ".inst 0xad404d32,0x6ea08421,0x4e3acc14,0x4e3bcc35,0x4f901292,0x4f9012b3,0xad004d32,0xad4155b4",
++        ".inst 0xad414d32,0x6ea28463,0x4e3acc54,0x4e3bcc75,0x4fb01292,0x4fb012b3,0xad014d32,0xad4155b4",
++        ".inst 0xad424d32,0x6ea484a5,0x4e3acc94,0x4e3bccb5,0x4f901a92,0x4f901ab3,0xad024d32,0xad4155b4",
++        ".inst 0xad434d32,0x6ea684e7,0x4e3accd4,0x4e3bccf5,0x4fb01a92,0x4fb01ab3,0xad034d32,0xad4155b4",
++        ".inst 0xad444d32,0x6ea88529,0x4e3acd14,0x4e3bcd35,0x4f911292,0x4f9112b3,0xad044d32,0xad4155b4",
++        ".inst 0xad454d32,0x6eaa856b,0x4e3acd54,0x4e3bcd75,0x4fb11292,0x4fb112b3,0xad054d32,0xad4155b4",
++        ".inst 0xad464d32,0x6eac85ad,0x4e3acd94,0x4e3bcdb5,0x4f911a92,0x4f911ab3,0xad064d32,0xad4155b4",
++        ".inst 0xad474d32,0x6eae85ef,0x4e3acdd4,0x4e3bcdf5,0x4fb11a92,0x4fb11ab3,0xad074d32,0xf10004c6",
++        ".inst 0x54ffe981,0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x8b0b014a,0xad421524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a",
++        ".inst 0xad431524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad441524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad451524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad461524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad471524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_rest_1(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e411,0xad004531,0x9100004d,0xacc25053,0x3dc000a0,0x3dc004a1",
++        ".inst 0x910080a5,0x4f00e402,0x4f00e403,0x4f00e404,0x4f00e405,0x4f00e406,0x4f00e407,0x4f00e408",
++        ".inst 0x4f00e409,0x4f00e40a,0x4f00e40b,0x4f00e40c,0x4f00e40d,0x4f00e40e,0x4f00e40f,0xd280008c",
++        ".inst 0x3cc10470,0xacc14851,0x4f90e240,0x4f90e221,0xacc14851,0x4fb0e242,0x4fb0e223,0xacc14851",
++        ".inst 0x4f90ea44,0x4f90ea25,0xacc14851,0x4fb0ea46,0x4fb0ea27,0x3cc10470,0xacc14851,0x4f90e248",
++        ".inst 0x4f90e229,0xacc14851,0x4fb0e24a,0x4fb0e22b,0xacc14851,0x4f90ea4c,0x4f90ea2d,0xacc14851",
++        ".inst 0x4fb0ea4e,0x4fb0ea2f,0xf100058c,0x54fffca1,0x4ea88400,0x4ea98421,0x4eaa8442,0x4eab8463",
++        ".inst 0x4eac8484,0x4ead84a5,0x4eae84c6,0x4eaf84e7,0x4ea48400,0x4ea58421,0x4ea68442,0x4ea78463",
++        ".inst 0x4ea28400,0x4ea38421,0x3dc00082,0x91001084,0xad411da6,0xad401524,0x6ea08421,0x4e33cc06",
++        ".inst 0x4e34cc27,0x4f8210c4,0x4f8210e5,0xad001524,0xf10004c6,0x54fff6e1,0xad4004e0,0xad400d02",
++        ".inst 0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec",
++        ".inst 0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_rest_2(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e412,0xad004932,0xad014932,0x9100004d,0xacc25454,0x3dc000a0",
++        ".inst 0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x910100a5,0x4f00e404,0x4f00e405,0x4f00e406,0x4f00e407",
++        ".inst 0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b,0x4f00e40c,0x4f00e40d,0x4f00e40e,0x4f00e40f",
++        ".inst 0xd280010c,0xacc14470,0xacc14c52,0x4f90e260,0x4f90e241,0x4f91e262,0x4f91e243,0xacc14c52",
++        ".inst 0x4fb0e264,0x4fb0e245,0x4fb1e266,0x4fb1e247,0xacc14c52,0x4f90ea68,0x4f90ea49,0x4f91ea6a",
++        ".inst 0x4f91ea4b,0xacc14c52,0x4fb0ea6c,0x4fb0ea4d,0x4fb1ea6e,0x4fb1ea4f,0xf100058c,0x54fffd41",
++        ".inst 0x4ea88400,0x4ea98421,0x4eaa8442,0x4eab8463,0x4eac8484,0x4ead84a5,0x4eae84c6,0x4eaf84e7",
++        ".inst 0x4ea48400,0x4ea58421,0x4ea68442,0x4ea78463,0x3dc00084,0x91002084,0xad4125a8,0xad401d26",
++        ".inst 0x6ea08421,0x4e34cc08,0x4e35cc29,0x4f841106,0x4f841127,0xad001d26,0xad4125a8,0xad411d26",
++        ".inst 0x6ea28463,0x4e34cc48,0x4e35cc69,0x4fa41106,0x4fa41127,0xad011d26,0xf10004c6,0x54fff6c1",
++        ".inst 0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea",
++        ".inst 0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_rest_3(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e40f,0xad003d2f,0xad013d2f,0xad023d2f,0x9100004d,0xacc24851",
++        ".inst 0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x3dc010a4,0x3dc014a5,0x910180a5,0x4f00e406",
++        ".inst 0x4f00e407,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b,0xd280010c,0xacc1346c,0x3cc1046e",
++        ".inst 0xacc1404f,0x4f8ce200,0x4f8ce1e1,0x4f8de202,0x4f8de1e3,0x4f8ee204,0x4f8ee1e5,0xacc1404f",
++        ".inst 0x4face206,0x4face1e7,0x4fade208,0x4fade1e9,0x4faee20a,0x4faee1eb,0xacc1404f,0x4f8cea00",
++        ".inst 0x4f8ce9e1,0x4f8dea02,0x4f8de9e3,0x4f8eea04,0x4f8ee9e5,0xacc1404f,0x4facea06,0x4face9e7",
++        ".inst 0x4fadea08,0x4fade9e9,0x4faeea0a,0x4faee9eb,0xf100058c,0x54fffc21,0x4ea68400,0x4ea78421",
++        ".inst 0x4ea88442,0x4ea98463,0x4eaa8484,0x4eab84a5,0x3dc00086,0x91003084,0xad412daa,0xad402528",
++        ".inst 0x6ea08421,0x4e31cc0a,0x4e32cc2b,0x4f861148,0x4f861169,0xad002528,0xad412daa,0xad412528",
++        ".inst 0x6ea28463,0x4e31cc4a,0x4e32cc6b,0x4fa61148,0x4fa61169,0xad012528,0xad412daa,0xad422528",
++        ".inst 0x6ea484a5,0x4e31cc8a,0x4e32ccab,0x4f861948,0x4f861969,0xad022528,0xf10004c6,0x54fff5e1",
++        ".inst 0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a",
++        ".inst 0xad421524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec",
++        ".inst 0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_rest_4(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e414,0xad005134,0xad015134,0xad025134,0xad035134,0x9100004d",
++        ".inst 0xacc25c56,0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x3dc010a4,0x3dc014a5,0x3dc018a6",
++        ".inst 0x3dc01ca7,0x910200a5,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b,0x4f00e40c,0x4f00e40d",
++        ".inst 0x4f00e40e,0x4f00e40f,0xd280010c,0xacc14470,0xacc14c72,0xacc15454,0x4f90e2a0,0x4f90e281",
++        ".inst 0x4f91e2a2,0x4f91e283,0x4f92e2a4,0x4f92e285,0x4f93e2a6,0x4f93e287,0xacc15454,0x4fb0e2a8",
++        ".inst 0x4fb0e289,0x4fb1e2aa,0x4fb1e28b,0x4fb2e2ac,0x4fb2e28d,0x4fb3e2ae,0x4fb3e28f,0xacc15454",
++        ".inst 0x4f90eaa0,0x4f90ea81,0x4f91eaa2,0x4f91ea83,0x4f92eaa4,0x4f92ea85,0x4f93eaa6,0x4f93ea87",
++        ".inst 0xacc15454,0x4fb0eaa8,0x4fb0ea89,0x4fb1eaaa,0x4fb1ea8b,0x4fb2eaac,0x4fb2ea8d,0x4fb3eaae",
++        ".inst 0x4fb3ea8f,0xf100058c,0x54fffb21,0x4ea88400,0x4ea98421,0x4eaa8442,0x4eab8463,0x4eac8484",
++        ".inst 0x4ead84a5,0x4eae84c6,0x4eaf84e7,0x3dc00088,0x91004084,0xad4135ac,0xad402d2a,0x6ea08421",
++        ".inst 0x4e36cc0c,0x4e37cc2d,0x4f88118a,0x4f8811ab,0xad002d2a,0xad4135ac,0xad412d2a,0x6ea28463",
++        ".inst 0x4e36cc4c,0x4e37cc6d,0x4fa8118a,0x4fa811ab,0xad012d2a,0xad4135ac,0xad422d2a,0x6ea484a5",
++        ".inst 0x4e36cc8c,0x4e37ccad,0x4f88198a,0x4f8819ab,0xad022d2a,0xad4135ac,0xad432d2a,0x6ea684e7",
++        ".inst 0x4e36cccc,0x4e37cced,0x4fa8198a,0x4fa819ab,0xad032d2a,0xf10004c6,0x54fff321,0xad4004e0",
++        ".inst 0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a",
++        ".inst 0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad431524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8",
++        ".inst 0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_rest_5(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e419,0xad006539,0xad016539,0xad026539,0xad036539,0xad046539",
++        ".inst 0x9100004d,0xacc2705b,0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x3dc010a4,0x3dc014a5",
++        ".inst 0x3dc018a6,0x3dc01ca7,0x3dc020a8,0x3dc024a9,0x910280a5,0x4f00e40a,0x4f00e40b,0x4f00e40c",
++        ".inst 0x4f00e40d,0x4f00e40e,0x4f00e40f,0x4f00e410,0x4f00e411,0x4f00e412,0x4f00e413,0xd280010c",
++        ".inst 0xacc15474,0xacc15c76,0x3cc10478,0xacc16859,0x4f94e340,0x4f94e321,0x4f95e342,0x4f95e323",
++        ".inst 0x4f96e344,0x4f96e325,0x4f97e346,0x4f97e327,0x4f98e348,0x4f98e329,0xacc16859,0x4fb4e34a",
++        ".inst 0x4fb4e32b,0x4fb5e34c,0x4fb5e32d,0x4fb6e34e,0x4fb6e32f,0x4fb7e350,0x4fb7e331,0x4fb8e352",
++        ".inst 0x4fb8e333,0xacc16859,0x4f94eb40,0x4f94eb21,0x4f95eb42,0x4f95eb23,0x4f96eb44,0x4f96eb25",
++        ".inst 0x4f97eb46,0x4f97eb27,0x4f98eb48,0x4f98eb29,0xacc16859,0x4fb4eb4a,0x4fb4eb2b,0x4fb5eb4c",
++        ".inst 0x4fb5eb2d,0x4fb6eb4e,0x4fb6eb2f,0x4fb7eb50,0x4fb7eb31,0x4fb8eb52,0x4fb8eb33,0xf100058c",
++        ".inst 0x54fffa01,0x4eaa8400,0x4eab8421,0x4eac8442,0x4ead8463,0x4eae8484,0x4eaf84a5,0x4eb084c6",
++        ".inst 0x4eb184e7,0x4eb28508,0x4eb38529,0x3dc0008a,0x3dc0048b,0x91005084,0xad413dae,0xad40352c",
++        ".inst 0x6ea08421,0x4e3bcc0e,0x4e3ccc2f,0x4f8a11cc,0x4f8a11ed,0xad00352c,0xad413dae,0xad41352c",
++        ".inst 0x6ea28463,0x4e3bcc4e,0x4e3ccc6f,0x4faa11cc,0x4faa11ed,0xad01352c,0xad413dae,0xad42352c",
++        ".inst 0x6ea484a5,0x4e3bcc8e,0x4e3cccaf,0x4f8a19cc,0x4f8a19ed,0xad02352c,0xad413dae,0xad43352c",
++        ".inst 0x6ea684e7,0x4e3bccce,0x4e3cccef,0x4faa19cc,0x4faa19ed,0xad03352c,0xad413dae,0xad44352c",
++        ".inst 0x6ea88529,0x4e3bcd0e,0x4e3ccd2f,0x4f8b11cc,0x4f8b11ed,0xad04352c,0xf10004c6,0x54fff021",
++        ".inst 0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a",
++        ".inst 0xad421524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad431524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad441524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8",
++        ".inst 0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_rest_6(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e412,0xad004932,0xad014932,0xad024932,0xad034932,0xad044932",
++        ".inst 0xad054932,0x9100004d,0xacc25454,0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3,0x3dc010a4",
++        ".inst 0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x3dc020a8,0x3dc024a9,0x3dc028aa,0x3dc02cab,0x910300a5",
++        ".inst 0xd280010c,0xacc1346c,0xacc13c6e,0xacc14470,0xacc14c52,0x4f8ce260,0x4f8ce241,0x4f8de262",
++        ".inst 0x4f8de243,0x4f8ee264,0x4f8ee245,0x4f8fe266,0x4f8fe247,0x4f90e268,0x4f90e249,0x4f91e26a",
++        ".inst 0x4f91e24b,0xacc14c52,0x4face260,0x4face241,0x4fade262,0x4fade243,0x4faee264,0x4faee245",
++        ".inst 0x4fafe266,0x4fafe247,0x4fb0e268,0x4fb0e249,0x4fb1e26a,0x4fb1e24b,0xacc14c52,0x4f8cea60",
++        ".inst 0x4f8cea41,0x4f8dea62,0x4f8dea43,0x4f8eea64,0x4f8eea45,0x4f8fea66,0x4f8fea47,0x4f90ea68",
++        ".inst 0x4f90ea49,0x4f91ea6a,0x4f91ea4b,0xacc14c52,0x4facea60,0x4facea41,0x4fadea62,0x4fadea43",
++        ".inst 0x4faeea64,0x4faeea45,0x4fafea66,0x4fafea47,0x4fb0ea68,0x4fb0ea49,0x4fb1ea6a,0x4fb1ea4b",
++        ".inst 0xf100058c,0x54fff901,0x3dc0008c,0x3dc0048d,0x91006084,0xad4145b0,0xad403d2e,0x6ea08421",
++        ".inst 0x4e34cc10,0x4e35cc31,0x4f8c120e,0x4f8c122f,0xad003d2e,0xad4145b0,0xad413d2e,0x6ea28463",
++        ".inst 0x4e34cc50,0x4e35cc71,0x4fac120e,0x4fac122f,0xad013d2e,0xad4145b0,0xad423d2e,0x6ea484a5",
++        ".inst 0x4e34cc90,0x4e35ccb1,0x4f8c1a0e,0x4f8c1a2f,0xad023d2e,0xad4145b0,0xad433d2e,0x6ea684e7",
++        ".inst 0x4e34ccd0,0x4e35ccf1,0x4fac1a0e,0x4fac1a2f,0xad033d2e,0xad4145b0,0xad443d2e,0x6ea88529",
++        ".inst 0x4e34cd10,0x4e35cd31,0x4f8d120e,0x4f8d122f,0xad043d2e,0xad4145b0,0xad453d2e,0x6eaa856b",
++        ".inst 0x4e34cd50,0x4e35cd71,0x4fad120e,0x4fad122f,0xad053d2e,0xf10004c6,0x54fff061,0xad4004e0",
++        ".inst 0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a",
++        ".inst 0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad431524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad441524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad451524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_rest_7(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e415,0xad005535,0xad015535,0xad025535,0xad035535,0xad045535",
++        ".inst 0xad055535,0xad065535,0x9100004d,0xacc26057,0x3dc000a0,0x3dc004a1,0x3dc008a2,0x3dc00ca3",
++        ".inst 0x3dc010a4,0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x3dc020a8,0x3dc024a9,0x3dc028aa,0x3dc02cab",
++        ".inst 0x3dc030ac,0x3dc034ad,0x910380a5,0xd280010c,0xacc13c6e,0xacc14470,0xacc14c72,0x3cc10474",
++        ".inst 0xacc15855,0x4f8ee2c0,0x4f8ee2a1,0x4f8fe2c2,0x4f8fe2a3,0x4f90e2c4,0x4f90e2a5,0x4f91e2c6",
++        ".inst 0x4f91e2a7,0x4f92e2c8,0x4f92e2a9,0x4f93e2ca,0x4f93e2ab,0x4f94e2cc,0x4f94e2ad,0xacc15855",
++        ".inst 0x4faee2c0,0x4faee2a1,0x4fafe2c2,0x4fafe2a3,0x4fb0e2c4,0x4fb0e2a5,0x4fb1e2c6,0x4fb1e2a7",
++        ".inst 0x4fb2e2c8,0x4fb2e2a9,0x4fb3e2ca,0x4fb3e2ab,0x4fb4e2cc,0x4fb4e2ad,0xacc15855,0x4f8eeac0",
++        ".inst 0x4f8eeaa1,0x4f8feac2,0x4f8feaa3,0x4f90eac4,0x4f90eaa5,0x4f91eac6,0x4f91eaa7,0x4f92eac8",
++        ".inst 0x4f92eaa9,0x4f93eaca,0x4f93eaab,0x4f94eacc,0x4f94eaad,0xacc15855,0x4faeeac0,0x4faeeaa1",
++        ".inst 0x4fafeac2,0x4fafeaa3,0x4fb0eac4,0x4fb0eaa5,0x4fb1eac6,0x4fb1eaa7,0x4fb2eac8,0x4fb2eaa9",
++        ".inst 0x4fb3eaca,0x4fb3eaab,0x4fb4eacc,0x4fb4eaad,0xf100058c,0x54fff7e1,0x3dc0008e,0x3dc0048f",
++        ".inst 0x91007084,0xad414db2,0xad404530,0x6ea08421,0x4e37cc12,0x4e38cc33,0x4f8e1250,0x4f8e1271",
++        ".inst 0xad004530,0xad414db2,0xad414530,0x6ea28463,0x4e37cc52,0x4e38cc73,0x4fae1250,0x4fae1271",
++        ".inst 0xad014530,0xad414db2,0xad424530,0x6ea484a5,0x4e37cc92,0x4e38ccb3,0x4f8e1a50,0x4f8e1a71",
++        ".inst 0xad024530,0xad414db2,0xad434530,0x6ea684e7,0x4e37ccd2,0x4e38ccf3,0x4fae1a50,0x4fae1a71",
++        ".inst 0xad034530,0xad414db2,0xad444530,0x6ea88529,0x4e37cd12,0x4e38cd33,0x4f8f1250,0x4f8f1271",
++        ".inst 0xad044530,0xad414db2,0xad454530,0x6eaa856b,0x4e37cd52,0x4e38cd73,0x4faf1250,0x4faf1271",
++        ".inst 0xad054530,0xad414db2,0xad464530,0x6eac85ad,0x4e37cd92,0x4e38cdb3,0x4f8f1a50,0x4f8f1a71",
++        ".inst 0xad064530,0xf10004c6,0x54ffee01,0xad4004e0,0xad400d02,0xad401524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x8b0b014a,0xad431524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x8b0b014a,0xad441524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a",
++        ".inst 0xad451524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad461524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea,0x6d4237ec,0x6d433fee",
++        ".inst 0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn dot_rest_8(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e418,0xad006138,0xad016138,0xad026138,0xad036138,0xad046138",
++        ".inst 0xad056138,0xad066138,0xad076138,0x9100004d,0xacc26c5a,0x3dc000a0,0x3dc004a1,0x3dc008a2",
++        ".inst 0x3dc00ca3,0x3dc010a4,0x3dc014a5,0x3dc018a6,0x3dc01ca7,0x3dc020a8,0x3dc024a9,0x3dc028aa",
++        ".inst 0x3dc02cab,0x3dc030ac,0x3dc034ad,0x3dc038ae,0x3dc03caf,0x910400a5,0xd280010c,0xacc14470",
++        ".inst 0xacc14c72,0xacc15474,0xacc15c76,0xacc16458,0x4f90e320,0x4f90e301,0x4f91e322,0x4f91e303",
++        ".inst 0x4f92e324,0x4f92e305,0x4f93e326,0x4f93e307,0x4f94e328,0x4f94e309,0x4f95e32a,0x4f95e30b",
++        ".inst 0x4f96e32c,0x4f96e30d,0x4f97e32e,0x4f97e30f,0xacc16458,0x4fb0e320,0x4fb0e301,0x4fb1e322",
++        ".inst 0x4fb1e303,0x4fb2e324,0x4fb2e305,0x4fb3e326,0x4fb3e307,0x4fb4e328,0x4fb4e309,0x4fb5e32a",
++        ".inst 0x4fb5e30b,0x4fb6e32c,0x4fb6e30d,0x4fb7e32e,0x4fb7e30f,0xacc16458,0x4f90eb20,0x4f90eb01",
++        ".inst 0x4f91eb22,0x4f91eb03,0x4f92eb24,0x4f92eb05,0x4f93eb26,0x4f93eb07,0x4f94eb28,0x4f94eb09",
++        ".inst 0x4f95eb2a,0x4f95eb0b,0x4f96eb2c,0x4f96eb0d,0x4f97eb2e,0x4f97eb0f,0xacc16458,0x4fb0eb20",
++        ".inst 0x4fb0eb01,0x4fb1eb22,0x4fb1eb03,0x4fb2eb24,0x4fb2eb05,0x4fb3eb26,0x4fb3eb07,0x4fb4eb28",
++        ".inst 0x4fb4eb09,0x4fb5eb2a,0x4fb5eb0b,0x4fb6eb2c,0x4fb6eb0d,0x4fb7eb2e,0x4fb7eb0f,0xf100058c",
++        ".inst 0x54fff6e1,0x3dc00090,0x3dc00491,0x91008084,0xad4155b4,0xad404d32,0x6ea08421,0x4e3acc14",
++        ".inst 0x4e3bcc35,0x4f901292,0x4f9012b3,0xad004d32,0xad4155b4,0xad414d32,0x6ea28463,0x4e3acc54",
++        ".inst 0x4e3bcc75,0x4fb01292,0x4fb012b3,0xad014d32,0xad4155b4,0xad424d32,0x6ea484a5,0x4e3acc94",
++        ".inst 0x4e3bccb5,0x4f901a92,0x4f901ab3,0xad024d32,0xad4155b4,0xad434d32,0x6ea684e7,0x4e3accd4",
++        ".inst 0x4e3bccf5,0x4fb01a92,0x4fb01ab3,0xad034d32,0xad4155b4,0xad444d32,0x6ea88529,0x4e3acd14",
++        ".inst 0x4e3bcd35,0x4f911292,0x4f9112b3,0xad044d32,0xad4155b4,0xad454d32,0x6eaa856b,0x4e3acd54",
++        ".inst 0x4e3bcd75,0x4fb11292,0x4fb112b3,0xad054d32,0xad4155b4,0xad464d32,0x6eac85ad,0x4e3acd94",
++        ".inst 0x4e3bcdb5,0x4f911a92,0x4f911ab3,0xad064d32,0xad4155b4,0xad474d32,0x6eae85ef,0x4e3acdd4",
++        ".inst 0x4e3bcdf5,0x4fb11a92,0x4fb11ab3,0xad074d32,0xf10004c6,0x54ffebc1,0xad4004e0,0xad400d02",
++        ".inst 0xad401524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad411524",
++        ".inst 0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad421524,0x4ea21c46",
++        ".inst 0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad431524,0x4ea21c46,0x4ea31c67",
++        ".inst 0x4e20cc86,0x4e21cca7,0xad001d46,0x8b0b014a,0xad441524,0x4ea21c46,0x4ea31c67,0x4e20cc86",
++        ".inst 0x4e21cca7,0xad001d46,0x8b0b014a,0xad451524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7",
++        ".inst 0xad001d46,0x8b0b014a,0xad461524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46",
++        ".inst 0x8b0b014a,0xad471524,0x4ea21c46,0x4ea31c67,0x4e20cc86,0x4e21cca7,0xad001d46,0x6d412fea",
++        ".inst 0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_once_1(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f7,0x4f00e411,0xad004531,0xad014531,0x9100004d,0x3cc10433",
++        ".inst 0x3dc01810,0x4f10a675,0x0f10a673,0x4e21da73,0x4e180674,0x4e080673,0x6e30de71,0x6e30de92",
++        ".inst 0xad0051b3,0xad0249b1,0x4f3ce6b5,0x4e1806b6,0x4e0806b5,0x6e30deb1,0x6e30ded2,0xad0159b5",
++        ".inst 0xad0349b1,0x3dc000a0,0x3dc000a1,0x3dc004a2,0x3dc004a3,0x910080a5,0x4f00e404,0x4f00e405",
++        ".inst 0x4f00e406,0x4f00e407,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b,0x4f00e40c,0x4f00e40d",
++        ".inst 0x4f00e40e,0x4f00e40f,0xd280008c,0x3cc10470,0x3cc10431,0x4e371e32,0x4e92a600,0x4e91a602",
++        ".inst 0x3cc10431,0x4e371e32,0x4e92a601,0x4e91a603,0x3cc10470,0x3cc10431,0x4e371e32,0x4e92a604",
++        ".inst 0x4e91a606,0x3cc10431,0x4e371e32,0x4e92a605,0x4e91a607,0x3cc10470,0x3cc10431,0x4e371e32",
++        ".inst 0x4e92a608,0x4e91a60a,0x3cc10431,0x4e371e32,0x4e92a609,0x4e91a60b,0x3cc10470,0x3cc10431",
++        ".inst 0x4e371e32,0x4e92a60c,0x4e91a60e,0x3cc10431,0x4e371e32,0x4e92a60d,0x4e91a60f,0xf100058c",
++        ".inst 0x54fffb61,0x4ea88400,0x4ea98421,0x4eaa8442,0x4eab8463,0x4eac8484,0x4ead84a5,0x4eae84c6",
++        ".inst 0x4eaf84e7,0x4ea48400,0x4ea58421,0x4ea68442,0x4ea78463,0x3dc00084,0x6ea08442,0x6ea18463",
++        ".inst 0xad4221a7,0xad401925,0x4e33cc07,0x4e24cce5,0x4e34cc28,0x4e24cd06,0xad001925,0xad4321a7",
++        ".inst 0xad411925,0x4e35cc47,0x4e24cce5,0x4e36cc68,0x4e24cd06,0xad011925,0x91004084,0xf10004c6",
++        ".inst 0x54fff2c1,0xad4004e0,0xad400d02,0xad401524,0xad411d26,0x4ec53890,0x4ec738d1,0x4ea21c52",
++        ".inst 0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52",
++        ".inst 0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8",
++        ".inst 0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_once_2(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f8,0x4f00e412,0xad004932,0xad014932,0xad024932,0xad034932",
++        ".inst 0x9100004d,0x3cc10434,0x3dc01810,0x4f10a696,0x0f10a694,0x4e21da94,0x4e180695,0x4e080694",
++        ".inst 0x6e30de92,0x6e30deb3,0xad0055b4,0xad024db2,0x4f3ce6d6,0x4e1806d7,0x4e0806d6,0x6e30ded2",
++        ".inst 0x6e30def3,0xad015db6,0xad034db2,0x3dc000a0,0x3dc000a1,0x3dc004a2,0x3dc004a3,0x3dc008a4",
++        ".inst 0x3dc008a5,0x3dc00ca6,0x3dc00ca7,0x910100a5,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b",
++        ".inst 0x4f00e40c,0x4f00e40d,0x4f00e40e,0x4f00e40f,0xd280010c,0xacc14470,0x3cc10432,0x4e381e53",
++        ".inst 0x4e93a600,0x4e92a602,0x4e93a624,0x4e92a626,0x3cc10432,0x4e381e53,0x4e93a601,0x4e92a603",
++        ".inst 0x4e93a625,0x4e92a627,0xacc14470,0x3cc10432,0x4e381e53,0x4e93a608,0x4e92a60a,0x4e93a62c",
++        ".inst 0x4e92a62e,0x3cc10432,0x4e381e53,0x4e93a609,0x4e92a60b,0x4e93a62d,0x4e92a62f,0xf100058c",
++        ".inst 0x54fffca1,0x4ea88400,0x4ea98421,0x4eaa8442,0x4eab8463,0x4eac8484,0x4ead84a5,0x4eae84c6",
++        ".inst 0x4eaf84e7,0x3dc00088,0x6ea08442,0x6ea18463,0xad4231ab,0xad402929,0x4e34cc0b,0x4e28cd69",
++        ".inst 0x4e35cc2c,0x4e28cd8a,0xad002929,0xad4331ab,0xad412929,0x4e36cc4b,0x4e28cd69,0x4e37cc6c",
++        ".inst 0x4e28cd8a,0xad012929,0x3dc00488,0x6ea484c6,0x6ea584e7,0xad4231ab,0xad422929,0x4e34cc8b",
++        ".inst 0x4e28cd69,0x4e35ccac,0x4e28cd8a,0xad022929,0xad4331ab,0xad432929,0x4e36cccb,0x4e28cd69",
++        ".inst 0x4e37ccec,0x4e28cd8a,0xad032929,0x91008084,0xf10004c6,0x54fff261,0xad4004e0,0xad400d02",
++        ".inst 0xad401524,0xad411d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33",
++        ".inst 0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33",
++        ".inst 0xad004d52,0x8b0b014a,0xad421524,0xad431d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73",
++        ".inst 0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73",
++        ".inst 0x4e20ce12,0x4e21ce33,0xad004d52,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_once_3(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f5,0x4f00e40f,0xad003d2f,0xad013d2f,0xad023d2f,0xad033d2f",
++        ".inst 0xad043d2f,0xad053d2f,0x9100004d,0x3cc10431,0x3dc0180c,0x4f10a633,0x0f10a631,0x4e21da31",
++        ".inst 0x4e180632,0x4e080631,0x6e2cde2f,0x6e2cde50,0xad0049b1,0xad0241af,0x4f3ce673,0x4e180674",
++        ".inst 0x4e080673,0x6e2cde6f,0x6e2cde90,0xad0151b3,0xad0341af,0x3dc000a0,0x3dc000a1,0x3dc004a2",
++        ".inst 0x3dc004a3,0x3dc008a4,0x3dc008a5,0x3dc00ca6,0x3dc00ca7,0x3dc010a8,0x3dc010a9,0x3dc014aa",
++        ".inst 0x3dc014ab,0x910180a5,0xd280010c,0xacc1346c,0x3cc1046e,0x3cc1042f,0x4e351df0,0x4e90a580",
++        ".inst 0x4e8fa582,0x4e90a5a4,0x4e8fa5a6,0x4e90a5c8,0x4e8fa5ca,0x3cc1042f,0x4e351df0,0x4e90a581",
++        ".inst 0x4e8fa583,0x4e90a5a5,0x4e8fa5a7,0x4e90a5c9,0x4e8fa5cb,0xacc1346c,0x3cc1046e,0x3cc1042f",
++        ".inst 0x4e351df0,0x4e90a580,0x4e8fa582,0x4e90a5a4,0x4e8fa5a6,0x4e90a5c8,0x4e8fa5ca,0x3cc1042f",
++        ".inst 0x4e351df0,0x4e90a581,0x4e8fa583,0x4e90a5a5,0x4e8fa5a7,0x4e90a5c9,0x4e8fa5cb,0xf100058c",
++        ".inst 0x54fffb61,0x3dc0008c,0x6ea08442,0x6ea18463,0xad4241af,0xad40392d,0x4e31cc0f,0x4e2ccded",
++        ".inst 0x4e32cc30,0x4e2cce0e,0xad00392d,0xad4341af,0xad41392d,0x4e33cc4f,0x4e2ccded,0x4e34cc70",
++        ".inst 0x4e2cce0e,0xad01392d,0x3dc0048c,0x6ea484c6,0x6ea584e7,0xad4241af,0xad42392d,0x4e31cc8f",
++        ".inst 0x4e2ccded,0x4e32ccb0,0x4e2cce0e,0xad02392d,0xad4341af,0xad43392d,0x4e33cccf,0x4e2ccded",
++        ".inst 0x4e34ccf0,0x4e2cce0e,0xad03392d,0x3dc0088c,0x6ea8854a,0x6ea9856b,0xad4241af,0xad44392d",
++        ".inst 0x4e31cd0f,0x4e2ccded,0x4e32cd30,0x4e2cce0e,0xad04392d,0xad4341af,0xad45392d,0x4e33cd4f",
++        ".inst 0x4e2ccded,0x4e34cd70,0x4e2cce0e,0xad05392d,0x9100c084,0xf10004c6,0x54fff081,0xad4004e0",
++        ".inst 0xad400d02,0xad401524,0xad411d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12",
++        ".inst 0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12",
++        ".inst 0x4e21ce33,0xad004d52,0x8b0b014a,0xad421524,0xad431d26,0x4ec53890,0x4ec738d1,0x4ea21c52",
++        ".inst 0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52",
++        ".inst 0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0xad441524,0xad451d26,0x4ec53890",
++        ".inst 0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890",
++        ".inst 0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x6d412fea,0x6d4237ec",
++        ".inst 0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_once_4(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5fa,0x4f00e414,0xad005134,0xad015134,0xad025134,0xad035134",
++        ".inst 0xad045134,0xad055134,0xad065134,0xad075134,0x9100004d,0x3cc10436,0x3dc01810,0x4f10a6d8",
++        ".inst 0x0f10a6d6,0x4e21dad6,0x4e1806d7,0x4e0806d6,0x6e30ded4,0x6e30def5,0xad005db6,0xad0255b4",
++        ".inst 0x4f3ce718,0x4e180719,0x4e080718,0x6e30df14,0x6e30df35,0xad0165b8,0xad0355b4,0x3dc000a0",
++        ".inst 0x3dc000a1,0x3dc004a2,0x3dc004a3,0x3dc008a4,0x3dc008a5,0x3dc00ca6,0x3dc00ca7,0x3dc010a8",
++        ".inst 0x3dc010a9,0x3dc014aa,0x3dc014ab,0x3dc018ac,0x3dc018ad,0x3dc01cae,0x3dc01caf,0x910200a5",
++        ".inst 0xd280010c,0xacc14470,0xacc14c72,0x3cc10434,0x4e3a1e95,0x4e95a600,0x4e94a602,0x4e95a624",
++        ".inst 0x4e94a626,0x4e95a648,0x4e94a64a,0x4e95a66c,0x4e94a66e,0x3cc10434,0x4e3a1e95,0x4e95a601",
++        ".inst 0x4e94a603,0x4e95a625,0x4e94a627,0x4e95a649,0x4e94a64b,0x4e95a66d,0x4e94a66f,0xacc14470",
++        ".inst 0xacc14c72,0x3cc10434,0x4e3a1e95,0x4e95a600,0x4e94a602,0x4e95a624,0x4e94a626,0x4e95a648",
++        ".inst 0x4e94a64a,0x4e95a66c,0x4e94a66e,0x3cc10434,0x4e3a1e95,0x4e95a601,0x4e94a603,0x4e95a625",
++        ".inst 0x4e94a627,0x4e95a649,0x4e94a64b,0x4e95a66d,0x4e94a66f,0xf100058c,0x54fffa61,0x3dc00090",
++        ".inst 0x6ea08442,0x6ea18463,0xad4251b3,0xad404931,0x4e36cc13,0x4e30ce71,0x4e37cc34,0x4e30ce92",
++        ".inst 0xad004931,0xad4351b3,0xad414931,0x4e38cc53,0x4e30ce71,0x4e39cc74,0x4e30ce92,0xad014931",
++        ".inst 0x3dc00490,0x6ea484c6,0x6ea584e7,0xad4251b3,0xad424931,0x4e36cc93,0x4e30ce71,0x4e37ccb4",
++        ".inst 0x4e30ce92,0xad024931,0xad4351b3,0xad434931,0x4e38ccd3,0x4e30ce71,0x4e39ccf4,0x4e30ce92",
++        ".inst 0xad034931,0x3dc00890,0x6ea8854a,0x6ea9856b,0xad4251b3,0xad444931,0x4e36cd13,0x4e30ce71",
++        ".inst 0x4e37cd34,0x4e30ce92,0xad044931,0xad4351b3,0xad454931,0x4e38cd53,0x4e30ce71,0x4e39cd74",
++        ".inst 0x4e30ce92,0xad054931,0x3dc00c90,0x6eac85ce,0x6ead85ef,0xad4251b3,0xad464931,0x4e36cd93",
++        ".inst 0x4e30ce71,0x4e37cdb4,0x4e30ce92,0xad064931,0xad4351b3,0xad474931,0x4e38cdd3,0x4e30ce71",
++        ".inst 0x4e39cdf4,0x4e30ce92,0xad074931,0x91010084,0xf10004c6,0x54ffece1,0xad4004e0,0xad400d02",
++        ".inst 0xad401524,0xad411d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33",
++        ".inst 0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33",
++        ".inst 0xad004d52,0x8b0b014a,0xad421524,0xad431d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73",
++        ".inst 0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73",
++        ".inst 0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0xad441524,0xad451d26,0x4ec53890,0x4ec738d1",
++        ".inst 0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1",
++        ".inst 0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0xad461524,0xad471d26",
++        ".inst 0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a",
++        ".inst 0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x6d412fea",
++        ".inst 0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_first_1(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f7,0x4f00e411,0xad004531,0xad014531,0x9100004d,0x3cc10433",
++        ".inst 0x3dc01810,0x4f10a675,0x0f10a673,0x4e21da73,0x4e180674,0x4e080673,0x6e30de71,0x6e30de92",
++        ".inst 0xad0051b3,0xad0249b1,0x4f3ce6b5,0x4e1806b6,0x4e0806b5,0x6e30deb1,0x6e30ded2,0xad0159b5",
++        ".inst 0xad0349b1,0x91020042,0x3dc000a0,0x3dc000a1,0x3dc004a2,0x3dc004a3,0x910080a5,0x4f00e404",
++        ".inst 0x4f00e405,0x4f00e406,0x4f00e407,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b,0x4f00e40c",
++        ".inst 0x4f00e40d,0x4f00e40e,0x4f00e40f,0xd280008c,0x3cc10470,0x3cc10431,0x4e371e32,0xac814851",
++        ".inst 0x4e92a600,0x4e91a602,0x3cc10431,0x4e371e32,0xac814851,0x4e92a601,0x4e91a603,0x3cc10470",
++        ".inst 0x3cc10431,0x4e371e32,0xac814851,0x4e92a604,0x4e91a606,0x3cc10431,0x4e371e32,0xac814851",
++        ".inst 0x4e92a605,0x4e91a607,0x3cc10470,0x3cc10431,0x4e371e32,0xac814851,0x4e92a608,0x4e91a60a",
++        ".inst 0x3cc10431,0x4e371e32,0xac814851,0x4e92a609,0x4e91a60b,0x3cc10470,0x3cc10431,0x4e371e32",
++        ".inst 0xac814851,0x4e92a60c,0x4e91a60e,0x3cc10431,0x4e371e32,0xac814851,0x4e92a60d,0x4e91a60f",
++        ".inst 0xf100058c,0x54fffa61,0x4ea88400,0x4ea98421,0x4eaa8442,0x4eab8463,0x4eac8484,0x4ead84a5",
++        ".inst 0x4eae84c6,0x4eaf84e7,0x4ea48400,0x4ea58421,0x4ea68442,0x4ea78463,0x3dc00084,0x6ea08442",
++        ".inst 0x6ea18463,0xad4221a7,0xad401925,0x4e33cc07,0x4e24cce5,0x4e34cc28,0x4e24cd06,0xad001925",
++        ".inst 0xad4321a7,0xad411925,0x4e35cc47,0x4e24cce5,0x4e36cc68,0x4e24cd06,0xad011925,0x91004084",
++        ".inst 0xf10004c6,0x54fff1a1,0xad4004e0,0xad400d02,0xad401524,0xad411d26,0x4ec53890,0x4ec738d1",
++        ".inst 0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1",
++        ".inst 0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x6d412fea,0x6d4237ec,0x6d433fee",
++        ".inst 0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_first_2(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f8,0x4f00e412,0xad004932,0xad014932,0xad024932,0xad034932",
++        ".inst 0x9100004d,0x3cc10434,0x3dc01810,0x4f10a696,0x0f10a694,0x4e21da94,0x4e180695,0x4e080694",
++        ".inst 0x6e30de92,0x6e30deb3,0xad0055b4,0xad024db2,0x4f3ce6d6,0x4e1806d7,0x4e0806d6,0x6e30ded2",
++        ".inst 0x6e30def3,0xad015db6,0xad034db2,0x91020042,0x3dc000a0,0x3dc000a1,0x3dc004a2,0x3dc004a3",
++        ".inst 0x3dc008a4,0x3dc008a5,0x3dc00ca6,0x3dc00ca7,0x910100a5,0x4f00e408,0x4f00e409,0x4f00e40a",
++        ".inst 0x4f00e40b,0x4f00e40c,0x4f00e40d,0x4f00e40e,0x4f00e40f,0xd280010c,0xacc14470,0x3cc10432",
++        ".inst 0x4e381e53,0xac814c52,0x4e93a600,0x4e92a602,0x4e93a624,0x4e92a626,0x3cc10432,0x4e381e53",
++        ".inst 0xac814c52,0x4e93a601,0x4e92a603,0x4e93a625,0x4e92a627,0xacc14470,0x3cc10432,0x4e381e53",
++        ".inst 0xac814c52,0x4e93a608,0x4e92a60a,0x4e93a62c,0x4e92a62e,0x3cc10432,0x4e381e53,0xac814c52",
++        ".inst 0x4e93a609,0x4e92a60b,0x4e93a62d,0x4e92a62f,0xf100058c,0x54fffc21,0x4ea88400,0x4ea98421",
++        ".inst 0x4eaa8442,0x4eab8463,0x4eac8484,0x4ead84a5,0x4eae84c6,0x4eaf84e7,0x3dc00088,0x6ea08442",
++        ".inst 0x6ea18463,0xad4231ab,0xad402929,0x4e34cc0b,0x4e28cd69,0x4e35cc2c,0x4e28cd8a,0xad002929",
++        ".inst 0xad4331ab,0xad412929,0x4e36cc4b,0x4e28cd69,0x4e37cc6c,0x4e28cd8a,0xad012929,0x3dc00488",
++        ".inst 0x6ea484c6,0x6ea584e7,0xad4231ab,0xad422929,0x4e34cc8b,0x4e28cd69,0x4e35ccac,0x4e28cd8a",
++        ".inst 0xad022929,0xad4331ab,0xad432929,0x4e36cccb,0x4e28cd69,0x4e37ccec,0x4e28cd8a,0xad032929",
++        ".inst 0x91008084,0xf10004c6,0x54fff1c1,0xad4004e0,0xad400d02,0xad401524,0xad411d26,0x4ec53890",
++        ".inst 0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890",
++        ".inst 0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0xad421524",
++        ".inst 0xad431d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52",
++        ".inst 0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52",
++        ".inst 0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_first_3(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5f5,0x4f00e40f,0xad003d2f,0xad013d2f,0xad023d2f,0xad033d2f",
++        ".inst 0xad043d2f,0xad053d2f,0x9100004d,0x3cc10431,0x3dc0180c,0x4f10a633,0x0f10a631,0x4e21da31",
++        ".inst 0x4e180632,0x4e080631,0x6e2cde2f,0x6e2cde50,0xad0049b1,0xad0241af,0x4f3ce673,0x4e180674",
++        ".inst 0x4e080673,0x6e2cde6f,0x6e2cde90,0xad0151b3,0xad0341af,0x91020042,0x3dc000a0,0x3dc000a1",
++        ".inst 0x3dc004a2,0x3dc004a3,0x3dc008a4,0x3dc008a5,0x3dc00ca6,0x3dc00ca7,0x3dc010a8,0x3dc010a9",
++        ".inst 0x3dc014aa,0x3dc014ab,0x910180a5,0xd280010c,0xacc1346c,0x3cc1046e,0x3cc1042f,0x4e351df0",
++        ".inst 0xac81404f,0x4e90a580,0x4e8fa582,0x4e90a5a4,0x4e8fa5a6,0x4e90a5c8,0x4e8fa5ca,0x3cc1042f",
++        ".inst 0x4e351df0,0xac81404f,0x4e90a581,0x4e8fa583,0x4e90a5a5,0x4e8fa5a7,0x4e90a5c9,0x4e8fa5cb",
++        ".inst 0xacc1346c,0x3cc1046e,0x3cc1042f,0x4e351df0,0xac81404f,0x4e90a580,0x4e8fa582,0x4e90a5a4",
++        ".inst 0x4e8fa5a6,0x4e90a5c8,0x4e8fa5ca,0x3cc1042f,0x4e351df0,0xac81404f,0x4e90a581,0x4e8fa583",
++        ".inst 0x4e90a5a5,0x4e8fa5a7,0x4e90a5c9,0x4e8fa5cb,0xf100058c,0x54fffae1,0x3dc0008c,0x6ea08442",
++        ".inst 0x6ea18463,0xad4241af,0xad40392d,0x4e31cc0f,0x4e2ccded,0x4e32cc30,0x4e2cce0e,0xad00392d",
++        ".inst 0xad4341af,0xad41392d,0x4e33cc4f,0x4e2ccded,0x4e34cc70,0x4e2cce0e,0xad01392d,0x3dc0048c",
++        ".inst 0x6ea484c6,0x6ea584e7,0xad4241af,0xad42392d,0x4e31cc8f,0x4e2ccded,0x4e32ccb0,0x4e2cce0e",
++        ".inst 0xad02392d,0xad4341af,0xad43392d,0x4e33cccf,0x4e2ccded,0x4e34ccf0,0x4e2cce0e,0xad03392d",
++        ".inst 0x3dc0088c,0x6ea8854a,0x6ea9856b,0xad4241af,0xad44392d,0x4e31cd0f,0x4e2ccded,0x4e32cd30",
++        ".inst 0x4e2cce0e,0xad04392d,0xad4341af,0xad45392d,0x4e33cd4f,0x4e2ccded,0x4e34cd70,0x4e2cce0e",
++        ".inst 0xad05392d,0x9100c084,0xf10004c6,0x54ffefe1,0xad4004e0,0xad400d02,0xad401524,0xad411d26",
++        ".inst 0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a",
++        ".inst 0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a",
++        ".inst 0xad421524,0xad431d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33",
++        ".inst 0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33",
++        ".inst 0xad004d52,0x8b0b014a,0xad441524,0xad451d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73",
++        ".inst 0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73",
++        ".inst 0x4e20ce12,0x4e21ce33,0xad004d52,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_first_4(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e5fa,0x4f00e414,0xad005134,0xad015134,0xad025134,0xad035134",
++        ".inst 0xad045134,0xad055134,0xad065134,0xad075134,0x9100004d,0x3cc10436,0x3dc01810,0x4f10a6d8",
++        ".inst 0x0f10a6d6,0x4e21dad6,0x4e1806d7,0x4e0806d6,0x6e30ded4,0x6e30def5,0xad005db6,0xad0255b4",
++        ".inst 0x4f3ce718,0x4e180719,0x4e080718,0x6e30df14,0x6e30df35,0xad0165b8,0xad0355b4,0x91020042",
++        ".inst 0x3dc000a0,0x3dc000a1,0x3dc004a2,0x3dc004a3,0x3dc008a4,0x3dc008a5,0x3dc00ca6,0x3dc00ca7",
++        ".inst 0x3dc010a8,0x3dc010a9,0x3dc014aa,0x3dc014ab,0x3dc018ac,0x3dc018ad,0x3dc01cae,0x3dc01caf",
++        ".inst 0x910200a5,0xd280010c,0xacc14470,0xacc14c72,0x3cc10434,0x4e3a1e95,0xac815454,0x4e95a600",
++        ".inst 0x4e94a602,0x4e95a624,0x4e94a626,0x4e95a648,0x4e94a64a,0x4e95a66c,0x4e94a66e,0x3cc10434",
++        ".inst 0x4e3a1e95,0xac815454,0x4e95a601,0x4e94a603,0x4e95a625,0x4e94a627,0x4e95a649,0x4e94a64b",
++        ".inst 0x4e95a66d,0x4e94a66f,0xacc14470,0xacc14c72,0x3cc10434,0x4e3a1e95,0xac815454,0x4e95a600",
++        ".inst 0x4e94a602,0x4e95a624,0x4e94a626,0x4e95a648,0x4e94a64a,0x4e95a66c,0x4e94a66e,0x3cc10434",
++        ".inst 0x4e3a1e95,0xac815454,0x4e95a601,0x4e94a603,0x4e95a625,0x4e94a627,0x4e95a649,0x4e94a64b",
++        ".inst 0x4e95a66d,0x4e94a66f,0xf100058c,0x54fff9e1,0x3dc00090,0x6ea08442,0x6ea18463,0xad4251b3",
++        ".inst 0xad404931,0x4e36cc13,0x4e30ce71,0x4e37cc34,0x4e30ce92,0xad004931,0xad4351b3,0xad414931",
++        ".inst 0x4e38cc53,0x4e30ce71,0x4e39cc74,0x4e30ce92,0xad014931,0x3dc00490,0x6ea484c6,0x6ea584e7",
++        ".inst 0xad4251b3,0xad424931,0x4e36cc93,0x4e30ce71,0x4e37ccb4,0x4e30ce92,0xad024931,0xad4351b3",
++        ".inst 0xad434931,0x4e38ccd3,0x4e30ce71,0x4e39ccf4,0x4e30ce92,0xad034931,0x3dc00890,0x6ea8854a",
++        ".inst 0x6ea9856b,0xad4251b3,0xad444931,0x4e36cd13,0x4e30ce71,0x4e37cd34,0x4e30ce92,0xad044931",
++        ".inst 0xad4351b3,0xad454931,0x4e38cd53,0x4e30ce71,0x4e39cd74,0x4e30ce92,0xad054931,0x3dc00c90",
++        ".inst 0x6eac85ce,0x6ead85ef,0xad4251b3,0xad464931,0x4e36cd93,0x4e30ce71,0x4e37cdb4,0x4e30ce92",
++        ".inst 0xad064931,0xad4351b3,0xad474931,0x4e38cdd3,0x4e30ce71,0x4e39cdf4,0x4e30ce92,0xad074931",
++        ".inst 0x91010084,0xf10004c6,0x54ffec41,0xad4004e0,0xad400d02,0xad401524,0xad411d26,0x4ec53890",
++        ".inst 0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890",
++        ".inst 0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0xad421524",
++        ".inst 0xad431d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52",
++        ".inst 0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52",
++        ".inst 0x8b0b014a,0xad441524,0xad451d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12",
++        ".inst 0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12",
++        ".inst 0x4e21ce33,0xad004d52,0x8b0b014a,0xad461524,0xad471d26,0x4ec53890,0x4ec738d1,0x4ea21c52",
++        ".inst 0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52",
++        ".inst 0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8",
++        ".inst 0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_rest_1(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e411,0xad004531,0xad014531,0x9100004d,0xad405053,0xad415855",
++        ".inst 0x91020042,0x3dc000a0,0x3dc000a1,0x3dc004a2,0x3dc004a3,0x910080a5,0x4f00e404,0x4f00e405",
++        ".inst 0x4f00e406,0x4f00e407,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b,0x4f00e40c,0x4f00e40d",
++        ".inst 0x4f00e40e,0x4f00e40f,0xd280008c,0x3cc10470,0xacc14851,0x4e92a600,0x4e91a602,0xacc14851",
++        ".inst 0x4e92a601,0x4e91a603,0x3cc10470,0xacc14851,0x4e92a604,0x4e91a606,0xacc14851,0x4e92a605",
++        ".inst 0x4e91a607,0x3cc10470,0xacc14851,0x4e92a608,0x4e91a60a,0xacc14851,0x4e92a609,0x4e91a60b",
++        ".inst 0x3cc10470,0xacc14851,0x4e92a60c,0x4e91a60e,0xacc14851,0x4e92a60d,0x4e91a60f,0xf100058c",
++        ".inst 0x54fffc61,0x4ea88400,0x4ea98421,0x4eaa8442,0x4eab8463,0x4eac8484,0x4ead84a5,0x4eae84c6",
++        ".inst 0x4eaf84e7,0x4ea48400,0x4ea58421,0x4ea68442,0x4ea78463,0x3dc00084,0x6ea08442,0x6ea18463",
++        ".inst 0xad4221a7,0xad401925,0x4e33cc07,0x4e24cce5,0x4e34cc28,0x4e24cd06,0xad001925,0xad4321a7",
++        ".inst 0xad411925,0x4e35cc47,0x4e24cce5,0x4e36cc68,0x4e24cd06,0xad011925,0x91004084,0xf10004c6",
++        ".inst 0x54fff5a1,0xad4004e0,0xad400d02,0xad401524,0xad411d26,0x4ec53890,0x4ec738d1,0x4ea21c52",
++        ".inst 0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52",
++        ".inst 0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8",
++        ".inst 0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_rest_2(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e412,0xad004932,0xad014932,0xad024932,0xad034932,0x9100004d",
++        ".inst 0xad405454,0xad415c56,0x91020042,0x3dc000a0,0x3dc000a1,0x3dc004a2,0x3dc004a3,0x3dc008a4",
++        ".inst 0x3dc008a5,0x3dc00ca6,0x3dc00ca7,0x910100a5,0x4f00e408,0x4f00e409,0x4f00e40a,0x4f00e40b",
++        ".inst 0x4f00e40c,0x4f00e40d,0x4f00e40e,0x4f00e40f,0xd280010c,0xacc14470,0xacc14c52,0x4e93a600",
++        ".inst 0x4e92a602,0x4e93a624,0x4e92a626,0xacc14c52,0x4e93a601,0x4e92a603,0x4e93a625,0x4e92a627",
++        ".inst 0xacc14470,0xacc14c52,0x4e93a608,0x4e92a60a,0x4e93a62c,0x4e92a62e,0xacc14c52,0x4e93a609",
++        ".inst 0x4e92a60b,0x4e93a62d,0x4e92a62f,0xf100058c,0x54fffd21,0x4ea88400,0x4ea98421,0x4eaa8442",
++        ".inst 0x4eab8463,0x4eac8484,0x4ead84a5,0x4eae84c6,0x4eaf84e7,0x3dc00088,0x6ea08442,0x6ea18463",
++        ".inst 0xad4231ab,0xad402929,0x4e34cc0b,0x4e28cd69,0x4e35cc2c,0x4e28cd8a,0xad002929,0xad4331ab",
++        ".inst 0xad412929,0x4e36cc4b,0x4e28cd69,0x4e37cc6c,0x4e28cd8a,0xad012929,0x3dc00488,0x6ea484c6",
++        ".inst 0x6ea584e7,0xad4231ab,0xad422929,0x4e34cc8b,0x4e28cd69,0x4e35ccac,0x4e28cd8a,0xad022929",
++        ".inst 0xad4331ab,0xad432929,0x4e36cccb,0x4e28cd69,0x4e37ccec,0x4e28cd8a,0xad032929,0x91008084",
++        ".inst 0xf10004c6,0x54fff4c1,0xad4004e0,0xad400d02,0xad401524,0xad411d26,0x4ec53890,0x4ec738d1",
++        ".inst 0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1",
++        ".inst 0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0xad421524,0xad431d26",
++        ".inst 0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a",
++        ".inst 0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x6d412fea",
++        ".inst 0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_rest_3(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e40f,0xad003d2f,0xad013d2f,0xad023d2f,0xad033d2f,0xad043d2f",
++        ".inst 0xad053d2f,0x9100004d,0xad404851,0xad415053,0x91020042,0x3dc000a0,0x3dc000a1,0x3dc004a2",
++        ".inst 0x3dc004a3,0x3dc008a4,0x3dc008a5,0x3dc00ca6,0x3dc00ca7,0x3dc010a8,0x3dc010a9,0x3dc014aa",
++        ".inst 0x3dc014ab,0x910180a5,0xd280010c,0xacc1346c,0x3cc1046e,0xacc1404f,0x4e90a580,0x4e8fa582",
++        ".inst 0x4e90a5a4,0x4e8fa5a6,0x4e90a5c8,0x4e8fa5ca,0xacc1404f,0x4e90a581,0x4e8fa583,0x4e90a5a5",
++        ".inst 0x4e8fa5a7,0x4e90a5c9,0x4e8fa5cb,0xacc1346c,0x3cc1046e,0xacc1404f,0x4e90a580,0x4e8fa582",
++        ".inst 0x4e90a5a4,0x4e8fa5a6,0x4e90a5c8,0x4e8fa5ca,0xacc1404f,0x4e90a581,0x4e8fa583,0x4e90a5a5",
++        ".inst 0x4e8fa5a7,0x4e90a5c9,0x4e8fa5cb,0xf100058c,0x54fffbe1,0x3dc0008c,0x6ea08442,0x6ea18463",
++        ".inst 0xad4241af,0xad40392d,0x4e31cc0f,0x4e2ccded,0x4e32cc30,0x4e2cce0e,0xad00392d,0xad4341af",
++        ".inst 0xad41392d,0x4e33cc4f,0x4e2ccded,0x4e34cc70,0x4e2cce0e,0xad01392d,0x3dc0048c,0x6ea484c6",
++        ".inst 0x6ea584e7,0xad4241af,0xad42392d,0x4e31cc8f,0x4e2ccded,0x4e32ccb0,0x4e2cce0e,0xad02392d",
++        ".inst 0xad4341af,0xad43392d,0x4e33cccf,0x4e2ccded,0x4e34ccf0,0x4e2cce0e,0xad03392d,0x3dc0088c",
++        ".inst 0x6ea8854a,0x6ea9856b,0xad4241af,0xad44392d,0x4e31cd0f,0x4e2ccded,0x4e32cd30,0x4e2cce0e",
++        ".inst 0xad04392d,0xad4341af,0xad45392d,0x4e33cd4f,0x4e2ccded,0x4e34cd70,0x4e2cce0e,0xad05392d",
++        ".inst 0x9100c084,0xf10004c6,0x54fff2e1,0xad4004e0,0xad400d02,0xad401524,0xad411d26,0x4ec53890",
++        ".inst 0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890",
++        ".inst 0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0xad421524",
++        ".inst 0xad431d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52",
++        ".inst 0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52",
++        ".inst 0x8b0b014a,0xad441524,0xad451d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12",
++        ".inst 0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12",
++        ".inst 0x4e21ce33,0xad004d52,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn matrix_rest_4(_: *const Args) {
++    naked_asm!(
++        ".inst 0x6dbc27e8,0x6d012fea,0x6d0237ec,0x6d033fee,0xa9400801,0xa9411003,0xa9421805,0xa9432007",
++        ".inst 0xa9442809,0xf940280b,0x4f00e414,0xad005134,0xad015134,0xad025134,0xad035134,0xad045134",
++        ".inst 0xad055134,0xad065134,0xad075134,0x9100004d,0xad405c56,0xad416458,0x91020042,0x3dc000a0",
++        ".inst 0x3dc000a1,0x3dc004a2,0x3dc004a3,0x3dc008a4,0x3dc008a5,0x3dc00ca6,0x3dc00ca7,0x3dc010a8",
++        ".inst 0x3dc010a9,0x3dc014aa,0x3dc014ab,0x3dc018ac,0x3dc018ad,0x3dc01cae,0x3dc01caf,0x910200a5",
++        ".inst 0xd280010c,0xacc14470,0xacc14c72,0xacc15454,0x4e95a600,0x4e94a602,0x4e95a624,0x4e94a626",
++        ".inst 0x4e95a648,0x4e94a64a,0x4e95a66c,0x4e94a66e,0xacc15454,0x4e95a601,0x4e94a603,0x4e95a625",
++        ".inst 0x4e94a627,0x4e95a649,0x4e94a64b,0x4e95a66d,0x4e94a66f,0xacc14470,0xacc14c72,0xacc15454",
++        ".inst 0x4e95a600,0x4e94a602,0x4e95a624,0x4e94a626,0x4e95a648,0x4e94a64a,0x4e95a66c,0x4e94a66e",
++        ".inst 0xacc15454,0x4e95a601,0x4e94a603,0x4e95a625,0x4e94a627,0x4e95a649,0x4e94a64b,0x4e95a66d",
++        ".inst 0x4e94a66f,0xf100058c,0x54fffae1,0x3dc00090,0x6ea08442,0x6ea18463,0xad4251b3,0xad404931",
++        ".inst 0x4e36cc13,0x4e30ce71,0x4e37cc34,0x4e30ce92,0xad004931,0xad4351b3,0xad414931,0x4e38cc53",
++        ".inst 0x4e30ce71,0x4e39cc74,0x4e30ce92,0xad014931,0x3dc00490,0x6ea484c6,0x6ea584e7,0xad4251b3",
++        ".inst 0xad424931,0x4e36cc93,0x4e30ce71,0x4e37ccb4,0x4e30ce92,0xad024931,0xad4351b3,0xad434931",
++        ".inst 0x4e38ccd3,0x4e30ce71,0x4e39ccf4,0x4e30ce92,0xad034931,0x3dc00890,0x6ea8854a,0x6ea9856b",
++        ".inst 0xad4251b3,0xad444931,0x4e36cd13,0x4e30ce71,0x4e37cd34,0x4e30ce92,0xad044931,0xad4351b3",
++        ".inst 0xad454931,0x4e38cd53,0x4e30ce71,0x4e39cd74,0x4e30ce92,0xad054931,0x3dc00c90,0x6eac85ce",
++        ".inst 0x6ead85ef,0xad4251b3,0xad464931,0x4e36cd93,0x4e30ce71,0x4e37cdb4,0x4e30ce92,0xad064931",
++        ".inst 0xad4351b3,0xad474931,0x4e38cdd3,0x4e30ce71,0x4e39cdf4,0x4e30ce92,0xad074931,0x91010084",
++        ".inst 0xf10004c6,0x54ffef41,0xad4004e0,0xad400d02,0xad401524,0xad411d26,0x4ec53890,0x4ec738d1",
++        ".inst 0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1",
++        ".inst 0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0xad421524,0xad431d26",
++        ".inst 0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a",
++        ".inst 0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a",
++        ".inst 0xad441524,0xad451d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33",
++        ".inst 0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73,0x4e20ce12,0x4e21ce33",
++        ".inst 0xad004d52,0x8b0b014a,0xad461524,0xad471d26,0x4ec53890,0x4ec738d1,0x4ea21c52,0x4ea31c73",
++        ".inst 0x4e20ce12,0x4e21ce33,0xad004d52,0x8b0b014a,0x4ec57890,0x4ec778d1,0x4ea21c52,0x4ea31c73",
++        ".inst 0x4e20ce12,0x4e21ce33,0xad004d52,0x6d412fea,0x6d4237ec,0x6d433fee,0x6cc427e8,0xd65f03c0",
++    )
++}
+diff --git a/src/kernels/neon/tests.rs b/src/kernels/neon/tests.rs
+index 167781e..918f3eb 100644
+--- a/src/kernels/neon/tests.rs
++++ b/src/kernels/neon/tests.rs
+@@ -134,6 +134,8 @@ fn neon_matmul_in_every_variant() {
+     ];
+     for _ in 0..200 {
+         shapes.push((1 + random.below(40), 1 + random.below(420), random.below(30)));
++        // The machine code takes whole blocks only.
++        shapes.push((1 + random.below(40), 128 * (1 + random.below(5)), random.below(30)));
+     }
+     for (case, &(rows, cols, n)) in shapes.iter().enumerate() {
+         for format in [Format::Q8, Format::Q4] {
+@@ -178,7 +180,7 @@ fn choices(step: usize) -> Vec<Choice> {
+     for kind in [Kind::Plain, Kind::Dot, Kind::Matrix] {
+         if kind.supported() && kind.step() == step {
+             for tile in 1..=TILE {
+-                all.push(Choice { kind, tile });
++                all.extend([false, true].map(|code| Choice { kind, tile, code }));
+             }
+         }
+     }
+@@ -607,9 +609,14 @@ fn neon_speed() {
+         let x = random.values(n * cols);
+         let mut y = vec![0.; n * rows];
+         let bias = vec![0.5; rows];
+-        let Choice { kind, tile } = choice;
++        let Choice { kind, tile, code } = choice;
+         let label = format!(
+-            "{cols}->{rows} x{n} {format:?}/{group} {kind:?} tile {tile}{}",
++            "{cols}->{rows} x{n} {format:?}/{group} {kind:?} tile {tile}{}{}",
++            if code && code::fits(shape, n, choice) {
++                " code"
++            } else {
++                ""
++            },
+             if copies > 1 { " from memory" } else { "" },
+         );
+         let limit = if kind == Kind::Matrix { 2. * int8 } else { int8 };
+@@ -621,6 +628,25 @@ fn neon_speed() {
+             }
+         });
+     };
++    if std::env::var("NEON_ONLY_CODE").is_ok() {
++        println!("-- 4 bits, Rust and machine code in turns");
++        for step in [4, 8] {
++            let best = Choice::best(step, Format::Q4);
++            if !best.kind.supported() {
++                continue;
++            }
++            for (cols, rows) in [(768, 4608), (2304, 768)] {
++                for n in [1, 2, 3, 4, 5, 6, 8, 12, 16, 20, 24, 125, 317] {
++                    for code in [false, true, false, true] {
++                        // The model has 32 layers' worth of these, far more than a cache holds.
++                        let copies = if n <= 24 { 40 } else { 1 };
++                        integer(rows, cols, n, Format::Q4, X_BLOCK, Choice { code, ..best }, copies);
++                    }
++                }
++            }
++        }
++        return;
++    }
+     let both = [Format::Q8, Format::Q4];
+     // NEON_STEP=8 times only the matrix product.
+     let only: Option<usize> = std::env::var("NEON_STEP").ok().and_then(|s| s.parse().ok());

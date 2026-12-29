@@ -1,0 +1,1469 @@
+diff --git a/README.md b/README.md
+index 3bfd9dc..2fb0c55 100644
+--- a/README.md
++++ b/README.md
+@@ -54,6 +54,8 @@ Useful options:
+ | `--language en` | one of `ar de el en es fr it ja ko nl pl pt vi zh`, or `auto` |
+ | `--clean` | leaves out hesitations and repetitions |
+ | `--threads 4` | faster, at the price of more processor time in total |
++| `--small` | for computers with little memory: weights that have done their part of a recording are given back to the system |
++| `--together 1` | long recordings: less memory, more processor time |
+ | `--json`, `--profile` | details per recording, processor time per part |
+ | `--live` | plays recordings as live calls. Without recordings it serves calls over standard input and output, see [src/serve.rs](src/serve.rs) |
+ 
+diff --git a/src/decoder.rs b/src/decoder.rs
+index fdf54ad..b3b0df0 100644
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -6,10 +6,10 @@ use crate::kernels::{self, Bytes, Packed};
+ use crate::weights::Source;
+ use crate::worker::{Part, Worker, blocks, room, share};
+ 
+-/// Encoder frames that go through the matrices together.
+-const BLOCK: usize = 32;
++/// Encoder frames that go through the matrices together: whole parts for [`kernels::attention_pack_part`].
++const BLOCK: usize = 2 * kernels::PACK_FRAMES;
+ /// The cache of past tokens grows by this many.
+-const GROWTH: usize = 64;
++const GROWTH: usize = 32;
+ /// The last layers show best which sound a token stands for.
+ const LOOKING: usize = 2;
+ 
+@@ -83,19 +83,19 @@ impl Cache {
+             return;
+         }
+         let (old, new) = (self.capacity, tokens.next_multiple_of(GROWTH));
+-        let heads = size.layers * size.kv_heads;
+-        let mut keys = vec![0.; heads * size.head * new];
+-        for (to, from) in keys.chunks_exact_mut(new).zip(self.keys.chunks_exact(old.max(1))) {
+-            to[..self.length].copy_from_slice(&from[..self.length]);
+-        }
+-        let mut values = vec![0.; heads * size.head * new];
+-        for (to, from) in values
+-            .chunks_exact_mut(new * size.head)
+-            .zip(self.values.chunks_exact((old * size.head).max(1)))
+-        {
+-            to[..self.length * size.head].copy_from_slice(&from[..self.length * size.head]);
+-        }
+-        (self.keys, self.values, self.capacity) = (keys, values, new);
++        let (length, all) = (self.length, size.layers * size.kv_heads * size.head * new);
++        // Rows of `from` values become rows of `to`. The first `used` of them count.
++        let grow = |rows: &mut Vec<f32>, from: usize, to: usize, used: usize| {
++            let mut wide = vec![0.; all];
++            for (to, from) in wide.chunks_exact_mut(to).zip(rows.chunks_exact(from.max(1))) {
++                to[..used].copy_from_slice(&from[..used]);
++            }
++            *rows = wide;
++        };
++        // One after the other, so that only one of them is there twice for a moment.
++        grow(&mut self.keys, old, new, length);
++        grow(&mut self.values, old * size.head, new * size.head, length * size.head);
++        self.capacity = new;
+     }
+ }
+ 
+@@ -149,20 +149,20 @@ impl Decoder {
+                     .iter()
+                     .zip(memory.chunks_exact_mut(self.size.heads * size))
+                 {
+-                    // Rows of keys and then values, for all heads.
+-                    let (both, k) = room(&mut worker.space, (2 * t + 1) * width).split_at_mut(2 * t * width);
++                    // Rows of keys and then values, for all heads. A block goes where it belongs before the next one is made.
++                    let (both, k) = room(&mut worker.space, (2 * BLOCK + 1) * width).split_at_mut(2 * BLOCK * width);
+                     for b in blocks(0..t, BLOCK) {
+                         let encoded = &encoded[b.start * from..b.end * from];
+-                        let both = &mut both[b.start * 2 * width..b.end * 2 * width];
++                        let both = &mut both[..b.len() * 2 * width];
+                         kernels::matmul(&layer.memory, encoded, b.len(), None, both, &mut worker.scratch);
+                         for both in both.chunks_exact_mut(2 * width) {
+                             kernels::rms_norm(&both[..width], layer.cross_k_norm.as_f32(), self.eps, k);
+                             both[..width].copy_from_slice(k);
+                         }
+-                    }
+-                    for (at, packed) in (0..width).step_by(head).zip(memory.chunks_exact_mut(size)) {
+-                        let (k, v) = (&both[at..], &both[width + at..]);
+-                        kernels::attention_pack(k, 2 * width, v, 2 * width, t, head, packed);
++                        for (at, packed) in (0..width).step_by(head).zip(memory.chunks_exact_mut(size)) {
++                            let (k, v) = (&both[at..], &both[width + at..]);
++                            kernels::attention_pack_part(k, 2 * width, v, 2 * width, b.clone(), t, head, packed);
++                        }
+                     }
+                 }
+                 worker.lap(Part::DecoderMemory);
+diff --git a/src/encoder.rs b/src/encoder.rs
+index f0f1ef1..057024b 100644
+--- a/src/encoder.rs
++++ b/src/encoder.rs
+@@ -28,6 +28,8 @@ pub struct Encoder {
+     subsampling: Subsampling,
+     layers: Vec<Layer>,
+     norm: Bytes,
++    /// Give the weights of every layer back to the system once it has run.
++    pub small: bool,
+ }
+ 
+ struct Layer {
+@@ -255,6 +257,7 @@ struct PastLayer {
+ }
+ 
+ /// One row per frame, with one scale for every head.
++#[derive(Default)]
+ struct Rows {
+     data: Vec<i8>,
+     scales: Vec<f32>,
+@@ -269,6 +272,9 @@ impl Rows {
+         let stay = held.min(Past::MOST - new);
+         self.data.copy_within((held - stay) * width..held * width, 0);
+         self.scales.copy_within((held - stay) * heads..held * heads, 0);
++        // All the room there will ever be, at once. Growing by doubling would end at half as much again.
++        self.data.reserve_exact(Past::MOST * width - self.data.len());
++        self.scales.reserve_exact(Past::MOST * heads - self.scales.len());
+         self.data.resize((stay + new) * width, 0);
+         self.scales.resize((stay + new) * heads, 0.);
+         let parts = x
+@@ -301,13 +307,9 @@ impl Past {
+     pub const MOST: usize = 125;
+ 
+     pub fn new(size: &Stack, layers: Range<usize>) -> Past {
+-        let rows = || Rows {
+-            data: Vec::new(),
+-            scales: Vec::new(),
+-        };
+         let layer = |_| PastLayer {
+-            keys: rows(),
+-            values: rows(),
++            keys: Rows::default(),
++            values: Rows::default(),
+             conv: vec![0.; REACH * size.width],
+         };
+         Past {
+@@ -342,6 +344,14 @@ impl Past {
+         }
+     }
+ 
++    /// Gives the memory of its rows back until there are final frames again: between two turns a call needs none.
++    pub fn release(&mut self) {
++        self.restart(0);
++        for layer in &mut self.layers {
++            (layer.keys, layer.values) = (Rows::default(), Rows::default());
++        }
++    }
++
+     /// Adds rows of keys and values of layer `i`. They count only once `frames` and `held` are moved on.
+     fn keep(&mut self, i: usize, k: &[f32], v: &[f32]) {
+         let layer = &mut self.layers[i - self.first_layer];
+@@ -360,11 +370,12 @@ impl Past {
+     }
+ }
+ 
+-/// What the encoder starts from.
+-pub enum Input<'a> {
+-    /// Rows of one value per band.
+-    Mel(&'a [f32]),
+-    /// That many frames which the layers before have already written to the start of the working space.
++/// What the encoder starts from. It is in the working space already.
++#[derive(Clone, Copy)]
++pub enum Input {
++    /// That many rows of features, at [`Encoder::features`].
++    Mel(usize),
++    /// That many frames which the layers before have written, at the start.
+     Ready(usize),
+ }
+ 
+@@ -381,13 +392,20 @@ impl Encoder {
+             subsampling: Subsampling::load(source, config)?,
+             layers: layers.collect::<Result<_>>()?,
+             norm: source.vector("enc.norm", size.width)?,
++            small: false,
+             size,
+         })
+     }
+ 
+-    /// Values that `run` works with for `t` frames.
+-    pub fn space(&self, t: usize) -> usize {
+-        5 * t * self.size.width
++    /// Values that `run` works with for `t` new frames, made from `count` rows of features if it starts from those.
++    pub fn space(&self, t: usize, count: usize) -> usize {
++        self.features(t) + (t * self.size.width).max(count * self.subsampling.bands)
++    }
++
++    /// Where in that space the features have to be. Once the first layer has begun nobody needs them, and their place is used
++    /// for something else.
++    pub fn features(&self, t: usize) -> usize {
++        4 * t * self.size.width
+     }
+ 
+     /// The number of layers that a live call runs while somebody speaks. The others need the whole turn.
+@@ -418,22 +436,24 @@ impl Encoder {
+         stop: &AtomicBool,
+     ) -> bool {
+         let width = self.size.width;
+-        // Position of the first new frame, and how many frames at the start of `mel` are only there for the subsampling.
++        // Position of the first new frame, and how many frames at the start of the features are only there for the subsampling.
+         let start = past.as_ref().map_or(0, |(p, _)| p.frames);
+         let skip = past.as_ref().map_or(0, |(p, _)| p.frames - p.first());
+-        let t = match input {
+-            Input::Mel(mel) => frames(mel.len() / self.subsampling.bands) - skip,
+-            Input::Ready(t) => t,
++        let (t, count) = match input {
++            Input::Mel(count) => (frames(count) - skip, count),
++            Input::Ready(t) => (t, 0),
+         };
+         rotary.reserve(start + t);
+         let rotary = &*rotary;
+         if let Some((past, keep)) = &mut past {
+             assert!(*keep <= t && past.first_layer == layers.start && past.layers.len() == layers.len());
+         }
+-        let mut parts = space[..self.space(t)].chunks_exact_mut((t * width).max(1));
+-        // `q` holds the queries and then the result of the attention. `g` holds the input of the depthwise convolution.
+-        let [x, q, k, v, g] = std::array::from_fn(|_| parts.next().unwrap_or_default());
++        let (space, rest) = space[..self.space(t, count)].split_at_mut(self.features(t));
++        let mut parts = space.chunks_exact_mut((t * width).max(1));
++        // `q` holds the queries and then the result of the attention.
++        let [x, q, k, v] = std::array::from_fn(|_| parts.next().unwrap_or_default());
+ 
++        let mel = &rest[..count * self.subsampling.bands];
+         share(
+             workers,
+             t,
+@@ -441,7 +461,7 @@ impl Encoder {
+             [&mut *x, &mut *q, &mut *k, &mut *v],
+             |worker, range, [x, q, k, v]| {
+                 for (b, [x, q, k, v]) in rows(range, width, [x, q, k, v]) {
+-                    if let Input::Mel(mel) = input {
++                    if let Input::Mel(_) = input {
+                         self.subsampling.run(mel, b.start + skip..b.end + skip, x, worker);
+                     }
+                     if share_least.is_none() {
+@@ -450,6 +470,11 @@ impl Encoder {
+                 }
+             },
+         );
++        // From here on that is the place for the input of the depthwise convolution.
++        let g = &mut rest[..t * width];
++        if self.small && count > 0 {
++            self.subsampling.release();
++        }
+         // Groups may reach across blocks, so all frames go through one step before any goes on.
+         let ask = |i: usize, x: &mut [f32], [q, k, v]: [&mut [f32]; 3], workers: &mut [Worker]| {
+             share(workers, t, width, [x, q, k, v], |worker, range, [x, q, k, v]| {
+@@ -529,6 +554,9 @@ impl Encoder {
+             if let Some((past, keep)) = &mut past {
+                 past.keep_conv(i, &g[..*keep * width]);
+             }
++            if self.small {
++                self.layers[i].release();
++            }
+         }
+         if let Some((past, keep)) = &mut past {
+             past.frames += *keep;
+@@ -684,6 +712,15 @@ impl Layer {
+             conv_out: source.linear_with_bias(&name("conv.out"), d, d)?,
+         })
+     }
++
++    /// Gives back the pages of all weights, which lie in the file in the order in which they are loaded above. Should another
++    /// file have another order, pages that are still needed go too and simply come back.
++    fn release(&self) {
++        let last = self.conv_out.bias.as_ref();
++        if let Some(all) = last.and_then(|last| self.ff1.norm.reach(last)) {
++            all.release();
++        }
++    }
+ }
+ 
+ /// Walks through `range` in blocks and hands out the matching rows of every buffer.
+@@ -752,6 +789,14 @@ impl Subsampling {
+         })
+     }
+ 
++    /// As [`Layer::release`].
++    fn release(&self) {
++        let last = self.out.bias.as_ref();
++        if let Some(all) = last.and_then(|last| self.conv.weight.bytes().reach(last)) {
++            all.release();
++        }
++    }
++
+     /// Encoder frames `range` of the features `mel`, into `out`.
+     fn run(&self, mel: &[f32], range: Range<usize>, out: &mut [f32], w: &mut Worker) {
+         let (bands, c) = (self.bands, self.channels);
+@@ -919,6 +964,14 @@ mod tests {
+         }
+     }
+ 
++    /// Working space for `t` new frames with these features in their place, and what to tell the encoder.
++    fn space_with(encoder: &Encoder, mel: &[f32], t: usize) -> (Vec<f32>, Input) {
++        let count = mel.len() / encoder.subsampling.bands;
++        let mut space = vec![f32::NAN; encoder.space(t, count)];
++        space[encoder.features(t)..][..mel.len()].copy_from_slice(mel);
++        (space, Input::Mel(count))
++    }
++
+     /// Runs `cuts`, pairs of (frames that are final afterwards, frames heard). Returns the final frames.
+     fn steps(encoder: &Encoder, mel: &[f32], cuts: &[(usize, usize)], threads: usize) -> Vec<f32> {
+         let (bands, never) = (16, AtomicBool::new(false));
+@@ -929,9 +982,9 @@ mod tests {
+             let keep = last - past.frames();
+             let end = (heard * 8 * bands).min(mel.len());
+             let part = &mel[past.first() * 8 * bands..end];
+-            let mut space = vec![f32::NAN; encoder.space(heard - past.frames())];
++            let (mut space, input) = space_with(encoder, part, heard - past.frames());
+             encoder.run(
+-                Input::Mel(part),
++                input,
+                 0..3,
+                 None,
+                 Some((&mut past, keep)),
+@@ -955,31 +1008,14 @@ mod tests {
+         // 90 frames, the last of them not complete.
+         let mel = Random::numbers("mel", (90 * 8 - 3) * 16);
+         let never = AtomicBool::new(false);
+-        let (mut rotary, mut space) = (Rotary::new(&encoder.size), vec![f32::NAN; encoder.space(90)]);
++        let mut rotary = Rotary::new(&encoder.size);
++        let (mut space, input) = space_with(&encoder, &mel, 90);
+         let mut workers = [Worker::default()];
+-        assert!(encoder.run(
+-            Input::Mel(&mel),
+-            0..3,
+-            None,
+-            None,
+-            &mut rotary,
+-            &mut space,
+-            &mut workers,
+-            &never
+-        ));
++        assert!(encoder.run(input, 0..3, None, None, &mut rotary, &mut space, &mut workers, &never));
+         let whole = space[..90 * 16].to_vec();
+         // Two parts of the layers, one after the other, are the same as all at once.
+-        space.fill(f32::NAN);
+-        assert!(encoder.run(
+-            Input::Mel(&mel),
+-            0..1,
+-            None,
+-            None,
+-            &mut rotary,
+-            &mut space,
+-            &mut workers,
+-            &never
+-        ));
++        let (mut space, input) = space_with(&encoder, &mel, 90);
++        assert!(encoder.run(input, 0..1, None, None, &mut rotary, &mut space, &mut workers, &never));
+         assert!(encoder.run(
+             Input::Ready(90),
+             1..3,
+@@ -1088,19 +1124,11 @@ mod tests {
+         let encoder = Encoder::load(&Random::new()).unwrap();
+         let mel = Random::numbers("mel", (90 * 8 - 3) * 16);
+         let run = |least: Option<f32>, threads: usize| {
+-            let (mut rotary, mut space) = (Rotary::new(&encoder.size), vec![f32::NAN; encoder.space(90)]);
++            let mut rotary = Rotary::new(&encoder.size);
++            let (mut space, input) = space_with(&encoder, &mel, 90);
+             let mut workers: Vec<Worker> = (0..threads).map(|_| Worker::default()).collect();
+             let never = AtomicBool::new(false);
+-            assert!(encoder.run(
+-                Input::Mel(&mel),
+-                0..3,
+-                least,
+-                None,
+-                &mut rotary,
+-                &mut space,
+-                &mut workers,
+-                &never
+-            ));
++            assert!(encoder.run(input, 0..3, least, None, &mut rotary, &mut space, &mut workers, &never));
+             space.truncate(90 * 16);
+             (space, workers[0].rows)
+         };
+diff --git a/src/kernels/avx2.rs b/src/kernels/avx2.rs
+index 6e2c23c..9fae984 100644
+--- a/src/kernels/avx2.rs
++++ b/src/kernels/avx2.rs
+@@ -79,8 +79,8 @@ pub(super) const TABLE: Backend = Backend {
+         }
+     },
+     attention_len,
+-    attention_pack: |k, k_stride, v, v_stride, t, head, packed| unsafe {
+-        attention_pack(k, k_stride, v, v_stride, t, head, packed)
++    attention_pack: |k, k_stride, v, v_stride, part, t, head, packed| unsafe {
++        attention_pack(k, k_stride, v, v_stride, part, t, head, packed)
+     },
+     attention: |packed, t, head, q, q_stride, n, seen, s| unsafe {
+         attention(packed, t, head, q, q_stride, n, seen, s)
+@@ -1522,15 +1522,23 @@ unsafe fn attention_pack(
+     k_stride: usize,
+     v: &[f32],
+     v_stride: usize,
++    part: Range<usize>,
+     t: usize,
+     head: usize,
+     packed: &mut [f32],
+ ) {
++    const { assert!(PACK_FRAMES.is_multiple_of(NR_F), "a part has whole panels") };
+     let (keys, values) = packed.split_at_mut(t.next_multiple_of(NR_F) * head);
+-    for (p, panel) in keys.chunks_exact_mut((NR_F * head).max(1)).enumerate() {
++    // Frames are counted from the start of the part, as k and v are.
++    let n = part.len();
++    let panels = keys
++        .chunks_exact_mut((NR_F * head).max(1))
++        .skip(part.start / NR_F)
++        .take(n.div_ceil(NR_F));
++    for (p, panel) in panels.enumerate() {
+         for half in 0..2 {
+             let first = p * NR_F + half * 8;
+-            let whole = if first + 8 <= t { head / 8 * 8 } else { 0 };
++            let whole = if first + 8 <= n { head / 8 * 8 } else { 0 };
+             for d in (0..whole).step_by(8) {
+                 let (from, to) = (&k[first * k_stride + d..], &mut panel[d * NR_F + half * 8..]);
+                 // SAFETY: frames first to first + 7 exist, with 8 more values each, and so do 8 rows of the panel.
+@@ -1539,7 +1547,7 @@ unsafe fn attention_pack(
+             for d in whole..head {
+                 for j in 0..8 {
+                     let frame = first + j;
+-                    panel[d * NR_F + half * 8 + j] = if frame < t { k[frame * k_stride + d] } else { 0.0 };
++                    panel[d * NR_F + half * 8 + j] = if frame < n { k[frame * k_stride + d] } else { 0.0 };
+                 }
+             }
+         }
+@@ -1547,7 +1555,7 @@ unsafe fn attention_pack(
+     for (p, panel) in values.chunks_exact_mut((NR_F * t).max(1)).enumerate() {
+         let from = p * NR_F;
+         let width = head.saturating_sub(from).min(NR_F);
+-        for (i, to) in panel.as_chunks_mut::<NR_F>().0.iter_mut().enumerate() {
++        for (i, to) in panel.as_chunks_mut::<NR_F>().0[part.clone()].iter_mut().enumerate() {
+             to[..width].copy_from_slice(&v[i * v_stride + from..][..width]);
+             to[width..].fill(0.0);
+         }
+diff --git a/src/kernels/bytes.rs b/src/kernels/bytes.rs
+index efe0697..70c4bf1 100644
+--- a/src/kernels/bytes.rs
++++ b/src/kernels/bytes.rs
+@@ -64,6 +64,30 @@ impl Bytes {
+         })
+     }
+ 
++    /// Everything from the first of these bytes to the last of `other`, or the other way round, if both are in one file.
++    pub fn reach(&self, other: &Bytes) -> Option<Bytes> {
++        match (&self.owner, &other.owner) {
++            (Owner::File(a), Owner::File(b)) if Arc::ptr_eq(a, b) => Some(Bytes {
++                owner: self.owner.clone(),
++                range: self.range.start.min(other.range.start)..self.range.end.max(other.range.end),
++            }),
++            _ => None,
++        }
++    }
++
++    /// Gives the pages of a mapped file back to the system. Whoever reads them next gets them again, from the system's cache or
++    /// from the file. This is only advice: a system that does not follow it keeps the pages. Memory of our own stays.
++    pub fn release(&self) {
++        #[cfg(unix)]
++        if let Owner::File(map) = &self.owner {
++            // SAFETY: the map is shared and read-only, and the file never changes (see `map`). So a page that comes back holds the
++            // same bytes, and nobody who holds a slice of it can tell.
++            let _ = unsafe {
++                map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, self.range.start, self.range.len())
++            };
++        }
++    }
++
+     pub fn len(&self) -> usize {
+         self.range.len()
+     }
+diff --git a/src/kernels/mod.rs b/src/kernels/mod.rs
+index 1a06c78..ca56ba1 100644
+--- a/src/kernels/mod.rs
++++ b/src/kernels/mod.rs
+@@ -42,11 +42,14 @@ pub mod neon;
+ mod tests;
+ 
+ use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
++use std::ops::Range;
+ use std::ptr::NonNull;
+ use std::sync::OnceLock;
+ 
+ /// Inputs that share one input scale.
+ pub const X_BLOCK: usize = 128;
++/// Keys and values can be prepared in parts of whole multiples of this many frames.
++pub const PACK_FRAMES: usize = 16;
+ /// Largest `|sw|` for each quantized format.
+ pub const Q4_SW_MAX: i32 = 16384;
+ pub const Q8_SW_MAX: i32 = 2048;
+@@ -193,8 +196,17 @@ pub struct Backend {
+     pub f32_to_f16: fn(from: &[f32], to: &mut [u16]),
+     pub f16_to_f32: fn(from: &[u16], to: &mut [f32]),
+     pub attention_len: fn(t: usize, head: usize) -> usize,
+-    pub attention_pack:
+-        fn(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]),
++    /// Frames `part` of `t`: a multiple of [`PACK_FRAMES`] is before them, and they are one too or go up to `t`.
++    pub attention_pack: fn(
++        k: &[f32],
++        k_stride: usize,
++        v: &[f32],
++        v_stride: usize,
++        part: Range<usize>,
++        t: usize,
++        head: usize,
++        packed: &mut [f32],
++    ),
+     pub attention: fn(&[f32], usize, usize, &mut [f32], usize, usize, Option<&mut [f32]>, &mut Scratch),
+ }
+ 
+@@ -454,6 +466,11 @@ impl Packed {
+         self.data.as_slice()
+     }
+ 
++    /// The same bytes with their owner.
++    pub fn bytes(&self) -> &Bytes {
++        &self.data
++    }
++
+     /// The real weights of one output, for a token embedding that shares its matrix with the output layer.
+     pub fn row(&self, row: usize, out: &mut [f32]) {
+         assert!(row < self.rows, "there is no row {row}");
+@@ -695,6 +712,22 @@ pub fn attention_pack(
+     best().attention_pack(k, k_stride, v, v_stride, t, head, packed);
+ }
+ 
++/// The same for frames `part` of `t` alone, so that nobody has to hold all of them at once. `k` and `v` start with the first
++/// frame of the part. It starts at a multiple of [`PACK_FRAMES`], and only the last part may end elsewhere.
++#[allow(clippy::too_many_arguments)]
++pub fn attention_pack_part(
++    k: &[f32],
++    k_stride: usize,
++    v: &[f32],
++    v_stride: usize,
++    part: Range<usize>,
++    t: usize,
++    head: usize,
++    packed: &mut [f32],
++) {
++    best().attention_pack_part(k, k_stride, v, v_stride, part, t, head, packed);
++}
++
+ /// q = softmax(q * k^T) * v for n rows, in place. A row does not depend on the other rows of the call.
+ /// `seen` (t values) gets the softmax weights of the last row added. No rows change nothing; with t = 0 the result is zero.
+ /// Backends agree within a few units in the last place of the softmax, not bit for bit.
+@@ -723,23 +756,46 @@ impl Backend {
+         t: usize,
+         head: usize,
+         packed: &mut [f32],
++    ) {
++        self.attention_pack_part(k, k_stride, v, v_stride, 0..t, t, head, packed);
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub fn attention_pack_part(
++        &self,
++        k: &[f32],
++        k_stride: usize,
++        v: &[f32],
++        v_stride: usize,
++        part: Range<usize>,
++        t: usize,
++        head: usize,
++        packed: &mut [f32],
+     ) {
+         assert_eq!(
+             packed.len(),
+             (self.attention_len)(t, head),
+             "packed is not attention_len long"
+         );
+-        if t > 0 {
++        assert!(
++            part.start <= part.end
++                && part.end <= t
++                && part.start.is_multiple_of(PACK_FRAMES)
++                && (part.end == t || part.end.is_multiple_of(PACK_FRAMES)),
++            "{part:?} is not a part of {t} frames"
++        );
++        let n = part.len();
++        if n > 0 {
+             assert!(
+-                k_stride >= head && k.len() >= (t - 1) * k_stride + head,
++                k_stride >= head && k.len() >= (n - 1) * k_stride + head,
+                 "k is too small"
+             );
+             assert!(
+-                v_stride >= head && v.len() >= (t - 1) * v_stride + head,
++                v_stride >= head && v.len() >= (n - 1) * v_stride + head,
+                 "v is too small"
+             );
+         }
+-        (self.attention_pack)(k, k_stride, v, v_stride, t, head, packed);
++        (self.attention_pack)(k, k_stride, v, v_stride, part, t, head, packed);
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+@@ -775,7 +831,7 @@ impl Backend {
+ 
+ /// Attention made of a backend's own product and softmax: turned keys, then the values.
+ pub(crate) mod portable {
+-    use super::{Backend, Scratch};
++    use super::{Backend, Range, Scratch};
+ 
+     const BLOCK: usize = 32;
+ 
+@@ -783,13 +839,23 @@ pub(crate) mod portable {
+         2 * t * head
+     }
+ 
+-    pub fn pack(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]) {
++    #[allow(clippy::too_many_arguments)]
++    pub fn pack(
++        k: &[f32],
++        k_stride: usize,
++        v: &[f32],
++        v_stride: usize,
++        part: Range<usize>,
++        t: usize,
++        head: usize,
++        packed: &mut [f32],
++    ) {
+         let (keys, values) = packed.split_at_mut(t * head);
+-        for i in 0..t {
++        for (i, frame) in part.enumerate() {
+             for (d, x) in k[i * k_stride..][..head].iter().enumerate() {
+-                keys[d * t + i] = *x;
++                keys[d * t + frame] = *x;
+             }
+-            values[i * head..][..head].copy_from_slice(&v[i * v_stride..][..head]);
++            values[frame * head..][..head].copy_from_slice(&v[i * v_stride..][..head]);
+         }
+     }
+ 
+diff --git a/src/kernels/neon.rs b/src/kernels/neon.rs
+index 8817c03..5d8ca2b 100644
+--- a/src/kernels/neon.rs
++++ b/src/kernels/neon.rs
+@@ -18,9 +18,10 @@
+ //! Everything inside a block of inputs is integer, as the module text asks, so results equal `scalar`'s.
+ #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+ 
+-use super::{Backend, Format, Packed, Quantized, Scratch, X_BLOCK, w_group};
++use super::{Backend, Format, PACK_FRAMES, Packed, Quantized, Scratch, X_BLOCK, w_group};
+ use std::arch::aarch64::*;
+ use std::arch::is_aarch64_feature_detected;
++use std::ops::Range;
+ use std::sync::OnceLock;
+ 
+ /// Outputs per panel.
+@@ -1150,11 +1151,20 @@ fn attention_len(t: usize, head: usize) -> usize {
+     attention_len_as(t, head, half_attention(head))
+ }
+ 
+-fn attention_pack(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]) {
++fn attention_pack(
++    k: &[f32],
++    k_stride: usize,
++    v: &[f32],
++    v_stride: usize,
++    part: Range<usize>,
++    t: usize,
++    head: usize,
++    packed: &mut [f32],
++) {
+     if half_attention(head) {
+-        pack_half(k, k_stride, v, v_stride, t, head, packed);
++        pack_half(k, k_stride, v, v_stride, part, t, head, packed);
+     } else {
+-        pack_full(k, k_stride, v, v_stride, t, head, packed);
++        pack_full(k, k_stride, v, v_stride, part, t, head, packed);
+     }
+ }
+ 
+@@ -1181,15 +1191,32 @@ fn attention_len_as(t: usize, head: usize, half: bool) -> usize {
+     }
+ }
+ 
+-fn pack_full(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]) {
++const _: () = assert!(PACK_FRAMES.is_multiple_of(WIDE), "a part has whole panels");
++
++fn pack_full(
++    k: &[f32],
++    k_stride: usize,
++    v: &[f32],
++    v_stride: usize,
++    part: Range<usize>,
++    t: usize,
++    head: usize,
++    packed: &mut [f32],
++) {
+     assert_eq!(packed.len(), attention_len_as(t, head, false));
+-    if t == 0 || head == 0 {
++    if part.is_empty() || head == 0 {
+         return;
+     }
+     let (keys, values) = packed.split_at_mut(t.next_multiple_of(PANEL) * head);
+-    for (p, panel) in keys.chunks_exact_mut(PANEL * head).enumerate() {
++    // Frames are counted from the start of the part, as k and v are.
++    let n = part.len();
++    let panels = keys
++        .chunks_exact_mut(PANEL * head)
++        .skip(part.start / PANEL)
++        .take(n.div_ceil(PANEL));
++    for (p, panel) in panels.enumerate() {
+         let row = |r: usize| {
+-            if p * PANEL + r < t {
++            if p * PANEL + r < n {
+                 Some(&k[(p * PANEL + r) * k_stride..][..head])
+             } else {
+                 None
+@@ -1231,9 +1258,9 @@ fn pack_full(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, h
+             }
+         }
+     }
+-    for i in 0..t {
++    for (i, frame) in part.enumerate() {
+         for (p, v) in v[i * v_stride..][..head].chunks(PANEL).enumerate() {
+-            let to = &mut values[(p * t + i) * PANEL..][..PANEL];
++            let to = &mut values[(p * t + frame) * PANEL..][..PANEL];
+             if let Ok(v) = <&[f32; PANEL]>::try_from(v) {
+                 to.copy_from_slice(v);
+             } else {
+@@ -1255,20 +1282,35 @@ fn halves_mut(packed: &mut [f32]) -> &mut [u16] {
+     unsafe { std::slice::from_raw_parts_mut(packed.as_mut_ptr().cast(), packed.len() * 2) }
+ }
+ 
+-fn pack_half(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, head: usize, packed: &mut [f32]) {
++fn pack_half(
++    k: &[f32],
++    k_stride: usize,
++    v: &[f32],
++    v_stride: usize,
++    part: Range<usize>,
++    t: usize,
++    head: usize,
++    packed: &mut [f32],
++) {
+     assert!(head.is_multiple_of(WIDE));
+     assert_eq!(packed.len(), attention_len_as(t, head, true));
+-    if t == 0 || head == 0 {
++    if part.is_empty() || head == 0 {
+         return;
+     }
+     let (keys, values) = halves_mut(packed).split_at_mut(t.next_multiple_of(WIDE) * head);
+-    for (p, panel) in keys.chunks_exact_mut(WIDE * head).enumerate() {
++    // Frames are counted from the start of the part, as k and v are.
++    let n = part.len();
++    let panels = keys
++        .chunks_exact_mut(WIDE * head)
++        .skip(part.start / WIDE)
++        .take(n.div_ceil(WIDE));
++    for (p, panel) in panels.enumerate() {
+         for (c, to) in panel.as_chunks_mut::<{ 8 * WIDE }>().0.iter_mut().enumerate() {
+             for h in 0..2 {
+                 let mut rows = [[0u16; 8]; 8];
+                 for (r, row) in rows.iter_mut().enumerate() {
+                     let r = p * WIDE + h * 8 + r;
+-                    if r < t {
++                    if r < n {
+                         f32_to_f16(&k[r * k_stride + c * 8..][..8], row);
+                     }
+                 }
+@@ -1276,10 +1318,12 @@ fn pack_half(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, h
+             }
+         }
+     }
++    // The last part fills up the rows after the last frame.
+     let deep = t.next_multiple_of(8);
++    let place = part.start..part.end.next_multiple_of(8);
+     for (p, panel) in values.chunks_exact_mut(WIDE * deep).enumerate() {
+-        for (i, to) in panel.as_chunks_mut::<WIDE>().0.iter_mut().enumerate() {
+-            if i < t {
++        for (i, to) in panel.as_chunks_mut::<WIDE>().0[place.clone()].iter_mut().enumerate() {
++            if i < n {
+                 f32_to_f16(&v[i * v_stride + p * WIDE..][..WIDE], to);
+             } else {
+                 *to = [0; WIDE];
+diff --git a/src/kernels/neon/tests.rs b/src/kernels/neon/tests.rs
+index 167781e..2524721 100644
+--- a/src/kernels/neon/tests.rs
++++ b/src/kernels/neon/tests.rs
+@@ -235,9 +235,9 @@ fn neon_attention() {
+             }
+             let mut packed = vec![f32::NAN; attention_len_as(t, head, half)];
+             if half {
+-                pack_half(&k, stride, &v, stride, t, head, &mut packed);
++                pack_half(&k, stride, &v, stride, 0..t, t, head, &mut packed);
+             } else {
+-                pack_full(&k, stride, &v, stride, t, head, &mut packed);
++                pack_full(&k, stride, &v, stride, 0..t, t, head, &mut packed);
+             }
+             let (mut all, mut seen) = (q.clone(), vec![1f32; t]);
+             attention_as(
+@@ -368,8 +368,8 @@ fn attention_speed(random: &mut Random, buffers: &mut Buffers) {
+             // For the decoder the clip is prepared once and used for every token, so preparing is not counted there.
+             let once = what == "cross";
+             let prepare = |packed: &mut [f32]| match half {
+-                true => pack_half(&k, stride, &v, stride, t, head, packed),
+-                false => pack_full(&k, stride, &v, stride, t, head, packed),
++                true => pack_half(&k, stride, &v, stride, 0..t, t, head, packed),
++                false => pack_full(&k, stride, &v, stride, 0..t, t, head, packed),
+             };
+             prepare(&mut packed);
+             report(&format!("{name}: {kind}"), work, 0., || {
+diff --git a/src/kernels/tests.rs b/src/kernels/tests.rs
+index 551f54d..2daf72d 100644
+--- a/src/kernels/tests.rs
++++ b/src/kernels/tests.rs
+@@ -718,6 +718,29 @@ fn attention_matches_its_definition() {
+     }
+ }
+ 
++/// Keys and values that come in parts end up as the same bits, the filling included.
++#[test]
++fn attention_can_be_prepared_in_parts() {
++    let mut rng = Rng(15);
++    for b in available() {
++        for (t, head) in [(1, 96), (16, 128), (31, 96), (33, 20), (90, 5), (318, 128), (438, 96)] {
++            let (sk, sv) = (head + rng.below(5), head + rng.below(5));
++            let (k, v) = (rng.normals(t * sk, 1.0), rng.normals(t * sv, 1.0));
++            let mut whole = vec![f32::NAN; (b.attention_len)(t, head)];
++            b.attention_pack(&k, sk, &v, sv, t, head, &mut whole);
++            for size in [PACK_FRAMES, 2 * PACK_FRAMES] {
++                let mut parts = vec![f32::NAN; whole.len()];
++                for start in (0..t).step_by(size) {
++                    let part = start..(start + size).min(t);
++                    let (k, v) = (&k[start * sk..part.end * sk], &v[start * sv..part.end * sv]);
++                    b.attention_pack_part(k, sk, v, sv, part, t, head, &mut parts);
++                }
++                same_bits(&parts, &whole, &format!("{} t={t} head={head} parts of {size}", b.name));
++            }
++        }
++    }
++}
++
+ /// Scores so far apart that nearly all softmax weights vanish. A backend may skip those frames, but only for every number of
+ /// rows alike, and without a visible error.
+ #[test]
+diff --git a/src/lib.rs b/src/lib.rs
+index be3a02f..3f66425 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -79,6 +79,13 @@ impl Model {
+         })
+     }
+ 
++    /// For computers with little memory: every layer of the encoder gives its weights back to the system as soon as it has run.
++    /// Then only the decoder's stay, a fifth of all. The next clip gets the others from the system's cache, or from the disk if
++    /// there was no room for them. The texts are the same. It needs a file made by [`Model::pack`].
++    pub fn keep_small(&mut self) {
++        self.encoder.small = true;
++    }
++
+     /// The tokens every text starts with.
+     fn prompt(&self, request: &Request) -> Result<Vec<u32>> {
+         let mode = if request.clean { "<|clean|>" } else { "<|verbatim|>" };
+@@ -132,7 +139,7 @@ pub struct Transcript {
+ /// For work that nobody will stop.
+ static NEVER: AtomicBool = AtomicBool::new(false);
+ 
+-/// How many pieces of a long recording are written at the same time.
++/// How many pieces of a long recording are written at the same time, unless [`Session::together`] says something else.
+ const TOGETHER: usize = 4;
+ 
+ /// The working memory for one clip at a time. Keep it for the next clip.
+@@ -141,20 +148,22 @@ pub struct Session<'a> {
+     pub workers: Vec<Worker>,
+     /// Finished clips: neighbouring frames at least this similar (cosine) share their feed-forward in the encoder.
+     pub share: Option<f32>,
++    /// Finished clips: how many pieces of a long recording are written at the same time, at least 1. More need more memory, and
++    /// less time, because they read the decoder's weights together. The texts are the same.
++    pub together: usize,
+     rotary: encoder::Rotary,
+-    /// One for a short clip, up to [`TOGETHER`] for a long one.
++    /// One for a short clip, up to `together` for a long one.
+     pieces: Vec<Piece>,
+     logits: Vec<f32>,
+ }
+ 
+ /// At most 35 s of sound on its way to text.
+ struct Piece {
+-    /// One block for everything whose size follows from the length of the piece. First it holds the encoder's buffers, the
+-    /// features and the samples. Then only the encoded frames are still needed, and what the decoder keeps of them takes
+-    /// the rest.
++    /// One block for everything whose size follows from the length of the piece. First it holds the samples and the features,
++    /// then the encoder's buffers, and at last what the decoder keeps of the encoded frames.
+     arena: Vec<f32>,
+-    /// Where that is, and for how many frames.
+-    memory: Range<usize>,
++    /// How many values that are, and for how many frames.
++    memory: usize,
+     frames: usize,
+     cache: Cache,
+     tokens: Vec<u32>,
+@@ -171,7 +180,7 @@ impl Piece {
+         if i == pieces.len() {
+             pieces.push(Piece {
+                 arena: Vec::new(),
+-                memory: 0..0,
++                memory: 0,
+                 frames: 0,
+                 cache: Cache::new(&model.config.decoder),
+                 tokens: Vec::new(),
+@@ -193,6 +202,7 @@ impl<'a> Session<'a> {
+             model,
+             workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
+             share: None,
++            together: TOGETHER,
+             rotary: encoder::Rotary::new(&model.config.encoder),
+             pieces: Vec::new(),
+             logits: Vec::new(),
+@@ -204,7 +214,7 @@ impl<'a> Session<'a> {
+         let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
+         while at < wav.len {
+             let mut count = 0;
+-            while at < wav.len && count < TOGETHER {
++            while at < wav.len && count < self.together.max(1) {
+                 at += self.listen(count, wav, at, &prompt)?;
+                 count += 1;
+             }
+@@ -232,40 +242,39 @@ impl<'a> Session<'a> {
+         let mut taken = (wav.len - at).min(chunk::LONGEST);
+         let longest = mel::frames(taken);
+         let t = encoder::frames(longest);
+-        let work = model.encoder.space(t);
+-        let size = (work + longest * mels + taken).max(t * width + model.decoder.space(t));
++        let size = model.encoder.space(t, longest).max(model.decoder.space(t)).max(taken);
+         let arena = room(&mut piece.arena, size);
+ 
+         workers[0].start();
+-        let (work, rest) = arena.split_at_mut(work);
+-        let (features, samples) = rest.split_at_mut(longest * mels);
+-        let samples = &mut samples[..taken];
+-        wav.read(at, samples)?;
++        wav.read(at, &mut arena[..taken])?;
+         if wav.len - at > taken {
+-            taken = chunk::cut(samples);
++            taken = chunk::cut(&arena[..taken]);
+         }
+         let frames = mel::frames(taken);
+         // The deviation of a single frame does not exist.
+         if frames < 2 {
+             return Ok(taken);
+         }
++        // The samples lie where the first layer will write its results. Nobody needs them by then.
++        let t = encoder::frames(frames);
++        let (samples, features) = arena.split_at_mut(model.encoder.features(t));
+         let features = &mut features[..frames * mels];
+         model.mel.run(&mut samples[..taken], features);
+         workers[0].lap(Part::Mel);
+         if let Some(trace) = &mut workers[0].trace {
+             trace.put("mel", mels, 0, features);
+         }
+-        let (input, layers) = (Input::Mel(features), 0..model.encoder.size.layers);
++        let (input, layers) = (Input::Mel(frames), 0..model.encoder.size.layers);
+         let rotary = &mut self.rotary;
+         model
+             .encoder
+-            .run(input, layers, self.share, None, rotary, work, workers, &NEVER);
++            .run(input, layers, self.share, None, rotary, arena, workers, &NEVER);
+ 
+-        let t = encoder::frames(frames);
+-        let (encoded, memory) = arena.split_at_mut(t * width);
++        // A copy for a moment is a tenth of the decoder's memory. Without it every piece would keep its frames to the end.
++        let encoded = arena[..t * width].to_vec();
+         let size = model.decoder.space(t);
+-        model.decoder.begin(encoded, &mut memory[..size], workers);
+-        (piece.memory, piece.frames, piece.done) = (t * width..t * width + size, t, false);
++        model.decoder.begin(&encoded, &mut arena[..size], workers);
++        (piece.memory, piece.frames, piece.done) = (size, t, false);
+         Ok(taken)
+     }
+ 
+@@ -282,18 +291,16 @@ impl<'a> Session<'a> {
+         let piece = Piece::fresh(&mut self.pieces, 0, model);
+         let skip = past.as_ref().map_or(0, |(p, _)| p.frames() - p.first());
+         let new = encoder::frames(count) - skip;
+-        let (work, features) = (model.encoder.space(new), count * model.config.mels);
+-        let arena = room(&mut piece.arena, work + features);
++        let arena = room(&mut piece.arena, model.encoder.space(new, count));
+         workers[0].start();
+-        let (work, features) = arena.split_at_mut(work);
+-        fill(features);
++        fill(&mut arena[model.encoder.features(new)..][..count * model.config.mels]);
+         workers[0].lap(Part::Mel);
+-        let input = Input::Mel(features);
++        let (input, rotary) = (Input::Mel(count), &mut self.rotary);
+         let whole = model
+             .encoder
+-            .run(input, layers, None, past, &mut self.rotary, work, workers, stop);
++            .run(input, layers, None, past, rotary, arena, workers, stop);
+         if whole {
+-            Some(&work[..new * model.config.encoder.width])
++            Some(&arena[..new * model.config.encoder.width])
+         } else {
+             None
+         }
+@@ -310,7 +317,7 @@ impl<'a> Session<'a> {
+         let model = self.model;
+         let piece = Piece::fresh(&mut self.pieces, 0, model);
+         let t = x.len() / model.config.encoder.width;
+-        let arena = room(&mut piece.arena, model.encoder.space(t));
++        let arena = room(&mut piece.arena, model.encoder.space(t, 0));
+         arena[..x.len()].copy_from_slice(x);
+         let (rotary, workers) = (&mut self.rotary, &mut self.workers);
+         let whole = model
+@@ -319,30 +326,26 @@ impl<'a> Session<'a> {
+         if whole { Some(&arena[..x.len()]) } else { None }
+     }
+ 
+-    /// Goes on writing after `tokens` about encoder frames, which may come in several parts. Returns all tokens and the latest
+-    /// frame that one of the new ones looked at most, or nothing if it was stopped. It writes at most `most` new ones.
++    /// Goes on writing after `tokens` about encoder frames, which are given back to the system before the first word. Returns
++    /// all tokens and the latest frame that one of the new ones looked at most, or nothing if it was stopped. It writes at most
++    /// `most` new ones.
+     fn answer(
+         &mut self,
+-        encoded: &[&[f32]],
++        encoded: Vec<f32>,
+         tokens: Vec<u32>,
+         most: usize,
+         stop: &AtomicBool,
+     ) -> Option<(Vec<u32>, usize)> {
+         let model = self.model;
+         let piece = Piece::fresh(&mut self.pieces, 0, model);
+-        let known: usize = encoded.iter().map(|x| x.len()).sum();
+-        piece.frames = known / model.config.encoder.width;
++        piece.frames = encoded.len() / model.config.encoder.width;
+         let size = model.decoder.space(piece.frames);
+-        let (x, memory) = room(&mut piece.arena, known + size).split_at_mut(known);
+-        let mut at = 0;
+-        for part in encoded {
+-            x[at..at + part.len()].copy_from_slice(part);
+-            at += part.len();
+-        }
+         self.workers[0].start();
+-        model.decoder.begin(x, memory, &mut self.workers);
++        let memory = room(&mut piece.arena, size);
++        model.decoder.begin(&encoded, memory, &mut self.workers);
++        drop(encoded);
+         piece.limit = piece.limit.min(tokens.len().saturating_add(most));
+-        (piece.memory, piece.tokens, piece.done) = (known..known + size, tokens, false);
++        (piece.memory, piece.tokens, piece.done) = (size, tokens, false);
+         if !self.write(1, stop) {
+             return None;
+         }
+@@ -361,7 +364,7 @@ impl<'a> Session<'a> {
+                 .filter(|p| !p.done)
+                 .map(|p| Sequence {
+                     tokens: &p.tokens[p.seen..],
+-                    memory: &p.arena[p.memory.clone()],
++                    memory: &p.arena[..p.memory],
+                     frames: p.frames,
+                     cache: &mut p.cache,
+                 })
+diff --git a/src/live.rs b/src/live.rs
+index 680e0a5..5f4122c 100644
+--- a/src/live.rs
++++ b/src/live.rs
+@@ -203,6 +203,15 @@ enum Pass {
+     Uncut,
+ }
+ 
++/// Where a text ends.
++#[derive(Clone, Copy)]
++enum Until {
++    /// Before this sample of the turn.
++    Sample(usize),
++    /// Before this row of the energy.
++    Row(usize),
++}
++
+ /// The work for a final text, separate from the call, so that another thread can do it while the call goes on listening.
+ pub struct Job {
+     work: Work,
+@@ -258,9 +267,11 @@ impl Job {
+             trace.put("live.encoded", width, 0, &encoded);
+         }
+         let partly = matches!(self.work, Work::Upper(_));
++        // The words need only the encoded frames.
++        drop(self.work);
+         // One token more than allowed is enough to know.
+         let most = if partly { self.most + 1 } else { usize::MAX };
+-        let (tokens, farthest) = session.answer(&[&encoded], self.prompt.clone(), most, stop)?;
++        let (tokens, farthest) = session.answer(encoded, self.prompt.clone(), most, stop)?;
+         done.tokens = strip(tokens, self.prompt.len(), model.config.end_token);
+         let unheard = self.after.get(farthest).copied().unwrap_or(0);
+         if partly && done.tokens.len() > self.most {
+@@ -361,6 +372,10 @@ impl<'a> Call<'a> {
+         let (done, whole) = (self.energy.len() / bands, complete(self.heard));
+         if whole > done {
+             let mut rows = std::mem::take(&mut self.energy);
++            if rows.capacity() < whole * bands {
++                // For another second. Doubling would leave up to half of it unused.
++                rows.reserve_exact((whole + RATE / mel::HOP) * bands - rows.len());
++            }
+             rows.resize(whole * bands, 0.);
+             self.log_energy(self.heard, done..whole, &mut rows[done * bands..]);
+             let changed = |row: &[f32]| row.iter().zip(&rows).any(|(a, b)| (a - b).abs() > 1e-3);
+@@ -524,7 +539,7 @@ impl<'a> Call<'a> {
+     pub fn cut(&mut self, session: &mut Session) {
+         let from = chunk::EARLIEST - self.start;
+         let end = chunk::EARLIEST + chunk::quietest(&self.samples[from..from + chunk::LONGEST - chunk::EARLIEST]);
+-        let text = self.pass(self.energy_until(end), false, session);
++        let text = self.pass(Until::Sample(end), false, session);
+         let rest = self.samples.split_off(end - self.start);
+         self.clear();
+         self.parts.push(text);
+@@ -539,7 +554,7 @@ impl<'a> Call<'a> {
+         }
+         let last = match self.ready.take() {
+             Some(tokens) => self.model.tokenizer.decode(&tokens),
+-            None => self.pass(self.energy_until(self.end()), true, session),
++            None => self.pass(Until::Sample(self.end()), true, session),
+         };
+         self.clear();
+         self.onset = self.steps.onset();
+@@ -548,12 +563,25 @@ impl<'a> Call<'a> {
+         tokenizer::join(&parts, self.spaced)
+     }
+ 
+-    /// The text of these rows of energy, at once and in every way it takes. `last` if the turn ends with them.
+-    fn pass(&mut self, mut energy: Vec<f32>, last: bool, session: &mut Session) -> String {
++    /// The text of the turn up to there, at once and in every way it takes. `last` if the turn ends there.
++    fn pass(&mut self, until: Until, last: bool, session: &mut Session) -> String {
+         let mut pass = self.first();
+         loop {
++            // Made anew for every way, because a second one is rare and a copy would be there all the time.
++            let end = if pass == Pass::Uncut && last {
++                Until::Sample(self.heard)
++            } else {
++                until
++            };
++            let mut energy = match end {
++                Until::Sample(end) => self.energy_until(end),
++                Until::Row(rows) => self.energy[..rows * self.model.config.mels].to_vec(),
++            };
++            if pass == Pass::Uncut {
++                energy = self.uncut(energy);
++            }
+             let done = self
+-                .job_for(energy.clone(), pass, session, &NEVER)
++                .job_for(energy, pass, session, &NEVER)
+                 .and_then(|job| job.run(session, &NEVER));
+             let Some(done) = done else { return String::new() };
+             let Some(alarm) = done.alarm else {
+@@ -561,9 +589,6 @@ impl<'a> Call<'a> {
+             };
+             self.alarmed(alarm);
+             pass = self.next;
+-            if pass == Pass::Uncut {
+-                energy = self.uncut(if last { self.energy_until(self.heard) } else { energy });
+-            }
+         }
+     }
+ 
+@@ -577,11 +602,12 @@ impl<'a> Call<'a> {
+         (self.lead, self.quiet) = (Vec::new(), 0);
+         self.flat = true;
+         self.ready = None;
+-        self.lower.restart(0);
++        self.lower.release();
+         self.middle = Vec::new();
+         self.said.clear();
+         self.missed = None;
+         self.refresh(0);
++        self.upper.release();
+     }
+ 
+     /// Starts the early words afresh at `frame`.
+@@ -687,6 +713,7 @@ impl<'a> Call<'a> {
+             &NEVER,
+         )?;
+         let width = self.model.encoder.size.width;
++        self.middle.reserve_exact(keep * width);
+         self.middle.extend_from_slice(&open[..keep * width]);
+         self.seen = seen;
+         Some(open)
+@@ -716,10 +743,7 @@ impl<'a> Call<'a> {
+             } = self.fresh();
+             self.said = match tokens {
+                 Some(tokens) => self.model.tokenizer.decode(&tokens),
+-                None => {
+-                    let rows = frame * MELS * self.model.config.mels;
+-                    self.pass(self.energy[..rows].to_vec(), false, session)
+-                }
++                None => self.pass(Until::Row(frame * MELS), false, session),
+             };
+             self.refresh(frame);
+             // What was said since then has been on the screen already.
+@@ -741,6 +765,7 @@ impl<'a> Call<'a> {
+                 let skip = from.saturating_sub(first) * width;
+                 let past = Some((&mut self.upper, kept));
+                 let x = session.climb(&rows[skip..], lower..all, past, &NEVER)?;
++                self.encoded.reserve_exact(kept * width);
+                 self.encoded.extend_from_slice(&x[..kept * width]);
+                 self.open.extend_from_slice(&x[kept * width..]);
+             }
+@@ -778,7 +803,8 @@ impl<'a> Call<'a> {
+         // One token more than anybody can say is enough to know.
+         let most = MOST + MOST * self.speech() / 100;
+         let new = (most + 1).saturating_sub(self.settled);
+-        let (tokens, _) = session.answer(&[&self.encoded, &self.open], tokens, new, &NEVER)?;
++        let encoded = [&self.encoded[..], &self.open].concat();
++        let (tokens, _) = session.answer(encoded, tokens, new, &NEVER)?;
+         let tokens = strip(tokens, self.prompt.len(), self.model.config.end_token);
+         if tokens.len() > most {
+             // It goes round in circles. The last text is better.
+diff --git a/src/main.rs b/src/main.rs
+index 799a84e..0f39289 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -18,6 +18,8 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
+   --threads 1       threads for the encoder
+   --bits 32         32, 8 or 4 bits per weight, for a folder
+   --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
++  --small           give the encoder's weights back to the system after every layer: a quarter of the memory, slightly slower
++  --together 4      pieces of a long recording that are written at once: fewer need less memory and more time
+   --json            one line of JSON per clip
+   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
+                     Without clips: serve calls over standard input and output (src/serve.rs)
+@@ -36,6 +38,8 @@ struct Options {
+     model: PathBuf,
+     threads: usize,
+     share: Option<f32>,
++    small: bool,
++    together: Option<usize>,
+     format: Format,
+     json: bool,
+     live: bool,
+@@ -55,6 +59,8 @@ fn options() -> Result<Options> {
+         model: PathBuf::new(),
+         threads: 1,
+         share: None,
++        small: false,
++        together: None,
+         format: Format::F32,
+         json: false,
+         live: false,
+@@ -86,6 +92,8 @@ fn options() -> Result<Options> {
+                 }
+             }
+             "--share" => o.share = Some(value()?.parse()?),
++            "--small" => o.small = true,
++            "--together" => o.together = Some(value()?.parse()?),
+             "--json" => o.json = true,
+             "--live" => o.live = true,
+             "--wait" => o.wait = true,
+@@ -139,7 +147,10 @@ fn run() -> Result<()> {
+         return Model::pack(&o.model, o.format, file);
+     }
+     let start = Instant::now();
+-    let model = Model::open(&o.model, o.format)?;
++    let mut model = Model::open(&o.model, o.format)?;
++    if o.small {
++        model.keep_small();
++    }
+     let loaded = start.elapsed().as_secs_f64();
+     let mut session = Session::new(&model, if o.trace.is_some() { 1 } else { o.threads });
+     if o.profile {
+@@ -155,6 +166,9 @@ fn run() -> Result<()> {
+         return Err("--share is only for finished clips".into());
+     }
+     session.share = o.share;
++    if let Some(together) = o.together {
++        session.together = together;
++    }
+     if o.live && o.clips.is_empty() {
+         serve::serve(&model, &mut session, &o.request, o.steps, o.steady)?;
+     }
+diff --git a/src/pack.rs b/src/pack.rs
+index 8c697b5..6fa68f9 100644
+--- a/src/pack.rs
++++ b/src/pack.rs
+@@ -14,7 +14,8 @@ use std::path::Path;
+ 
+ const MAGIC: &[u8; 8] = b"QUILL\0\0\x01";
+ const ALIGN: u64 = 64;
+-/// Room for the header. Its true length is known only after the last tensor, so the rest is filled with spaces.
++/// Room for the header. Its true length is known only after the last tensor. Nobody reads the zeros behind it, so they take up
++/// neither memory nor, on most file systems, any space.
+ const HEADER: u64 = 512 << 10;
+ 
+ pub struct ModelFile {
+@@ -140,14 +141,7 @@ impl Source for ModelFile {
+     fn tokenizer(&self) -> Result<Tokenizer> {
+         let special = self.index["special"].as_u64().ok_or("no number of special tokens")? as usize;
+         let (text, ends) = (self.bytes("vocab.text", "bytes")?.0, self.bytes("vocab.ends", "u32")?.0);
+-        let text = std::str::from_utf8(text.as_slice())?;
+-        let ends = ends
+-            .as_slice()
+-            .as_chunks::<4>()
+-            .0
+-            .iter()
+-            .map(|&b| u32::from_le_bytes(b));
+-        Tokenizer::from_parts(text.to_owned(), ends.collect(), special)
++        Tokenizer::from_parts(text, ends, special)
+     }
+ 
+     fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed> {
+@@ -203,15 +197,13 @@ impl<'a, S: Source> Recorder<'a, S> {
+             "special": self.special.into_inner(),
+             "tensors": self.tensors.into_inner(),
+         });
+-        let mut index = index.to_string();
+-        let length = HEADER as usize - 16;
+-        if index.len() > length {
++        let index = index.to_string();
++        if index.len() as u64 > HEADER - 16 {
+             return Err("too many tensors for the header".into());
+         }
+-        index.extend(std::iter::repeat_n(' ', length - index.len()));
+         file.seek(SeekFrom::Start(0))?;
+         file.write_all(MAGIC)?;
+-        file.write_all(&(length as u64).to_le_bytes())?;
++        file.write_all(&(index.len() as u64).to_le_bytes())?;
+         file.write_all(index.as_bytes())?;
+         file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+         Ok(())
+@@ -240,9 +232,8 @@ impl<S: Source> Source for Recorder<'_, S> {
+ 
+     fn tokenizer(&self) -> Result<Tokenizer> {
+         let tokenizer = self.source.tokenizer()?;
+-        let ends: Vec<u8> = tokenizer.ends().iter().flat_map(|e| e.to_le_bytes()).collect();
+-        self.put("vocab.text", tokenizer.text().as_bytes(), json!({"type": "bytes"}))?;
+-        self.put("vocab.ends", &ends, json!({"type": "u32"}))?;
++        self.put("vocab.text", tokenizer.text().as_slice(), json!({"type": "bytes"}))?;
++        self.put("vocab.ends", tokenizer.ends().as_slice(), json!({"type": "u32"}))?;
+         self.special.replace(tokenizer.special());
+         Ok(tokenizer)
+     }
+@@ -344,6 +335,14 @@ mod tests {
+                 }
+             }
+         }
++        // Pages that were given back hold the same when they are read again.
++        let [a, b] = ["a", "b"].map(|name| packed.matrix(name, 2, 128).unwrap());
++        let both = b.bytes().reach(a.bytes()).unwrap();
++        assert!(both.len() >= a.bytes().len() + b.bytes().len());
++        let before = both.as_slice().to_vec();
++        both.release();
++        assert!(both.as_slice() == before);
++        assert!(both.reach(&Bytes::from_slice(&before)).is_none());
+         std::fs::remove_file(from).unwrap();
+         std::fs::remove_file(to).unwrap();
+     }
+diff --git a/src/tokenizer.rs b/src/tokenizer.rs
+index d243385..76864a0 100644
+--- a/src/tokenizer.rs
++++ b/src/tokenizer.rs
+@@ -1,11 +1,12 @@
+ //! Token numbers to text. Transcribing never needs the other direction, except for the few words of the prompt.
+ use crate::Result;
++use crate::kernels::Bytes;
+ use serde_json::Value;
+ 
+ pub struct Tokenizer {
+-    /// All pieces one after the other, and where each one ends.
+-    text: String,
+-    ends: Vec<u32>,
++    /// All pieces one after the other in UTF-8, and where each one ends (u32).
++    text: Bytes,
++    ends: Bytes,
+     /// Tokens below this number are special and never printed.
+     special: u32,
+ }
+@@ -36,19 +37,25 @@ impl Tokenizer {
+         let (mut text, mut ends) = (String::new(), Vec::new());
+         for piece in pieces {
+             text.push_str(piece);
+-            ends.push(text.len() as u32);
++            ends.extend((text.len() as u32).to_le_bytes());
+         }
+         Tokenizer {
+-            text,
+-            ends,
++            text: Bytes::from_slice(text.as_bytes()),
++            ends: Bytes::from_slice(&ends),
+             special: special as u32,
+         }
+     }
+ 
+-    /// From the three things [`Tokenizer::text`], [`Tokenizer::ends`] and [`Tokenizer::special`] return.
+-    pub fn from_parts(text: String, ends: Vec<u32>, special: usize) -> Result<Tokenizer> {
+-        let fits = |&e: &u32| text.is_char_boundary(e as usize);
+-        if !ends.iter().all(fits) || !ends.is_sorted() {
++    /// From the three things [`Tokenizer::text`], [`Tokenizer::ends`] and [`Tokenizer::special`] return. Copies nothing.
++    pub fn from_parts(text: Bytes, ends: Bytes, special: usize) -> Result<Tokenizer> {
++        let all = std::str::from_utf8(text.as_slice())?;
++        let places = ends
++            .as_slice()
++            .as_chunks::<4>()
++            .0
++            .iter()
++            .map(|&b| u32::from_le_bytes(b));
++        if !places.clone().all(|e| all.is_char_boundary(e as usize)) || !places.is_sorted() {
+             return Err("a damaged vocabulary".into());
+         }
+         Ok(Tokenizer {
+@@ -58,11 +65,11 @@ impl Tokenizer {
+         })
+     }
+ 
+-    pub fn text(&self) -> &str {
++    pub fn text(&self) -> &Bytes {
+         &self.text
+     }
+ 
+-    pub fn ends(&self) -> &[u32] {
++    pub fn ends(&self) -> &Bytes {
+         &self.ends
+     }
+ 
+@@ -70,10 +77,23 @@ impl Tokenizer {
+         self.special as usize
+     }
+ 
+-    pub fn piece(&self, id: u32) -> &str {
++    fn len(&self) -> usize {
++        self.ends.len() / 4
++    }
++
++    fn end(&self, id: usize) -> usize {
++        u32::from_le_bytes(self.ends.as_slice().as_chunks::<4>().0[id]) as usize
++    }
++
++    fn bytes(&self, id: u32) -> &[u8] {
+         let id = id as usize;
+-        let start = if id == 0 { 0 } else { self.ends[id - 1] as usize };
+-        &self.text[start..self.ends[id] as usize]
++        let start = if id == 0 { 0 } else { self.end(id - 1) };
++        &self.text.as_slice()[start..self.end(id)]
++    }
++
++    pub fn piece(&self, id: u32) -> &str {
++        // Every piece was checked when the vocabulary was opened.
++        std::str::from_utf8(self.bytes(id)).unwrap_or_default()
+     }
+ 
+     /// The token begins with a space, so whatever is before it is complete.
+@@ -82,7 +102,7 @@ impl Tokenizer {
+     }
+ 
+     pub fn find(&self, piece: &str) -> Option<u32> {
+-        (0..self.ends.len() as u32).find(|&id| self.piece(id) == piece)
++        (0..self.len() as u32).find(|&id| self.bytes(id) == piece.as_bytes())
+     }
+ 
+     pub fn decode(&self, tokens: &[u32]) -> String {
+diff --git a/src/worker.rs b/src/worker.rs
+index 669ddaa..d0d64d7 100644
+--- a/src/worker.rs
++++ b/src/worker.rs
+@@ -166,10 +166,13 @@ pub fn blocks(range: Range<usize>, size: usize) -> impl Iterator<Item = Range<us
+         .map(move |start| start..(start + size).min(range.end))
+ }
+ 
+-/// The first `size` values of `space`, which grows if it has to.
++/// The first `size` values of `space`, which grows if it has to. Then what was in it is lost.
+ pub fn room(space: &mut Vec<f32>, size: usize) -> &mut [f32] {
+     if space.len() < size {
+-        space.resize(size, 0.);
++        // The old memory goes first, and the new one is exactly as large as needed. Large blocks of zeros come from the system
++        // without being written, so what is never used takes up nothing.
++        *space = Vec::new();
++        *space = vec![0.; size];
+     }
+     &mut space[..size]
+ }

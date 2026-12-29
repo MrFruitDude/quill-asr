@@ -11,6 +11,7 @@ import math
 import os
 import platform
 import re
+import signal
 import statistics
 import subprocess
 import sys
@@ -77,7 +78,7 @@ def cpu():
 
 versions = request["versions"]
 names = [v["name"] for v in versions]
-base_name = request.get("base", names[0])
+base_name = request.get("base", names[0] if names else "")
 builds = {}  # (patch, rustflags) -> folder, or None when it did not build
 
 
@@ -190,7 +191,9 @@ def pack(v):
 
 
 def transcribe(v, clips, live):
-    command = [program(v), "--model", str(v["packed"]), "--json"] + (["--live"] if live else [])
+    # Four threads: a result does not depend on the number of them, and it is three times sooner.
+    command = [program(v), "--model", str(v["packed"]), "--json", "--threads", str(request.get("threads", 4))]
+    command += ["--live"] if live else []
     for clip in clips:
         command += ["--language", clip["lang"], str(data / "clips" / clip["file"])]
     done = subprocess.run(command, env=environment(v), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -207,6 +210,11 @@ def transcribe(v, clips, live):
     return lines
 
 
+def flat(item):
+    """All tokens of a clip: the program gives one list for every piece of at most 35 s."""
+    return [t for piece in item.get("tokens") or [] for t in piece]
+
+
 def answers(ready, live):
     say("\n== " + ("live calls: early words and final texts" if live else "finished clips: tokens and texts"))
     clips = json.loads((data / "clips.json").read_text())
@@ -216,7 +224,7 @@ def answers(ready, live):
     for v in ready:
         began = time.monotonic()
         got = transcribe(v, clips, live)
-        total = sum(len(i.get("tokens") or []) for items in got.values() for i in items)
+        total = sum(len(flat(i)) for items in got.values() for i in items)
         note = f"{len(got)} of {len(clips)} clips, {total} tokens, " if not live else f"{len(got)} of {len(clips)} clips, "
         if base is None:
             base = got
@@ -227,7 +235,7 @@ def answers(ready, live):
             f" {time.monotonic() - began:.0f} s")
         for file in differ[:15]:
             a, b = base.get(file) or [{}], got.get(file) or [{}]
-            x, y = a[-1].get("tokens") or [], b[-1].get("tokens") or []
+            x, y = flat(a[-1]), flat(b[-1])
             at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
             say(f"  {file}: {len(x)} against {len(y)} tokens, first difference at {at};"
                 f" text {'same' if a[-1].get('text') == b[-1].get('text') else 'differs'}")
@@ -281,7 +289,7 @@ def run_once(v):
 
 def speed(ready):
     say("\n== whole program, 4 bits, one thread, 36 s of speech in two clips; ratios are CPU time, below 1 is faster")
-    entries, samples = turns(ready, request.get("rounds", 24), 360, run_once)
+    entries, samples = turns(ready, request.get("rounds", 16), 240, run_once)
     base = samples[0]
     n = len(base)
     say(f"rounds: {n}; 'base again' is the same program as base and shows the noise")
@@ -341,7 +349,7 @@ def kernels(ready):
                     rates[found.group(1).strip()] = rate
         return rates
 
-    entries, samples = turns(ready, request.get("kernel_rounds", 9), 420, one)
+    entries, samples = turns(ready, request.get("kernel_rounds", 7), 300, one)
     base = samples[0]
     say(f"rounds: {len(base)}; per version: median of paired ratios / best against best")
     say(f"{'line':<42} {'base G/s':>9} " + " ".join(f"{v['name'][:17]:>17}" for v in entries[1:]))
@@ -368,10 +376,20 @@ def script(ready):
     listing = "".join(f"{v['name']} {v['folder']}\n" for v in ready)
     env = dict(os.environ, LAB_DIRS=listing, LAB_MODEL=str(data / "model"), LAB_CLIPS=str(data / "clips"),
                LAB_OUT=str(out))
-    done = capture(["bash", str(request_dir / request["script"])], cwd=work, env=env, timeout=max(left(), 60))
-    say(done.stdout[-60000:])
-    if done.returncode:
-        fail(1, f"the script ended with {done.returncode}")
+    # Into a file, so that what was printed is kept when the script runs out of time. Its whole process group ends then.
+    printed = work / "script.txt"
+    with open(printed, "w") as to:
+        child = subprocess.Popen(["bash", str(request_dir / request["script"])], cwd=work, env=env, stdout=to,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = child.wait(timeout=max(left(), 60))
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+            code = "no end, out of time"
+    say(printed.read_text(errors="replace")[-60000:])
+    if code:
+        fail(1, f"the script ended with {code}")
 
 
 def guarded(step, *args):

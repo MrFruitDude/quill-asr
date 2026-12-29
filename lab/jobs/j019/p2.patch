@@ -1,0 +1,428 @@
+diff --git c/src/kernels/avx2.rs w/src/kernels/avx2.rs
+index 6e2c23c..f0143ef 100644
+--- c/src/kernels/avx2.rs
++++ w/src/kernels/avx2.rs
+@@ -1246,10 +1246,19 @@ unsafe fn matmul_q(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mu
+ // f32 products
+ // ---------------------------------------------------------------------------------------------------------------------------
+ 
+-/// c += a * w for `R` rows and 16 outputs over `k` inputs; `first` starts from zero.
++/// c += a * w for `R` rows and 16 outputs over `k` inputs; `first` starts from zero. `bias` is added at the very end.
+ #[inline]
+ #[target_feature(enable = "avx2,fma")]
+-unsafe fn f32_rows<const R: usize>(a: *const f32, a_stride: usize, w: *const f32, k: usize, c: Out, first: bool) {
++#[allow(clippy::too_many_arguments)]
++unsafe fn f32_rows<const R: usize>(
++    a: *const f32,
++    a_stride: usize,
++    w: *const f32,
++    k: usize,
++    c: Out,
++    first: bool,
++    bias: Option<&[f32; NR_F]>,
++) {
+     // SAFETY: the callers provide k inputs for each row, k x 16 weights, and 16 values per row of c.
+     unsafe {
+         let mut t = [[_mm256_setzero_ps(); 2]; R];
+@@ -1270,6 +1279,12 @@ unsafe fn f32_rows<const R: usize>(a: *const f32, a_stride: usize, w: *const f32
+                 t[1] = _mm256_fmadd_ps(x, w1, t[1]);
+             }
+         }
++        if let Some(bias) = bias {
++            let bias = [_mm256_loadu_ps(bias.as_ptr()), _mm256_loadu_ps(bias.as_ptr().add(8))];
++            for t in t.iter_mut() {
++                *t = [_mm256_add_ps(t[0], bias[0]), _mm256_add_ps(t[1], bias[1])];
++            }
++        }
+         for (i, t) in t.iter().enumerate() {
+             _mm256_storeu_ps(c.t.add(i * c.stride), t[0]);
+             _mm256_storeu_ps(c.t.add(i * c.stride + 8), t[1]);
+@@ -1279,7 +1294,17 @@ unsafe fn f32_rows<const R: usize>(a: *const f32, a_stride: usize, w: *const f32
+ 
+ /// All `m` rows for one panel of 16 outputs.
+ #[target_feature(enable = "avx2,fma")]
+-unsafe fn f32_panel(m: usize, a: *const f32, a_stride: usize, w: *const f32, k: usize, c: Out, first: bool) {
++#[allow(clippy::too_many_arguments)]
++unsafe fn f32_panel(
++    m: usize,
++    a: *const f32,
++    a_stride: usize,
++    w: *const f32,
++    k: usize,
++    c: Out,
++    first: bool,
++    bias: Option<&[f32; NR_F]>,
++) {
+     let mut i = 0;
+     while i < m {
+         // SAFETY: rows i.. up to m exist in a and c.
+@@ -1292,13 +1317,13 @@ unsafe fn f32_panel(m: usize, a: *const f32, a_stride: usize, w: *const f32, k:
+                 },
+             );
+             i += match m - i {
+-                1 => (f32_rows::<1>(a, a_stride, w, k, c, first), 1).1,
+-                2 => (f32_rows::<2>(a, a_stride, w, k, c, first), 2).1,
+-                3 => (f32_rows::<3>(a, a_stride, w, k, c, first), 3).1,
+-                4 => (f32_rows::<4>(a, a_stride, w, k, c, first), 4).1,
+-                5 => (f32_rows::<5>(a, a_stride, w, k, c, first), 5).1,
+-                7 | 8 => (f32_rows::<4>(a, a_stride, w, k, c, first), 4).1,
+-                _ => (f32_rows::<6>(a, a_stride, w, k, c, first), 6).1,
++                1 => (f32_rows::<1>(a, a_stride, w, k, c, first, bias), 1).1,
++                2 => (f32_rows::<2>(a, a_stride, w, k, c, first, bias), 2).1,
++                3 => (f32_rows::<3>(a, a_stride, w, k, c, first, bias), 3).1,
++                4 => (f32_rows::<4>(a, a_stride, w, k, c, first, bias), 4).1,
++                5 => (f32_rows::<5>(a, a_stride, w, k, c, first, bias), 5).1,
++                7 | 8 => (f32_rows::<4>(a, a_stride, w, k, c, first, bias), 4).1,
++                _ => (f32_rows::<6>(a, a_stride, w, k, c, first, bias), 6).1,
+             };
+         }
+     }
+@@ -1323,19 +1348,23 @@ unsafe fn matmul_f32(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &
+                 Out { t: part, stride: NR_F }
+             };
+             let panel = data.add(p * NR_F * cols);
++            let mut b = [0.0f32; NR_F];
++            if let Some(bias) = bias {
++                b[..outs].copy_from_slice(&bias[p * NR_F..][..outs]);
++            }
+             let mut j = 0;
+             loop {
+                 let k = (cols - j).min(KC_F);
+-                f32_panel(n, x.as_ptr().add(j), cols, panel.add(j * NR_F), k, c, j == 0);
++                let end = (j + k == cols).then_some(&b);
++                f32_panel(n, x.as_ptr().add(j), cols, panel.add(j * NR_F), k, c, j == 0, end);
+                 j += k;
+                 if j >= cols {
+                     break;
+                 }
+             }
+-            for i in 0..n {
+-                for o in 0..outs {
+-                    *to.t.add(i * to.stride + o) =
+-                        *c.t.add(i * c.stride + o) + bias.map_or(0.0, |b| *b.get_unchecked(p * NR_F + o));
++            if outs < NR_F {
++                for i in 0..n {
++                    std::ptr::copy_nonoverlapping(c.t.add(i * c.stride), to.t.add(i * to.stride), outs);
+                 }
+             }
+         }
+@@ -1449,7 +1478,16 @@ unsafe fn gemm(
+                         std::ptr::copy_nonoverlapping(from, to, width);
+                     }
+                 }
+-                f32_panel(m, a.as_ptr().wrapping_add(l0), a_stride, packed, depth, out, l0 == 0);
++                f32_panel(
++                    m,
++                    a.as_ptr().wrapping_add(l0),
++                    a_stride,
++                    packed,
++                    depth,
++                    out,
++                    l0 == 0,
++                    None,
++                );
+                 l0 += depth;
+                 if l0 >= k {
+                     break;
+@@ -1469,17 +1507,34 @@ unsafe fn gemm(
+ // ---------------------------------------------------------------------------------------------------------------------------
+ //
+ // Prepared keys: panels of 16 frames, each `head` x 16, the last one filled up with zeros. Prepared values: panels of 16
+-// outputs, each t x 16, the last one filled up too. So both products run through `f32_rows` without packing anything, and one
+-// row alone takes four panels at once, which keeps eight sums in flight.
++// outputs, each t x 16, filled up with zeros to whole blocks of 8 frames and to whole panels. So neither product packs anything,
++// and one row alone takes four panels at once, which keeps eight sums in flight.
+ //
+-// Softmax weights below 2^-30 of the largest count as zero. That changes a result by less than f32 rounds anyway, it keeps
+-// the tiniest numbers (slow on Intel) out of the products, and one row alone can skip those frames without reading them.
++// Softmax weights below 2^-30 of the largest count as zero. That changes a result by less than f32 rounds anyway, and it keeps
++// the tiniest numbers (slow on Intel) out of the products. Speech attends to few frames at a time, so many blocks of frames
++// have no weight at all in any row of a kernel call. The product skips them: adding 0 * v changes no bit.
+ 
+ /// Rows of queries that share one buffer of scores: a multiple of both kernel heights.
+-const ATTENTION_ROWS: usize = 24;
++const ATTENTION_ROWS: usize = 12;
++/// Frames that are skipped or used together, one vector of softmax weights.
++const TOGETHER: usize = 8;
++
++/// Frames in a panel of values.
++fn value_frames(t: usize) -> usize {
++    t.next_multiple_of(TOGETHER)
++}
+ 
+ fn attention_len(t: usize, head: usize) -> usize {
+-    t.next_multiple_of(NR_F) * head + t * head.next_multiple_of(NR_F)
++    t.next_multiple_of(NR_F) * head + value_frames(t) * head.next_multiple_of(NR_F)
++}
++
++/// Fetches the `len` values at `from`. The address need not exist.
++#[inline]
++#[target_feature(enable = "avx2,fma")]
++fn fetch(from: *const f32, len: usize) {
++    for at in (0..len + 15).step_by(16) {
++        _mm_prefetch::<_MM_HINT_T0>(from.wrapping_add(at).cast());
++    }
+ }
+ 
+ /// Turns 8 x 8 values: `to[j * to_stride + i] = from[i * from_stride + j]`.
+@@ -1530,6 +1585,10 @@ unsafe fn attention_pack(
+     for (p, panel) in keys.chunks_exact_mut((NR_F * head).max(1)).enumerate() {
+         for half in 0..2 {
+             let first = p * NR_F + half * 8;
++            // The rows lie far apart, which no hardware prefetcher follows.
++            for row in first + 8..first + 16 {
++                fetch(k.as_ptr().wrapping_add(row * k_stride), head);
++            }
+             let whole = if first + 8 <= t { head / 8 * 8 } else { 0 };
+             for d in (0..whole).step_by(8) {
+                 let (from, to) = (&k[first * k_stride + d..], &mut panel[d * NR_F + half * 8..]);
+@@ -1544,12 +1603,21 @@ unsafe fn attention_pack(
+             }
+         }
+     }
+-    for (p, panel) in values.chunks_exact_mut((NR_F * t).max(1)).enumerate() {
+-        let from = p * NR_F;
+-        let width = head.saturating_sub(from).min(NR_F);
+-        for (i, to) in panel.as_chunks_mut::<NR_F>().0.iter_mut().enumerate() {
+-            to[..width].copy_from_slice(&v[i * v_stride + from..][..width]);
+-            to[width..].fill(0.0);
++    // Frame by frame, so that each is read in one go.
++    let size = NR_F * value_frames(t);
++    for i in 0..value_frames(t) {
++        let from: &[f32] = if i < t { &v[i * v_stride..][..head] } else { &[] };
++        fetch(v.as_ptr().wrapping_add((i + 8) * v_stride), head);
++        let (whole, rest) = from.as_chunks::<NR_F>();
++        for (p, from) in whole.iter().enumerate() {
++            values[p * size + i * NR_F..][..NR_F].copy_from_slice(from);
++        }
++        for p in whole.len()..head.div_ceil(NR_F) {
++            let to = &mut values[p * size + i * NR_F..][..NR_F];
++            to.fill(0.0);
++            if p == whole.len() {
++                to[..rest.len()].copy_from_slice(rest);
++            }
+         }
+     }
+ }
+@@ -1629,32 +1697,82 @@ unsafe fn through_panels(
+             };
+             for j in (0..k).step_by(KC_F) {
+                 let w = w.add(p * size + j * NR_F);
+-                f32_panel(m, a.add(j), a_stride, w, (k - j).min(KC_F), c, j == 0);
++                f32_panel(m, a.add(j), a_stride, w, (k - j).min(KC_F), c, j == 0, None);
+             }
+         }
+     }
+ }
+ 
+-/// Softmax of one row, with weights below 2^-30 of the largest set to zero.
++/// c = a * W for `R` rows and 16 outputs, over the blocks of 8 inputs that `live` lists.
++#[inline]
+ #[target_feature(enable = "avx2,fma")]
+-unsafe fn attention_weights(row: &mut [f32]) {
+-    let top = _mm256_set1_ps(largest(row));
+-    let least = _mm256_set1_ps(-20.79);
+-    let mut sum = _mm256_setzero_ps();
+-    let p = row.as_mut_ptr();
+-    // SAFETY: map8 stays inside the row. Its padding is -infinity, so it adds nothing to the sum.
++unsafe fn live_rows<const R: usize>(a: *const f32, a_stride: usize, w: *const f32, live: &[u32], c: Out) {
++    // SAFETY: the caller provides whole blocks of inputs and weights for every index, and 16 values per row of c.
+     unsafe {
+-        map8!(row.len(), p, p, p, f32::NEG_INFINITY, |x, _| {
+-            let below = _mm256_sub_ps(x, top);
++        let mut t = [[_mm256_setzero_ps(); 2]; R];
++        for block in live {
++            let from = *block as usize * TOGETHER;
++            let (a, w) = (a.add(from), w.add(from * NR_F));
++            for j in 0..TOGETHER {
++                let w0 = _mm256_loadu_ps(w.add(j * NR_F));
++                let w1 = _mm256_loadu_ps(w.add(j * NR_F + 8));
++                for (i, t) in t.iter_mut().enumerate() {
++                    let x = _mm256_broadcast_ss(&*a.add(i * a_stride + j));
++                    t[0] = _mm256_fmadd_ps(x, w0, t[0]);
++                    t[1] = _mm256_fmadd_ps(x, w1, t[1]);
++                }
++            }
++        }
++        for (i, t) in t.iter().enumerate() {
++            _mm256_storeu_ps(c.t.add(i * c.stride), t[0]);
++            _mm256_storeu_ps(c.t.add(i * c.stride + 8), t[1]);
++        }
++    }
++}
++
++/// Softmax of `blocks` whole blocks of scores, with weights below 2^-30 of the largest set to zero. Returns how many blocks
++/// have any weight. Their numbers go to the start of `live`; `dead` is working space of the same size.
++#[target_feature(enable = "avx2,fma")]
++unsafe fn attention_weights(row: *mut f32, blocks: usize, live: *mut u32, dead: *mut u32) -> usize {
++    // SAFETY: the caller provides blocks * 8 scores and room for `blocks` numbers in both lists.
++    unsafe {
++        let top = _mm256_set1_ps(largest(std::slice::from_raw_parts(row, blocks * TOGETHER)));
++        let least = _mm256_set1_ps(-20.79);
++        let (mut some, mut none) = (0, 0);
++        // Both lists are written every time and only one of them grows, so there is no branch to guess.
++        for b in 0..blocks {
++            let below = _mm256_sub_ps(_mm256_loadu_ps(row.add(b * TOGETHER)), top);
++            let all = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(below, least)) == 0xff;
++            live.add(some).write(b as u32);
++            dead.add(none).write(b as u32);
++            some += usize::from(!all);
++            none += usize::from(all);
++        }
++        for i in 0..none {
++            _mm256_storeu_ps(row.add(*dead.add(i) as usize * TOGETHER), _mm256_setzero_ps());
++        }
++        let mut sum = _mm256_setzero_ps();
++        for i in 0..some {
++            let p = row.add(*live.add(i) as usize * TOGETHER);
++            let below = _mm256_sub_ps(_mm256_loadu_ps(p), top);
+             let e = _mm256_andnot_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(below, least), exp8(below));
+             sum = _mm256_add_ps(sum, e);
+-            e
+-        });
++            _mm256_storeu_ps(p, e);
++        }
+         let scale = _mm256_set1_ps(1.0 / sum8(sum));
+-        map8!(row.len(), p, p, p, 0.0f32, |x, _| _mm256_mul_ps(x, scale));
++        for i in 0..some {
++            let p = row.add(*live.add(i) as usize * TOGETHER);
++            _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), scale));
++        }
++        some
+     }
+ }
+ 
++/// Rows of one kernel call when `left` are to be done. 7 and 8 are split so that no row is left alone.
++fn f32_height(left: usize) -> usize {
++    if left == 7 || left == 8 { 4 } else { left.min(6) }
++}
++
+ #[target_feature(enable = "avx2,fma")]
+ #[allow(clippy::too_many_arguments)]
+ unsafe fn attention(
+@@ -1673,38 +1791,35 @@ unsafe fn attention(
+     }
+     let (frames, outputs) = (t.next_multiple_of(NR_F), head.next_multiple_of(NR_F));
+     let (keys, values) = packed.split_at(frames * head);
++    let (panels, depth) = (outputs / NR_F, value_frames(t));
++    let blocks = depth / TOGETHER;
+     let rows = ATTENTION_ROWS.min(n);
+-    // SAFETY: `Backend::attention` checked packed, q and seen. The scores hold `rows` x frames values, `wide` rows x outputs
+-    // and `used` t indices. Products write whole panels: straight to q where the head is whole panels, else to `wide`.
++    // SAFETY: `Backend::attention` checked packed, q and seen. The scores hold `rows` x frames values, `wide` rows x outputs,
++    // `dense` rows x head, and the lists what is written next to them. Products write whole panels: straight to q where the
++    // head is whole panels, else to `wide`.
+     unsafe {
+         let scores = s.acc.reserve(rows * frames * 4).cast::<f32>();
+         let wide = s.panel.reserve(rows * outputs * 4).cast::<f32>();
+-        let used = s.xs.reserve(t * 4).cast::<u32>();
++        let dense = s.x.reserve(rows * head * 4).cast::<f32>();
++        // `blocks` numbers each: with weight in one row, without, and for every call of the kernel a mark per block and then
++        // the list of those with weight in any of its rows. At the end t frames, for a single row.
++        let live = s.xs.reserve(((2 + 2 * rows) * blocks + t) * 4).cast::<u32>();
++        let dead = live.add(blocks);
++        let marks = dead.add(blocks);
++        let used = marks.add(2 * rows * blocks);
+         for first in (0..n).step_by(ATTENTION_ROWS) {
+             let m = ATTENTION_ROWS.min(n - first);
+             let q = q.as_mut_ptr().add(first * q_stride);
++            // The rows of q lie far apart and fall onto few sets of the cache.
++            for r in 0..m {
++                fetch(q.wrapping_add((r + 4) * q_stride), head);
++                std::ptr::copy_nonoverlapping(q.add(r * q_stride), dense.add(r * head), head);
++            }
+             let to = Out {
+                 t: scores,
+                 stride: frames,
+             };
+-            through_panels(m, q, q_stride, keys.as_ptr(), head, frames / NR_F, None, to);
+-            for r in 0..m {
+-                attention_weights(std::slice::from_raw_parts_mut(scores.add(r * frames), t));
+-            }
+-            let last = std::slice::from_raw_parts(scores.add((m - 1) * frames), t);
+-            if first + m == n
+-                && let Some(seen) = &mut seen
+-            {
+-                add_scaled(seen, last, 1.0);
+-            }
+-            let mut count = 0;
+-            if m == 1 {
+-                for (i, w) in last.iter().enumerate() {
+-                    used.add(count).write(i as u32);
+-                    count += (*w != 0.0) as usize;
+-                }
+-            }
+-            let list = (m == 1).then(|| std::slice::from_raw_parts(used, count));
++            through_panels(m, dense, head, keys.as_ptr(), head, frames / NR_F, None, to);
+             let to = if outputs == head {
+                 Out { t: q, stride: q_stride }
+             } else {
+@@ -1713,7 +1828,67 @@ unsafe fn attention(
+                     stride: outputs,
+                 }
+             };
+-            through_panels(m, scores, frames, values.as_ptr(), t, outputs / NR_F, list, to);
++            // Per kernel call: its first row, its rows, and how many blocks its list has.
++            let mut calls = [(0, 0, 0); ATTENTION_ROWS];
++            let (mut r, mut count) = (0, 0);
++            while r < m {
++                let height = f32_height(m - r);
++                let marks = marks.add(count * 2 * blocks);
++                std::ptr::write_bytes(marks, 0, blocks);
++                for r in r..r + height {
++                    let row = scores.add(r * frames);
++                    for i in t..frames {
++                        *row.add(i) = f32::NEG_INFINITY;
++                    }
++                    let some = attention_weights(row, blocks, live, dead);
++                    for i in 0..some {
++                        *marks.add(*live.add(i) as usize) = 1;
++                    }
++                }
++                let (list, mut some) = (marks.add(blocks), 0);
++                for b in 0..blocks {
++                    list.add(some).write(b as u32);
++                    some += *marks.add(b) as usize;
++                }
++                calls[count] = (r, height, some);
++                (r, count) = (r + height, count + 1);
++            }
++            let last = std::slice::from_raw_parts(scores.add((m - 1) * frames), t);
++            if first + m == n
++                && let Some(seen) = &mut seen
++            {
++                add_scaled(seen, last, 1.0);
++            }
++            if m == 1 {
++                let mut count = 0;
++                for (i, w) in last.iter().enumerate() {
++                    used.add(count).write(i as u32);
++                    count += (*w != 0.0) as usize;
++                }
++                let list = Some(std::slice::from_raw_parts(used, count));
++                through_panels(1, scores, frames, values.as_ptr(), depth, panels, list, to);
++            } else {
++                for p in 0..panels {
++                    let w = values.as_ptr().add(p * depth * NR_F);
++                    for (i, (r, height, some)) in calls[..count].iter().enumerate() {
++                        let (a, list) = (scores.add(r * frames), marks.add((2 * i + 1) * blocks));
++                        let list = std::slice::from_raw_parts(list, *some);
++                        let c = Out {
++                            t: to.t.add(p * NR_F),
++                            stride: to.stride,
++                        };
++                        let c = c.row(*r);
++                        match height {
++                            1 => live_rows::<1>(a, frames, w, list, c),
++                            2 => live_rows::<2>(a, frames, w, list, c),
++                            3 => live_rows::<3>(a, frames, w, list, c),
++                            4 => live_rows::<4>(a, frames, w, list, c),
++                            5 => live_rows::<5>(a, frames, w, list, c),
++                            _ => live_rows::<6>(a, frames, w, list, c),
++                        }
++                    }
++                }
++            }
+             if outputs != head {
+                 for r in 0..m {
+                     std::ptr::copy_nonoverlapping(wide.add(r * outputs), q.add(r * q_stride), head);
