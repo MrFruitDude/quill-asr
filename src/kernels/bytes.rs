@@ -45,6 +45,11 @@ impl Bytes {
         // SAFETY: the map is read-only. Changing or cutting the file while it is mapped would be undefined behaviour, so
         // files are only ever replaced by renaming a finished one over them, which leaves the mapped one alone.
         let map = unsafe { memmap2::Mmap::map(file)? };
+        // A trial, off by default. A system that cannot do it says so, and nothing changes.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("QUILL_HUGE").is_some() {
+            let _ = map.advise(memmap2::Advice::HugePage);
+        }
         Ok(Bytes {
             range: 0..map.len(),
             owner: Owner::File(Arc::new(map)),
