@@ -166,10 +166,13 @@ pub fn blocks(range: Range<usize>, size: usize) -> impl Iterator<Item = Range<us
         .map(move |start| start..(start + size).min(range.end))
 }
 
-/// The first `size` values of `space`, which grows if it has to.
+/// The first `size` values of `space`, which grows if it has to. Then what was in it is lost.
 pub fn room(space: &mut Vec<f32>, size: usize) -> &mut [f32] {
     if space.len() < size {
-        space.resize(size, 0.);
+        // The old memory goes first, and the new one is exactly as large as needed. Large blocks of zeros come from the system
+        // without being written, so what is never used takes up nothing.
+        *space = Vec::new();
+        *space = vec![0.; size];
     }
     &mut space[..size]
 }

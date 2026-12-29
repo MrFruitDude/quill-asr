@@ -9,7 +9,7 @@ use crate::worker::{Part, Worker, blocks, room, share};
 /// Encoder frames that go through the matrices together: whole parts for [`kernels::attention_pack_part`].
 const BLOCK: usize = 2 * kernels::PACK_FRAMES;
 /// The cache of past tokens grows by this many.
-const GROWTH: usize = 64;
+const GROWTH: usize = 32;
 /// The last layers show best which sound a token stands for.
 const LOOKING: usize = 2;
 
@@ -83,19 +83,19 @@ impl Cache {
             return;
         }
         let (old, new) = (self.capacity, tokens.next_multiple_of(GROWTH));
-        let heads = size.layers * size.kv_heads;
-        let mut keys = vec![0.; heads * size.head * new];
-        for (to, from) in keys.chunks_exact_mut(new).zip(self.keys.chunks_exact(old.max(1))) {
-            to[..self.length].copy_from_slice(&from[..self.length]);
-        }
-        let mut values = vec![0.; heads * size.head * new];
-        for (to, from) in values
-            .chunks_exact_mut(new * size.head)
-            .zip(self.values.chunks_exact((old * size.head).max(1)))
-        {
-            to[..self.length * size.head].copy_from_slice(&from[..self.length * size.head]);
-        }
-        (self.keys, self.values, self.capacity) = (keys, values, new);
+        let (length, all) = (self.length, size.layers * size.kv_heads * size.head * new);
+        // Rows of `from` values become rows of `to`. The first `used` of them count.
+        let grow = |rows: &mut Vec<f32>, from: usize, to: usize, used: usize| {
+            let mut wide = vec![0.; all];
+            for (to, from) in wide.chunks_exact_mut(to).zip(rows.chunks_exact(from.max(1))) {
+                to[..used].copy_from_slice(&from[..used]);
+            }
+            *rows = wide;
+        };
+        // One after the other, so that only one of them is there twice for a moment.
+        grow(&mut self.keys, old, new, length);
+        grow(&mut self.values, old * size.head, new * size.head, length * size.head);
+        self.capacity = new;
     }
 }
 
