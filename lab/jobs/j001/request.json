@@ -1,0 +1,31 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [
+  "tests",
+  "tokens",
+  "speed",
+  "kernels"
+ ],
+ "copies": 5,
+ "kernel_filter": "Q4,Q8 768->4608,Q8 2304->768,Q8 1024->",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {
+    "QUILL_KERNELS": "avx-vnni"
+   }
+  },
+  {
+   "name": "v2",
+   "env": {
+    "QUILL_KERNELS": "avx512-vnni"
+   }
+  }
+ ]
+}

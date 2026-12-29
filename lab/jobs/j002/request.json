@@ -1,0 +1,25 @@
+{
+ "arch": [
+  "arm"
+ ],
+ "steps": [
+  "tests",
+  "tokens",
+  "speed",
+  "kernels"
+ ],
+ "copies": 1,
+ "kernel_filter": "Q4,Q8 768->4608,Q8 2304->768,Q8 1024->",
+ "versions": [
+  {
+   "name": "base",
+   "env": {}
+  },
+  {
+   "name": "v1",
+   "env": {
+    "QUILL_KERNELS": "neon-i8mm"
+   }
+  }
+ ]
+}
