@@ -1,6 +1,7 @@
 """golden.py GOLDEN.safetensors OURS.safetensors: relative error of every value both files hold.
 
-OURS is written by `quill --trace OURS.safetensors --model FOLDER --language en CLIP.wav`.
+OURS is written by `quill --trace OURS.safetensors --model FOLDER --language en CLIP.wav`. On ARM set QUILL_ATTENTION=f32 for it:
+attention works in half precision there otherwise.
 Run with: uv run --no-project --with numpy python3 -I golden.py ...
 """
 import json

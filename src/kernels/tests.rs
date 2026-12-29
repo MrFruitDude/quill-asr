@@ -640,12 +640,24 @@ fn small_groups_of_4_bits_are_refused() {
     Packed::from_quantized(&[1; 256], &[1.0; 8], 1, 256, Format::Q4);
 }
 
+/// How far attention may be off for values around 1. On ARM it works in half precision where it can.
+fn attention_limit(b: &Backend, head: usize) -> f64 {
+    #[cfg(target_arch = "aarch64")]
+    if b.name == "neon" && super::neon::half_attention(head) {
+        return 3e-2;
+    }
+    let _ = (b, head);
+    2e-5
+}
+
 /// Every backend, `scalar` with the portable version included, against the definition in f64.
 #[test]
 fn attention_matches_its_definition() {
     let mut rng = Rng(13);
     let mut s = Scratch::new();
     for b in available() {
+        // The largest error, with the strict limit and with the other one.
+        let mut worst = [0.0f64; 2];
         for case in 0..60 {
             let (t, head, n) = match case {
                 0 => (0, 96, 3),
@@ -665,6 +677,8 @@ fn attention_matches_its_definition() {
             let (mut q, mut seen) = (start.clone(), vec![1.0; t]);
             b.attention(&packed, t, head, &mut q, sq, n, Some(&mut seen), &mut s);
             let what = format!("{} t={t} head={head} n={n}", b.name);
+            let limit = attention_limit(b, head);
+            let worst = &mut worst[usize::from(limit > 1e-3)];
             let mut last = vec![0.0f64; t];
             for (q, start) in q.chunks(sq).zip(start.chunks(sq)) {
                 let scores: Vec<f64> = (0..t)
@@ -675,13 +689,15 @@ fn attention_matches_its_definition() {
                 last = scores.iter().map(|x| (x - top).exp() / sum).collect();
                 for d in 0..head {
                     let want: f64 = (0..t).map(|i| last[i] * v[i * sv + d] as f64).sum();
-                    assert!((q[d] as f64 - want).abs() < 2e-5, "{what}: {} is not {want}", q[d]);
+                    let error = (q[d] as f64 - want).abs();
+                    assert!(error < limit, "{what}: {} is not {want}", q[d]);
+                    *worst = worst.max(error);
                 }
                 assert_eq!(q[head..], start[head..], "{what}: wrote beside the head");
             }
             for (got, want) in seen.iter().zip(&last) {
                 assert!(
-                    (*got as f64 - 1.0 - want).abs() < 2e-5,
+                    (*got as f64 - 1.0 - want).abs() < limit,
                     "{what}: seen {got}, not 1 + {want}"
                 );
             }
@@ -695,6 +711,10 @@ fn attention_matches_its_definition() {
             }
             same_bits(&parts, &q, &what);
         }
+        println!(
+            "{}: at most {:.1e} off, in half precision {:.1e}",
+            b.name, worst[0], worst[1]
+        );
     }
 }
 
@@ -714,6 +734,8 @@ fn attention_with_nearly_all_weight_on_few_frames() {
             let mut all = start.clone();
             b.attention(&packed, t, head, &mut all, head, n, None, &mut s);
             let what = format!("{} t={t} head={head}", b.name);
+            // Scores up to 180, where the steps of half precision are 1/8 wide.
+            let limit = if attention_limit(b, head) > 1e-3 { 0.3 } else { 1e-4 };
             for (all, start) in all.chunks(head).zip(start.chunks(head)) {
                 let mut one = start.to_vec();
                 b.attention(&packed, t, head, &mut one, head, 1, None, &mut s);
@@ -728,7 +750,7 @@ fn attention_with_nearly_all_weight_on_few_frames() {
                     let want: f64 = (0..t)
                         .map(|i| (scores[i] - top).exp() / sum * v[i * head + d] as f64)
                         .sum();
-                    assert!((one[d] as f64 - want).abs() < 1e-4, "{what}: {} is not {want}", one[d]);
+                    assert!((one[d] as f64 - want).abs() < limit, "{what}: {} is not {want}", one[d]);
                 }
             }
         }

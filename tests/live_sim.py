@@ -54,7 +54,9 @@ def ours(clip, folder):
     command = [quill, "--model", model, "--bits", "32", "--language", language, "--json", "--trace", trace]
     # The final text after the last sample, so that both sides see the same frames.
     command += ["--live", "--wait", "--early", "off", clip]
-    line = subprocess.run(command, stdout=subprocess.PIPE, check=True, text=True).stdout.splitlines()[-1]
+    # The simulator does not know the half precision that attention uses on ARM.
+    exact = {**os.environ, "QUILL_ATTENTION": "f32"}
+    line = subprocess.run(command, stdout=subprocess.PIPE, check=True, text=True, env=exact).stdout.splitlines()[-1]
     tensors = load(trace)
     os.remove(trace)
     return tensors["live.middle"], tensors["live.encoded"], json.loads(line)

@@ -385,7 +385,7 @@ fn matmul_as(
         let batch = if n - done <= BATCH + TILE { n - done } else { BATCH };
         // Only the last two tiles can be odd, so two spare rows are enough. An odd tile's partner row keeps whatever an
         // earlier call left there: any bytes are valid, and what comes out of them is not used.
-        let spare = batch + if choice.tile % 2 == 0 { 2 } else { batch };
+        let spare = batch + if choice.tile.is_multiple_of(2) { 2 } else { batch };
         let q = grown(&mut buffers.inputs, spare * width, 0);
         let scales = grown(&mut buffers.scales, spare * blocks, 0.);
         let offsets = grown(&mut buffers.offsets, spare * blocks, 0);
@@ -1136,13 +1136,13 @@ const QUERIES: usize = 24;
 /// Columns per panel in half precision.
 const WIDE: usize = 2 * PANEL;
 
-/// Half precision inside, twice as many numbers per instruction. Off unless `QUILL_ATTENTION=half`, because the results differ
-/// by about one part in a thousand of the largest terms.
-fn half_attention(head: usize) -> bool {
+/// Half precision inside, twice as many numbers per instruction, wherever the processor has it. The results differ slightly:
+/// on an hour of speech one more word in 9,000 was wrong. `QUILL_ATTENTION=f32` switches it off, for exact comparisons.
+pub(super) fn half_attention(head: usize) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     head.is_multiple_of(WIDE)
         && *ON.get_or_init(|| {
-            is_aarch64_feature_detected!("fp16") && std::env::var("QUILL_ATTENTION").is_ok_and(|v| v == "half")
+            is_aarch64_feature_detected!("fp16") && std::env::var("QUILL_ATTENTION").map_or(true, |v| v != "f32")
         })
 }
 
@@ -1223,7 +1223,7 @@ fn pack_full(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, h
                     }
                 }
             } else {
-                for (i, to) in to.chunks_exact_mut(PANEL).enumerate() {
+                for (i, to) in to.as_chunks_mut::<PANEL>().0.iter_mut().enumerate() {
                     for (to, row) in to.iter_mut().zip(&rows) {
                         *to = row.map_or(0., |row| row[c * 4 + i]);
                     }
@@ -1747,7 +1747,7 @@ fn silu4(x: float32x4_t) -> float32x4_t {
 }
 
 fn silu(x: &mut [f32]) {
-    map1(x, |x| silu4(x));
+    map1(x, silu4);
 }
 
 fn swiglu(gate: &[f32], up: &[f32], y: &mut [f32]) {
@@ -1761,7 +1761,7 @@ fn glu(x: &[f32], gate: &[f32], y: &mut [f32]) {
 }
 
 fn exp(x: &mut [f32]) {
-    map1(x, |x| exp4(x));
+    map1(x, exp4);
 }
 
 /// ln x = e * ln 2 + ln m, with m between sqrt(1/2) and sqrt(2), and ln m = 2 artanh((m - 1) / (m + 1)).
