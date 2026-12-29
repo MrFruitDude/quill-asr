@@ -162,7 +162,16 @@ unsafe fn through_panels(
             let halves = std::slice::from_raw_parts(w.add(p * size), size);
             f16_to_f32(halves, std::slice::from_raw_parts_mut(wide, size));
             for j in (0..k).step_by(KC_F) {
-                f32_panel(m, a.add(j), a_stride, wide.add(j * NR_F), (k - j).min(KC_F), c, j == 0);
+                f32_panel(
+                    m,
+                    a.add(j),
+                    a_stride,
+                    wide.add(j * NR_F),
+                    (k - j).min(KC_F),
+                    c,
+                    j == 0,
+                    None,
+                );
             }
         }
     }

@@ -46,6 +46,8 @@ pub struct Worker {
     pub trace: Option<Trace>,
     /// Rows that went through the feed-forward when frames share them, and rows there were.
     pub rows: [usize; 2],
+    /// Steps of the decoder, and the tokens they gave.
+    pub steps: [usize; 2],
 }
 
 impl Worker {
@@ -158,12 +160,15 @@ pub fn share<const N: usize>(
     });
 }
 
-/// `range` in pieces of at most `size`.
+/// `range` in pieces of `size`. Up to a quarter more goes with the last piece, because the kernels are slow with a few rows.
 pub fn blocks(range: Range<usize>, size: usize) -> impl Iterator<Item = Range<usize>> {
-    range
-        .clone()
-        .step_by(size)
-        .map(move |start| start..(start + size).min(range.end))
+    let mut start = range.start;
+    std::iter::from_fn(move || {
+        let left = range.end.saturating_sub(start);
+        let piece = start..start + if left <= size + size / 4 { left } else { size };
+        start = piece.end;
+        (!piece.is_empty()).then_some(piece)
+    })
 }
 
 /// The first `size` values of `space`, which grows if it has to.

@@ -18,8 +18,8 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --threads 1       threads for the encoder
   --bits 32         32, 8 or 4 bits per weight, for a folder
   --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
-  --small           take the encoder's weights out of this process after every layer (Linux): a quarter of the resident memory.
-                    The system may drop them under pressure anyway, so this is for limits and alarms that count them
+  --small           Linux: the encoder's weights leave this process once they are used, so that less memory counts as resident, which
+                    does not help a computer that is short of memory, because the system drops unused weights by itself
   --together 4      pieces of a long recording that are written at once: fewer need less memory and more time
   --json            one line of JSON per clip
   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
@@ -30,6 +30,7 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --pause 0.4       live: seconds a pause has to last before the final text is prepared
   --whole           live: take the final text from a full pass over the turn
   --trim            live: leave out the quiet before the first sound of a turn and after its last speech (a trial)
+  --guesses 7       live: check up to so many tokens of the text so far in one step. 0 is slower and gives the same texts
   --steps 24,12,24,100  live, in frames of 80 ms: how many become final at once, how many are heard after them, how often
                     early words come in between, and how far they go back before they start afresh in a pause
   --profile         print the CPU time of every part
@@ -47,6 +48,7 @@ struct Options {
     wait: bool,
     steady: bool,
     steps: Steps,
+    guesses: Option<usize>,
     profile: bool,
     trace: Option<PathBuf>,
     pack: Option<PathBuf>,
@@ -68,6 +70,7 @@ fn options() -> Result<Options> {
         wait: false,
         steady: false,
         steps: Steps::default(),
+        guesses: None,
         profile: false,
         trace: None,
         pack: None,
@@ -110,6 +113,7 @@ fn options() -> Result<Options> {
                 };
             }
             "--pause" => o.steps.pause = (value()?.parse::<f64>()? * 100.).round() as usize,
+            "--guesses" => o.guesses = Some(value()?.parse()?),
             "--steps" => {
                 let numbers = value()?;
                 let numbers: Vec<usize> = numbers
@@ -171,6 +175,7 @@ fn run() -> Result<()> {
     if let Some(together) = o.together {
         session.together = together;
     }
+    session.guesses = o.guesses.unwrap_or(session.guesses);
     if o.live && o.clips.is_empty() {
         serve::serve(&model, &mut session, &o.request, o.steps, o.steady)?;
     }
@@ -219,6 +224,8 @@ fn run() -> Result<()> {
             eprintln!("  {:<20} {spent:8.3} s {share:5.1} %", format!("{part:?}"));
         }
         eprintln!("  {:<20} {all:8.3} s, {:.2} times real time", "all", seconds / all);
+        let [steps, tokens] = session.workers[0].steps;
+        eprintln!("  the decoder wrote {tokens} tokens in {steps} steps");
         let [left, rows] = session.workers[0].rows;
         if rows > 0 {
             eprintln!("  feed-forward rows left: {:.1} %", 100. * left as f64 / rows as f64);

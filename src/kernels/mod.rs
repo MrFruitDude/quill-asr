@@ -33,6 +33,8 @@ pub use bytes::{Bytes, return_large_blocks};
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
 #[cfg(target_arch = "x86_64")]
+mod avx2_blocks;
+#[cfg(target_arch = "x86_64")]
 pub mod vnni;
 
 #[cfg(target_arch = "aarch64")]
@@ -191,6 +193,9 @@ pub struct Backend {
     pub rms_norm: fn(x: &[f32], weight: &[f32], eps: f32, y: &mut [f32]),
     pub add_scaled: fn(y: &mut [f32], x: &[f32], scale: f32),
     pub rotate: fn(x: &mut [f32], cos: &[f32], sin: &[f32]),
+    /// See [`joins`] and [`feed_forward`]. A backend without that shortcut says no to everything.
+    pub joins: fn([&Packed; 2], n: usize) -> bool,
+    pub feed_forward: Option<fn([&Packed; 2], &[f32], usize, [Option<&[f32]>; 2], &mut [f32], &mut Scratch)>,
     pub exp: fn(x: &mut [f32]),
     pub log: fn(x: &mut [f32]),
     pub f32_to_f16: fn(from: &[f32], to: &mut [u16]),
@@ -230,7 +235,8 @@ pub fn available() -> Vec<&'static Backend> {
     {
         v.push(&neon::BACKEND);
         if neon::matrix_supported() {
-            v.push(&neon::MATRIX_BACKEND);
+            let place = if neon::matrix_first() { 0 } else { 1 };
+            v.insert(place, &neon::MATRIX_BACKEND);
         }
     }
     v.push(&scalar::BACKEND);
@@ -380,9 +386,29 @@ pub struct Packed {
     format: Format,
     data: Bytes,
     backend: &'static Backend,
+    /// What AVX2 found out about each block of Q4 weights (24 outputs x 128 inputs) when it first used it.
+    #[cfg(target_arch = "x86_64")]
+    marks: Vec<std::sync::atomic::AtomicU8>,
 }
 
 impl Packed {
+    fn new(backend: &'static Backend, rows: usize, cols: usize, format: Format, data: Bytes) -> Packed {
+        Packed {
+            rows,
+            cols,
+            format,
+            data,
+            backend,
+            #[cfg(target_arch = "x86_64")]
+            marks: match format {
+                Format::Q4 => (0..rows.div_ceil(avx2::NR) * cols.div_ceil(X_BLOCK))
+                    .map(|_| Default::default())
+                    .collect(),
+                _ => Vec::new(),
+            },
+        }
+    }
+
     /// `w` is row-major, rows x cols.
     pub fn from_f32(w: &[f32], rows: usize, cols: usize, format: Format) -> Packed {
         Self::from_f32_with(best(), w, rows, cols, format)
@@ -441,13 +467,8 @@ impl Packed {
         let len = (backend.byte_len)(rows, cols, format);
         let mut buf = AlignedBuf::new(len);
         f(&mut buf.as_mut_slice()[..len]);
-        Packed {
-            rows,
-            cols,
-            format,
-            data: Bytes::from_slice(&buf.as_slice()[..len]),
-            backend,
-        }
+        let data = Bytes::from_slice(&buf.as_slice()[..len]);
+        Packed::new(backend, rows, cols, format, data)
     }
 
     /// Weights that were packed earlier with the same [`Packed::layout`], used in place from a memory-mapped file.
@@ -460,13 +481,7 @@ impl Packed {
         if !(data.as_slice().as_ptr() as usize).is_multiple_of(64) {
             return Err(format!("{rows} x {cols} {format:?}: not on a 64-byte boundary"));
         }
-        Ok(Packed {
-            rows,
-            cols,
-            format,
-            data,
-            backend: best(),
-        })
+        Ok(Packed::new(best(), rows, cols, format, data))
     }
 
     /// What `from_bytes` expects for this shape on this CPU.
@@ -534,6 +549,36 @@ pub fn matmul(w: &Packed, x: &[f32], n: usize, bias: Option<&[f32]>, y: &mut [f3
         return;
     }
     (w.backend.matmul)(w, x, n, bias, y, scratch)
+}
+
+/// Whether [`feed_forward`] can take these matrices (into the hidden units, and out of them) with `n` rows.
+pub fn joins([input, output]: [&Packed; 2], n: usize) -> bool {
+    std::ptr::eq(input.backend, output.backend)
+        && input.rows == 2 * output.cols
+        && input.backend.feed_forward.is_some()
+        && (input.backend.joins)([input, output], n)
+}
+
+/// A whole feed-forward step, y = out(silu(gate) * up), where gate and up are the first and the second half of what `input`
+/// makes of x. The same bits as [`matmul`], [`swiglu`] and [`matmul`], but nothing in between is ever written to memory as a
+/// whole. Only where [`joins`] says yes.
+pub fn feed_forward(
+    [input, output]: [&Packed; 2],
+    x: &[f32],
+    n: usize,
+    bias: [Option<&[f32]>; 2],
+    y: &mut [f32],
+    scratch: &mut Scratch,
+) {
+    assert!(joins([input, output], n), "no shortcut for these matrices");
+    assert_eq!(x.len(), n * input.cols, "x is not n x cols");
+    assert_eq!(y.len(), n * output.rows, "y is not n x rows");
+    for (b, w) in bias.iter().zip([input, output]) {
+        assert!(b.is_none_or(|b| b.len() == w.rows), "bias is not one value per output");
+    }
+    if let Some(f) = input.backend.feed_forward {
+        f([input, output], x, n, bias, y, scratch);
+    }
 }
 
 /// Plain f32 product for attention, C = A * B, with strides. A: m x k, B: k x n, C: m x n (overwritten).
@@ -768,7 +813,8 @@ pub fn kept_attention(
 }
 
 /// q = softmax(q * k^T) * v for n rows, in place. A row does not depend on the other rows of the call.
-/// `seen` (t values) gets the softmax weights of the last row added. No rows change nothing; with t = 0 the result is zero.
+/// `seen` (t values for each of the last rows, one row or more) gets their softmax weights added. No rows change nothing; with
+/// t = 0 the result is zero.
 /// Backends agree within a few units in the last place of the softmax, not bit for bit.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
@@ -855,8 +901,9 @@ impl Backend {
             "packed is not attention_len long"
         );
         assert!(
-            seen.as_ref().is_none_or(|s| s.len() == t),
-            "seen is not one value per frame"
+            seen.as_ref()
+                .is_none_or(|s| s.len() <= n.max(1) * t && (t == 0 || s.len().is_multiple_of(t))),
+            "seen is not one value per frame for some of the rows"
         );
         if n > 0 {
             assert!(
@@ -868,9 +915,17 @@ impl Backend {
     }
 }
 
+/// `seen` holds the last rows of all scores, and `scores` a block of them that `after` more follow (all counted in values). Where
+/// the block goes in `seen`, and which part of it. Both are empty if the block comes too early.
+pub(crate) fn last_rows(seen: usize, scores: usize, after: usize) -> (Range<usize>, Range<usize>) {
+    let end = seen.saturating_sub(after);
+    let len = end.min(scores);
+    (end - len..end, scores - len..scores)
+}
+
 /// Attention made of a backend's own product and softmax: turned keys, then the values.
 pub(crate) mod portable {
-    use super::{Backend, Range, Scratch};
+    use super::{Backend, Range, Scratch, last_rows};
 
     const BLOCK: usize = 32;
 
@@ -924,10 +979,9 @@ pub(crate) mod portable {
             let (q, scores) = (&mut q[first * q_stride..], &mut scores[..m * t]);
             backend.gemm_f32(m, t, head, q, q_stride, keys, t, scores, t, s);
             backend.softmax_rows(scores, t);
-            if first + m == n
-                && let Some(seen) = &mut seen
-            {
-                backend.add_scaled(seen, &scores[(m - 1) * t..], 1.0);
+            if let Some(seen) = &mut seen {
+                let (to, from) = last_rows(seen.len(), scores.len(), (n - first - m) * t);
+                backend.add_scaled(&mut seen[to], &scores[from], 1.0);
             }
             backend.gemm_f32(m, head, t, scores, t, values, head, q, q_stride, s);
         }

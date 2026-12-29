@@ -86,10 +86,19 @@ impl FeedForward {
     pub fn add(&self, x: &mut [f32], eps: f32, space: &mut Vec<f32>, scratch: &mut Scratch) {
         let (width, inner) = (self.output.weight.rows(), self.output.weight.cols());
         let n = x.len() / width;
-        let space = room(space, n * (width + 3 * inner));
+        let both = [&self.input, &self.output];
+        let weights = both.map(|m| &m.weight);
+        let joined = kernels::joins(weights, n);
+        // All of it at once: growing later could lose `h`.
+        let space = room(space, n * (width + if joined { width } else { 3 * inner }));
         let (h, space) = space.split_at_mut(n * width);
-        let (both, y) = space.split_at_mut(2 * n * inner);
         kernels::rms_norm(x, self.norm.as_f32(), eps, h);
+        if joined {
+            let bias = both.map(|m| m.bias.as_ref().map(Bytes::as_f32));
+            kernels::feed_forward(weights, h, n, bias, space, scratch);
+            return kernels::add_scaled(x, space, 1.);
+        }
+        let (both, y) = space.split_at_mut(2 * n * inner);
         self.input.run(h, both, scratch);
         self.activate(both, y);
         self.output.run(y, h, scratch);
@@ -904,7 +913,7 @@ pub(crate) mod tests {
     use crate::tokenizer::Tokenizer;
 
     /// A small network with random weights.
-    pub(crate) struct Random(Config);
+    pub(crate) struct Random(pub Config, pub Format);
 
     impl Random {
         pub(crate) fn new() -> Random {
@@ -917,7 +926,7 @@ pub(crate) mod tests {
                 head: 8,
                 theta: 1e4,
             };
-            Random(Config {
+            let config = Config {
                 mels: 16,
                 sub_channels: 4,
                 encoder: size.clone(),
@@ -926,7 +935,8 @@ pub(crate) mod tests {
                 end_token: 3,
                 max_tokens: 16,
                 eps: 1e-9,
-            })
+            };
+            Random(config, Format::F32)
         }
 
         pub(crate) fn numbers(name: &str, count: usize) -> Vec<f32> {
@@ -956,7 +966,7 @@ pub(crate) mod tests {
 
         fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed> {
             let w = Random::numbers(name, rows * cols);
-            Ok(Packed::from_f32(&w, rows, cols, Format::F32))
+            Ok(Packed::from_f32(&w, rows, cols, self.1))
         }
 
         fn vector(&self, name: &str, len: usize) -> Result<Bytes> {
