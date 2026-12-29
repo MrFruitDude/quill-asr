@@ -1437,6 +1437,20 @@ const QUERIES: usize = 24;
 /// Columns per panel in half precision.
 const WIDE: usize = 2 * PANEL;
 
+/// How many panels of halves lie side by side in memory, row by row. The decoder's heads, with 128 values, are asked by one row at
+/// a time, and all their keys and values come from memory. Eight panels keep one row busy, and side by side they are one
+/// stream instead of eight short ones, which an Apple M1 reads twice as fast. The encoder's heads work on eight rows
+/// from the cache, one panel after the other.
+fn abreast(head: usize) -> usize {
+    if head == 128 { 8 } else { 1 }
+}
+
+/// Where the panels of a product with halves are: one entry per group of panels side by side, with the first panel and the number
+/// of panels.
+fn groups(panels: usize, abreast: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..panels).step_by(abreast).map(move |p| (p, abreast.min(panels - p)))
+}
+
 /// Half precision inside, twice as many numbers per instruction, wherever the processor has it. The results differ slightly:
 /// on an hour of speech one more word in 9,000 was wrong. `QUILL_ATTENTION=f32` switches it off, for exact comparisons.
 pub(super) fn half_attention(head: usize) -> bool {
@@ -1563,35 +1577,40 @@ fn pack_half(k: &[f32], k_stride: usize, v: &[f32], v_stride: usize, t: usize, h
         return;
     }
     let (keys, values) = halves_mut(packed).split_at_mut(t.next_multiple_of(WIDE) * head);
-    for (p, panel) in keys.chunks_exact_mut(WIDE * head).enumerate() {
-        for (c, to) in panel.as_chunks_mut::<{ 8 * WIDE }>().0.iter_mut().enumerate() {
-            for h in 0..2 {
-                let mut rows = [[0u16; 8]; 8];
-                for (r, row) in rows.iter_mut().enumerate() {
-                    let r = p * WIDE + h * 8 + r;
-                    if r < t {
-                        to_half(&k[r * k_stride + c * 8..].as_chunks().0[0], row);
+    for (first, count) in groups(t.div_ceil(WIDE), abreast(head)) {
+        let (group, down) = (&mut keys[first * WIDE * head..][..count * WIDE * head], count * WIDE);
+        for p in 0..count {
+            for c in (0..head).step_by(8) {
+                for h in 0..2 {
+                    let mut rows = [[0u16; 8]; 8];
+                    for (r, row) in rows.iter_mut().enumerate() {
+                        let r = (first + p) * WIDE + h * 8 + r;
+                        if r < t {
+                            to_half(&k[r * k_stride + c..].as_chunks().0[0], row);
+                        }
                     }
+                    turn_8x8(&rows, &mut group[c * down + p * WIDE + h * 8..], down);
                 }
-                turn_8x8(&rows, &mut to[h * 8..]);
             }
         }
     }
     let deep = t.next_multiple_of(8);
-    for (p, panel) in values.chunks_exact_mut(WIDE * deep).enumerate() {
-        for (i, to) in panel.as_chunks_mut::<WIDE>().0.iter_mut().enumerate() {
+    for (first, count) in groups(head / WIDE, abreast(head)) {
+        let wide = count * WIDE;
+        let group = &mut values[first * WIDE * deep..][..wide * deep];
+        for (i, to) in group.chunks_exact_mut(wide).enumerate() {
             if i < t {
-                f32_to_f16(&v[i * v_stride + p * WIDE..][..WIDE], to);
+                f32_to_f16(&v[i * v_stride + first * WIDE..][..wide], to);
             } else {
-                *to = [0; WIDE];
+                to.fill(0);
             }
         }
     }
 }
 
-/// Column i of `rows` becomes the first half of row i of `to`, whose rows are 16 long.
-fn turn_8x8(rows: &[[u16; 8]; 8], to: &mut [u16]) {
-    assert!(to.len() >= 7 * WIDE + 8);
+/// Column i of `rows` becomes the start of row i of `to`, whose rows are `down` long.
+fn turn_8x8(rows: &[[u16; 8]; 8], to: &mut [u16], down: usize) {
+    assert!(to.len() >= 7 * down + 8);
     // SAFETY: NEON is part of every 64-bit ARM target. Every row has 8 values, and the check above covers the writes.
     unsafe {
         let r: [uint16x8_t; 8] = std::array::from_fn(|i| vld1q_u16(rows[i].as_ptr()));
@@ -1606,7 +1625,7 @@ fn turn_8x8(rows: &[[u16; 8]; 8], to: &mut [u16]) {
             })
         };
         for (i, column) in zip(zip(zip(r))).into_iter().enumerate() {
-            vst1q_u16(to.as_mut_ptr().add(i * WIDE), column);
+            vst1q_u16(to.as_mut_ptr().add(i * down), column);
         }
     }
 }
@@ -1683,7 +1702,7 @@ fn attention_half(
         }
         eights.clear();
         eights.extend(0..head / 8);
-        product_half(keys, head, inputs, m, eights, scores, wide);
+        product_half(keys, abreast(head), head, inputs, m, eights, scores, wide);
         used.fill(0);
         for (r, scores) in scores.chunks_exact_mut(wide).enumerate().take(m) {
             scores[t..].fill(HALF_LOWEST);
@@ -1699,7 +1718,7 @@ fn attention_half(
         // Most weights are so small that a half cannot tell them from zero. Frames that no row looks at add nothing.
         eights.clear();
         eights.extend(used.iter().enumerate().filter(|(_, u)| **u != 0).map(|(i, _)| i));
-        product_half(values, deep, inputs, m, eights, sums, head);
+        product_half(values, abreast(head), deep, inputs, m, eights, sums, head);
         for (r, sums) in sums.chunks_exact(head).enumerate().take(m) {
             f16_to_f32(sums, &mut q[(row + r) * q_stride..][..head]);
         }
@@ -1710,45 +1729,69 @@ fn attention_half(
 /// Minus infinity.
 const HALF_LOWEST: u16 = 0xfc00;
 
-/// C = A * B. B is in panels of 16 columns and `k` rows. A holds 8 values of row 0, 8 of row 1 and so on for all `m` rows,
-/// then the next 8 of row 0. Only the groups of 8 inputs in `eights` are added up, in that order.
-fn product_half(b: &[u16], k: usize, a: &[u16], m: usize, eights: &[usize], c: &mut [u16], c_stride: usize) {
+/// C = A * B. B is in panels of 16 columns and `k` rows, `side` of them [`abreast`]. A holds 8 values of row 0, 8 of row 1 and so
+/// on for all `m` rows, then the next 8 of row 0. Only the groups of 8 inputs in `eights` are added up, in that order.
+fn product_half(
+    b: &[u16],
+    side: usize,
+    k: usize,
+    a: &[u16],
+    m: usize,
+    eights: &[usize],
+    c: &mut [u16],
+    c_stride: usize,
+) {
     let panels = b.len() / (WIDE * k);
     assert!(is_aarch64_feature_detected!("fp16"));
     assert!(k.is_multiple_of(8) && b.len() == panels * WIDE * k && a.len() >= m * k);
     assert!(c_stride >= panels * WIDE && c.len() >= m * c_stride && eights.iter().all(|i| *i < k / 8));
-    let mut p = 0;
-    while p < panels {
-        let (b, a, c) = (b[p * WIDE * k..].as_ptr(), a.as_ptr(), c[p * WIDE..].as_mut_ptr());
-        // SAFETY: fp16 was checked, and so were all sizes. One row takes as many panels side by side as there are left.
-        p += unsafe {
-            match (m, panels - p) {
-                (1, 8..) => half_row::<8>(b, a, k, eights, c),
-                (1, 4..) => half_row::<4>(b, a, k, eights, c),
-                (1, 2..) => half_row::<2>(b, a, k, eights, c),
-                (1, _) => half_row::<1>(b, a, k, eights, c),
-                (2, _) => half_tile::<2>(b, a, eights, c, c_stride),
-                (3, _) => half_tile::<3>(b, a, eights, c, c_stride),
-                (4, _) => half_tile::<4>(b, a, eights, c, c_stride),
-                (5, _) => half_tile::<5>(b, a, eights, c, c_stride),
-                (6, _) => half_tile::<6>(b, a, eights, c, c_stride),
-                (7, _) => half_tile::<7>(b, a, eights, c, c_stride),
-                (8, _) => half_tile::<8>(b, a, eights, c, c_stride),
-                _ => panic!("at most {TILE} rows"),
+    for (first, count) in groups(panels, side) {
+        let down = count * WIDE;
+        let b = b[first * WIDE * k..][..down * k].as_ptr();
+        let (a, c) = (a.as_ptr(), c[first * WIDE..].as_mut_ptr());
+        // SAFETY: fp16 was checked, and so were all sizes. Panel p of the group starts p * 16 values after the first.
+        unsafe {
+            if m == 1 {
+                match count {
+                    8 => half_row::<8>(b, a, eights, c),
+                    7 => half_row::<7>(b, a, eights, c),
+                    6 => half_row::<6>(b, a, eights, c),
+                    5 => half_row::<5>(b, a, eights, c),
+                    4 => half_row::<4>(b, a, eights, c),
+                    3 => half_row::<3>(b, a, eights, c),
+                    2 => half_row::<2>(b, a, eights, c),
+                    1 => half_row::<1>(b, a, eights, c),
+                    _ => panic!("at most 8 panels abreast"),
+                }
+                continue;
             }
-        };
+            for p in 0..count {
+                let (b, c) = (b.add(p * WIDE), c.add(p * WIDE));
+                match m {
+                    2 => half_tile::<2>(b, down, a, eights, c, c_stride),
+                    3 => half_tile::<3>(b, down, a, eights, c, c_stride),
+                    4 => half_tile::<4>(b, down, a, eights, c, c_stride),
+                    5 => half_tile::<5>(b, down, a, eights, c, c_stride),
+                    6 => half_tile::<6>(b, down, a, eights, c, c_stride),
+                    7 => half_tile::<7>(b, down, a, eights, c, c_stride),
+                    8 => half_tile::<8>(b, down, a, eights, c, c_stride),
+                    _ => panic!("at most {TILE} rows"),
+                }
+            }
+        }
     }
 }
 
-/// `M` rows times one panel of 16 columns. Returns 1, the number of panels.
+/// `M` rows times one panel of 16 columns, whose rows are `down` apart.
 #[target_feature(enable = "neon,fp16")]
 unsafe fn half_tile<const M: usize>(
     b: *const u16,
+    down: usize,
     a: *const u16,
     eights: &[usize],
     out: *mut u16,
     stride: usize,
-) -> usize {
+) {
     // SAFETY: for every entry of `eights` the caller hands over 8 rows of 16 values at `b` and 8 values of `M` rows at `a`, and
     // `M` rows of 16 values, `stride` apart, at `out`.
     unsafe {
@@ -1756,7 +1799,7 @@ unsafe fn half_tile<const M: usize>(
         let mut sum = [[load([0u16; 8].as_ptr()); 2]; M];
         macro_rules! step {
             ($b:ident, $xs:ident, $($lane:literal)*) => {$(
-                let (b0, b1) = (load($b.add($lane * WIDE)), load($b.add($lane * WIDE + 8)));
+                let (b0, b1) = (load($b.add($lane * down)), load($b.add($lane * down + 8)));
                 for r in 0..M {
                     sum[r][0] = vfmaq_laneq_f16::<$lane>(sum[r][0], b0, $xs[r]);
                     sum[r][1] = vfmaq_laneq_f16::<$lane>(sum[r][1], b1, $xs[r]);
@@ -1764,7 +1807,7 @@ unsafe fn half_tile<const M: usize>(
             )*};
         }
         for &i in eights {
-            let (b, a) = (b.add(i * 8 * WIDE), a.add(i * 8 * M));
+            let (b, a) = (b.add(i * 8 * down), a.add(i * 8 * M));
             let xs: [float16x8_t; M] = std::array::from_fn(|r| load(a.add(r * 8)));
             step!(b, xs, 0 1 2 3 4 5 6 7);
         }
@@ -1774,28 +1817,28 @@ unsafe fn half_tile<const M: usize>(
             }
         }
     }
-    1
 }
 
-/// One row times `P` panels that lie behind each other. Returns `P`.
+/// One row times `P` panels side by side.
 #[target_feature(enable = "neon,fp16")]
-unsafe fn half_row<const P: usize>(b: *const u16, a: *const u16, k: usize, eights: &[usize], out: *mut u16) -> usize {
-    // SAFETY: the caller hands over `P` panels of k rows of 16 values at `b`, k values at `a`, and `P` times 16 at `out`.
+unsafe fn half_row<const P: usize>(b: *const u16, a: *const u16, eights: &[usize], out: *mut u16) {
+    // SAFETY: for every entry of `eights` the caller hands over 8 rows of `P` times 16 values at `b` and 8 values at `a`, and `P`
+    // times 16 at `out`.
     unsafe {
         let load = |p: *const u16| vreinterpretq_f16_u16(vld1q_u16(p));
         let mut sum = [[load([0u16; 8].as_ptr()); 2]; P];
         macro_rules! step {
-            ($x:ident, $i:ident, $($lane:literal)*) => {$(
+            ($b:ident, $x:ident, $($lane:literal)*) => {$(
                 for p in 0..P {
-                    let b = b.add((p * k + $i * 8 + $lane) * WIDE);
+                    let b = $b.add(($lane * P + p) * WIDE);
                     sum[p][0] = vfmaq_laneq_f16::<$lane>(sum[p][0], load(b), $x);
                     sum[p][1] = vfmaq_laneq_f16::<$lane>(sum[p][1], load(b.add(8)), $x);
                 }
             )*};
         }
         for &i in eights {
-            let x = load(a.add(i * 8));
-            step!(x, i, 0 1 2 3 4 5 6 7);
+            let (b, x) = (b.add(i * 8 * P * WIDE), load(a.add(i * 8)));
+            step!(b, x, 0 1 2 3 4 5 6 7);
         }
         for p in 0..P {
             for h in 0..2 {
@@ -1803,7 +1846,6 @@ unsafe fn half_row<const P: usize>(b: *const u16, a: *const u16, k: usize, eight
             }
         }
     }
-    P
 }
 
 /// Softmax of one row of scores. The weights go to row `r` of `to`, which holds 8 values of each of `m` rows in turn, and
