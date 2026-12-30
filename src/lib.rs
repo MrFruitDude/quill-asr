@@ -263,17 +263,17 @@ impl Piece {
         right + 1
     }
 
-    /// Out of a runaway: the phrase stays once, and the text goes on with the next best token after it. If it runs away again, the
-    /// sound can not be understood, and the text ends where the first one began.
+    /// Out of a runaway: the phrase stays once, and the text goes on with the next best token after it. If it runs away again, or
+    /// if there is no phrase, the sound can not be understood, and the text ends where the first runaway began.
     fn turn_back(&mut self, phrase: Range<usize>, end: u32) {
-        let again = self.not.is_some();
+        let lost = self.not.is_some() || phrase.is_empty();
         let (stay, _) = *self.not.get_or_insert((phrase.end, self.tokens[phrase.start]));
         self.tokens.truncate(stay);
-        if again {
+        if lost {
             self.tokens.push(end);
         }
         // What stays is read again in one step.
-        (self.seen, self.guessed, self.guesses, self.done) = (0, 0, Guesses::default(), again);
+        (self.seen, self.guessed, self.guesses, self.done) = (0, 0, Guesses::default(), lost);
         self.cache.clear();
         self.watch.clear();
     }

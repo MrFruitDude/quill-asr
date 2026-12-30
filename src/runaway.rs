@@ -35,7 +35,8 @@ impl Watch {
     }
 
     /// Takes the last one of `tokens`, which was written while the decoder looked most at frame `place` of `frames`. If the text
-    /// has run away, returns where the phrase stands for the first time.
+    /// has run away, returns where the phrase stands for the first time. Some go round without repeating themselves exactly. For
+    /// those it is an empty range after the last token with a look at new sound.
     pub fn see(&mut self, tokens: &[u32], place: usize, frames: usize) -> Option<Range<usize>> {
         self.seen += 1;
         let (word, bit) = (place / 64, 1 << (place % 64));
@@ -52,13 +53,18 @@ impl Watch {
             let again = self.seen > phrase && tokens[n - 1] == tokens[n - 1 - phrase];
             *same = if again { *same + 1 } else { 0 };
         }
-        if self.seen - self.heard < STILL {
+        let still = self.seen - self.heard;
+        if still < STILL {
             return None;
         }
-        let long = |same: usize| same >= STILL && same.saturating_sub(MORE) * FRAMES > 2 * SPEED * frames;
-        let phrase = 1 + self.same.iter().position(|&same| long(same))?;
-        let start = n - self.same[phrase - 1] - phrase;
-        Some(start..start + phrase)
+        let long = |tokens: usize| tokens >= STILL && tokens.saturating_sub(MORE) * FRAMES > 2 * SPEED * frames;
+        match self.same.iter().position(|&same| long(same)) {
+            Some(i) => {
+                let start = n - self.same[i] - (i + 1);
+                Some(start..start + i + 1)
+            }
+            None => long(still).then_some(n - still..n - still),
+        }
     }
 }
 
@@ -89,8 +95,15 @@ mod tests {
         assert_eq!(watch(&text, &moving, 50), None);
         // No new sound, but not more than could be said in half a minute.
         assert_eq!(watch(&[9; 240], &[0; 240], 375), None);
-        // Many tokens at one place, but not the same ones.
+    }
+
+    #[test]
+    fn going_round_without_an_exact_repeat_is_found_too() {
+        // Two seconds, and new sound only for the first four tokens.
         let text: Vec<u32> = (0..400).map(|i| i * i % 397).collect();
-        assert_eq!(watch(&text, &[0; 400], 25), None);
+        let places: Vec<usize> = (0..400).map(|i| i.min(3)).collect();
+        assert_eq!(watch(&text, &places, 25), Some((4 + 32, 4..4)));
+        // In half a minute it could be speech.
+        assert_eq!(watch(&text[..240], &places[..240], 375), None);
     }
 }
