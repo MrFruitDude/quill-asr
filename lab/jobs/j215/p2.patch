@@ -1,0 +1,2899 @@
+diff --git a/README.md b/README.md
+index 3b1f009..d2c57cb 100644
+--- a/README.md
++++ b/README.md
+@@ -43,6 +43,26 @@ A weights file is packed for one kind of instructions. If it was packed for anot
+ 
+ So 4 bits cost little in all, and probably a little more in meetings. The current version was not run on these clips. It wrote the same words as the tested ones on all other recordings we compared.
+ 
++**Scorecard.** The original model and four open programs that run it on a CPU, all measured by us at the end of December 2026 with one thread. Quill uses 4-bit weights, the other four 8-bit ones, the original full precision in Python. Word error is over both tests above, speed is times real time, bold is the best program of a row (the original is the yardstick). An empty cell means that it was not measured or does not run there.
++
++| | Quill | ct2n | CrispASR | transcribe.cpp | sherpa-onnx | Original |
++|---|---:|---:|---:|---:|---:|---:|
++| Word error, all 2,572 clips, % | 5.98 | 5.93 | 5.94 | **5.92** | | 5.94 |
++| Meetings | 8.16 | 7.95 | 7.99 | **7.93** | | 7.98 |
++| Company calls | **8.11** | 8.25 | 8.26 | 8.24 | | 8.27 |
++| Read speech and talks | 2.83 | 2.81 | **2.79** | 2.81 | | 2.81 |
++| French and Spanish | 4.72 | 4.67 | **4.61** | 4.63 | | 4.63 |
++| Speed on the i5-8400, 1 s | **14.4** | | 4.9 | 3.2 | 3.9 | 2.4 |
++| 25 s | **19.5** | | 7.0 | 4.7 | 6.4 | 5.7 |
++| 5 minutes | **21.2** | | 7.6 | 4.6 | 2.5 | 5.8 |
++| Speed on the M1, 1 s | **23.1** | 18.7 | 12.4 | 8.0 | | |
++| 25 s | **27.1** | 24.1 | 14.7 | 9.2 | | |
++| 5 minutes | **27.3** | 24.0 | 15.0 | 9.1 | | |
++| Peak memory on the i5-8400, 25 s, MB | **249** | | 756 | 694 | 1,559 | 3,347 |
++| On the M1 | **244** | 1,734 | 939 | 725 | | |
++
++In accuracy all five are about level: the differences over all clips are within chance. The other programs do things that Quill does not, such as more models and systems.
++
+ **Live calls.** On the same clips with a short pause around each one, the final texts have 6.56% word error, the original 6.46% on the same sound (+0.10, -0.05 to +0.25). Pauses make the original worse too. While somebody speaks, a call takes 15.6% of an i5-8400 core with early words and 8.0% without. On servers a call with early words takes about 7% of a core on Granite Rapids, 11% on Emerald Rapids and 12% on Zen 4. A word first appears after about 1.2 s in the middle.
+ 
+ ## Try it
+@@ -76,8 +96,7 @@ Useful options:
+ | `--language en` | one of `ar de el en es fr it ja ko nl pl pt vi zh`, or `auto` |
+ | `--clean` | leaves out hesitations and repetitions |
+ | `--threads 4` | faster, at the price of more processor time in total |
+-| `--small` | Linux: a quarter of the resident memory. Weights that have done their part of a recording leave the process. The system can take them away under pressure anyway |
+-| `--together 1` | long recordings: less memory, more processor time |
++| `--memory 64` | runs in about 64 MiB, weights included, with the same words. They are read from the disk again for every recording, about 230 MB however short it is, so many short clips take much longer, and the file leaves the system's cache. Below about 55 (long recordings: 90) a part is read again for every word, and the disk decides how long it takes; on btrfs and squashfs that is slow. The Nano model needs at least 32, or 44 with several threads. Not for live calls |
+ | `--json`, `--profile` | details per recording, processor time per part |
+ | `--live` | plays recordings as live calls. Without recordings it serves calls over standard input and output, see [src/serve.rs](src/serve.rs) |
+ 
+diff --git a/examples/kernel_bench.rs b/examples/kernel_bench.rs
+index 3434b22..cf95a0a 100644
+--- a/examples/kernel_bench.rs
++++ b/examples/kernel_bench.rs
+@@ -80,12 +80,17 @@ fn weights(n: usize, seed: u64) -> Vec<f32> {
+ 
+ fn products(b: &Bench, backend: &'static Backend) {
+     // The matrices as the engine stacks them. It works on 32 frames at a time in the encoder and one token in the decoder.
+-    let encoder: [(usize, usize, &[usize]); 5] = [
++    let encoder: [(usize, usize, &[usize]); 9] = [
+         (768, 4608, &[6, 12, 16, 25, 32, 40, 128]),
+         (2304, 768, &[6, 12, 16, 25, 32, 40, 128]),
+         (768, 2304, &[32]),
+         (768, 768, &[32]),
+         (4096, 768, &[32]),
++        // The larger model.
++        (1280, 7680, &[16, 32, 48, 64]),
++        (3840, 1280, &[16, 32, 48, 64]),
++        (1280, 3840, &[32]),
++        (1280, 1280, &[32]),
+     ];
+     let decoder: [(usize, usize, &[usize]); 4] = [
+         (1024, 6144, &[1, 2, 3, 4, 6]),
+@@ -142,8 +147,7 @@ fn mapped(b: &Bench) {
+ }
+ 
+ /// A whole feed-forward step of the encoder: its three parts one after the other, and in one pass where there is such a way.
+-fn feed_forward(b: &Bench) {
+-    let (width, inner) = (768, 2304);
++fn feed_forward(b: &Bench, width: usize, inner: usize) {
+     let name = |n: usize, how: &str| format!("Q4 feed-forward {width} n={n} {how}");
+     let ns = [12, 16, 32, 48, 64];
+     if !ns
+@@ -204,6 +208,7 @@ fn helpers(b: &Bench, be: &'static Backend) {
+         (32, 125, 96),
+         (32, 312, 96),
+         (32, 438, 96),
++        (32, 300, 160),
+         (1, 125, 128),
+         (1, 312, 128),
+         (1, 438, 128),
+@@ -299,6 +304,7 @@ fn main() {
+     memory(&b);
+     products(&b, backend);
+     mapped(&b);
+-    feed_forward(&b);
++    feed_forward(&b, 768, 2304);
++    feed_forward(&b, 1280, 3840);
+     helpers(&b, backend);
+ }
+diff --git a/src/decoder.rs b/src/decoder.rs
+index 2483b9f..1b5ff61 100644
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -3,6 +3,7 @@ use crate::Result;
+ use crate::config::Stack;
+ use crate::encoder::{FeedForward, Rotary};
+ use crate::kernels::{self, Bytes, Packed};
++use crate::shelf::{Shelf, product};
+ use crate::weights::Source;
+ use crate::worker::{Part, Worker, blocks, room, share};
+ 
+@@ -73,19 +74,35 @@ impl Cache {
+         self.farthest
+     }
+ 
++    /// Bytes for the keys and values of that many tokens.
++    pub fn bytes(tokens: usize, size: &Stack) -> usize {
++        4 * 2 * size.layers * size.kv_heads * size.head * tokens
++    }
++
++    /// Bytes for the tokens so far, and for some more.
++    pub fn memory(&self) -> usize {
++        4 * (self.keys.len() + self.values.len())
++    }
++
+     /// Forgets the text.
+     pub fn clear(&mut self) {
+         (self.length, self.farthest) = (0, 0);
+     }
+ 
+     /// Ends a step: only the first `right` of its guesses were right. What is remembered of the others lies behind the end, and
+-    /// the next tokens write over it.
+-    pub fn accept(&mut self, right: usize, frames: usize) {
++    /// the next tokens write over it. Returns the frame that each certain token looked at most.
++    pub fn accept(&mut self, right: usize, frames: usize) -> Vec<usize> {
+         self.length += right;
+-        for look in self.look.chunks_exact(frames.max(1)).take(1 + right) {
+-            self.farthest = self.farthest.max(largest(look));
+-        }
++        let looks = self.look.chunks_exact(frames.max(1)).take(1 + right);
++        let places: Vec<usize> = looks.map(largest).collect();
++        self.farthest = places.iter().fold(self.farthest, |a, &b| a.max(b));
+         self.look.clear();
++        places
++    }
++
++    /// Forgets all but the first `tokens`, and where they looked.
++    pub fn turn_back(&mut self, tokens: usize) {
++        (self.length, self.farthest) = (self.length.min(tokens), 0);
+     }
+ 
+     fn reserve(&mut self, tokens: usize, size: &Stack) {
+@@ -143,6 +160,38 @@ impl Decoder {
+         self.layers.len() * self.size.heads * kernels::kept_len(t, self.size.head)
+     }
+ 
++    /// What a step reads from memory: everything but the matrices that [`Decoder::begin`] needs.
++    pub fn weights(&self) -> usize {
++        let of = |l: &Layer| {
++            let small = [&l.self_in, &l.self_out, &l.cross_q, &l.cross_out];
++            let all = small.into_iter().chain(l.ffn.weights());
++            all.map(|w| w.bytes().len()).sum::<usize>()
++        };
++        self.layers.iter().map(of).sum::<usize>() + self.output.bytes().len()
++    }
++
++    /// What of that always stays in memory: the matrices around the attention. [`Decoder::fit`] can leave out all others.
++    pub fn attention(&self) -> usize {
++        let others = self.layers.iter().flat_map(|l| l.ffn.weights()).chain([&self.output]);
++        self.weights() - others.map(|w| w.bytes().len()).sum::<usize>()
++    }
++
++    /// Leaves as much on the disk that a step needs at most `room` bytes for weights, if that is possible.
++    pub fn fit(&self, room: usize, shelf: &mut Shelf) {
++        for layer in &self.layers {
++            layer.memory.bytes().release();
++        }
++        let missing = self.weights().saturating_sub(room);
++        let by_use: Vec<&Packed> = self
++            .layers
++            .iter()
++            .flat_map(|l| l.ffn.weights())
++            .chain([&self.output])
++            .collect();
++        let first: Vec<&Packed> = by_use.iter().rev().copied().collect();
++        shelf.leave(&first, &by_use, missing);
++    }
++
+     /// Starts a clip: prepares the keys and values of its encoder frames once for all tokens. `memory` gets them for every
+     /// layer and head.
+     pub fn begin(&self, encoded: &[f32], memory: &mut [f32], workers: &mut [Worker]) {
+@@ -189,13 +238,16 @@ impl Decoder {
+     ///
+     /// A step is limited by reading the weights from memory. Several sequences in one step read them once, and as no row of a
+     /// product depends on the other rows, each gets the same scores as alone.
+-    pub fn step(&self, sequences: &mut [Sequence], logits: &mut [f32], w: &mut Worker) {
++    pub fn step(&self, sequences: &mut [Sequence], logits: &mut [f32], w: &mut Worker, mut shelf: Option<&mut Shelf>) {
+         let (size, n) = (&self.size, sequences.iter().map(|s| s.tokens.len()).sum::<usize>());
+         let width = size.width;
+         let mut x = vec![0.; n * width];
+         let tokens = sequences.iter().flat_map(|s| s.tokens);
+         for (&token, x) in tokens.zip(x.chunks_exact_mut(width)) {
+-            self.output.row(token as usize, x);
++            match &mut shelf {
++                Some(shelf) => shelf.row(&self.output, token as usize, x),
++                None => self.output.row(token as usize, x),
++            }
+         }
+         for s in sequences.iter_mut() {
+             s.cache.reserve(s.cache.length + s.tokens.len(), size);
+@@ -206,7 +258,8 @@ impl Decoder {
+             w.lap(Part::DecoderSelf);
+             self.listen(layer, i, &mut x, sequences, w);
+             w.lap(Part::DecoderCross);
+-            layer.ffn.add(&mut x, self.eps, &mut w.space, &mut w.scratch);
++            let from = shelf.as_deref_mut();
++            layer.ffn.add(&mut x, self.eps, &mut w.space, &mut w.scratch, from);
+             w.lap(Part::DecoderFeedForward);
+             if let Some(trace) = &mut w.trace {
+                 trace.put(&format!("dec.layer{i}.out"), width, sequences[0].cache.length, &x);
+@@ -225,7 +278,7 @@ impl Decoder {
+             s.cache.length += s.tokens.len() - s.guesses;
+         }
+         kernels::rms_norm(last, self.norm.as_f32(), self.eps, h);
+-        kernels::matmul(&self.output, h, count, None, logits, &mut w.scratch);
++        product(&self.output, h, count, None, logits, &mut w.scratch, shelf);
+         w.lap(Part::DecoderOutput);
+         if let Some(trace) = &mut w.trace {
+             trace.put("dec.logits", self.vocab, sequences[0].cache.length - 1, logits);
+diff --git a/src/encoder.rs b/src/encoder.rs
+index 45de0ea..8299932 100644
+--- a/src/encoder.rs
++++ b/src/encoder.rs
+@@ -14,14 +14,15 @@
+ use crate::Result;
+ use crate::config::{Config, SUBSAMPLING, Stack, TAPS};
+ use crate::kernels::{self, Bytes, Packed, Scratch};
++use crate::shelf::{Shelf, product};
+ use crate::weights::{Linear, Source};
+ use crate::worker::{Part, Worker, blocks, room, share};
+ use std::ops::Range;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+-/// Frames that go through the matrices together. On x86-64, 4-bit weights are unpacked once per block, so 64 frames cost 2 to 3%
+-/// less than 32 for the whole program, also with a second-level cache of 256 KB. On ARM it makes no difference.
+-const BLOCK: usize = if cfg!(target_arch = "x86_64") { 64 } else { 32 };
++/// Frames that go through the matrices together. The weights are read once per block, so 64 frames cost less than 32 for the whole
++/// program: on x86-64 with AVX2 2 to 3%, on ARM servers 1 to 2% and with the larger model 2 to 5%. On an Apple M1 it is the same.
++const BLOCK: usize = 64;
+ 
+ pub struct Encoder {
+     pub size: Stack,
+@@ -29,8 +30,6 @@ pub struct Encoder {
+     subsampling: Subsampling,
+     layers: Vec<Layer>,
+     norm: Bytes,
+-    /// Give the weights of every layer back to the system once it has run.
+-    pub small: bool,
+ }
+ 
+ struct Layer {
+@@ -48,6 +47,12 @@ struct Layer {
+     conv_out: Linear,
+ }
+ 
++/// A layer for use right now: the one in the mapped file, or a copy that was read for the moment.
++enum Ready<'a> {
++    Here(&'a Layer),
++    Copy(Box<Layer>, Bytes),
++}
++
+ pub struct FeedForward {
+     norm: Bytes,
+     /// Gate and up in one matrix.
+@@ -68,6 +73,19 @@ impl Linear {
+         let bias = self.bias.as_ref().map(Bytes::as_f32);
+         kernels::matmul(&self.weight, x, x.len() / self.weight.cols(), bias, y, scratch);
+     }
++
++    /// The same with weights that may have been left on the disk.
++    fn run_from(&self, x: &[f32], y: &mut [f32], scratch: &mut Scratch, shelf: Option<&mut Shelf>) {
++        let bias = self.bias.as_ref().map(Bytes::as_f32);
++        product(&self.weight, x, x.len() / self.weight.cols(), bias, y, scratch, shelf);
++    }
++
++    fn over(&self, from: &Bytes, copy: &Bytes) -> Linear {
++        Linear {
++            weight: self.weight.over(from, copy),
++            bias: self.bias.as_ref().map(|b| b.over(from, copy)),
++        }
++    }
+ }
+ 
+ impl FeedForward {
+@@ -84,12 +102,20 @@ impl FeedForward {
+     }
+ 
+     /// x += out(silu(gate) * up)
+-    pub fn add(&self, x: &mut [f32], eps: f32, space: &mut Vec<f32>, scratch: &mut Scratch) {
++    pub fn add(
++        &self,
++        x: &mut [f32],
++        eps: f32,
++        space: &mut Vec<f32>,
++        scratch: &mut Scratch,
++        mut shelf: Option<&mut Shelf>,
++    ) {
+         let (width, inner) = (self.output.weight.rows(), self.output.weight.cols());
+         let n = x.len() / width;
+         let both = [&self.input, &self.output];
+         let weights = both.map(|m| &m.weight);
+-        let joined = kernels::joins(weights, n);
++        let here = shelf.as_ref().is_none_or(|s| weights.iter().all(|w| s.holds(w)));
++        let joined = here && kernels::joins(weights, n);
+         // All of it at once: growing later could lose `h`.
+         let space = room(space, n * (width + if joined { width } else { 3 * inner }));
+         let (h, space) = space.split_at_mut(n * width);
+@@ -100,12 +126,25 @@ impl FeedForward {
+             return kernels::add_scaled(x, space, 1.);
+         }
+         let (both, y) = space.split_at_mut(2 * n * inner);
+-        self.input.run(h, both, scratch);
++        self.input.run_from(h, both, scratch, shelf.as_deref_mut());
+         self.activate(both, y);
+-        self.output.run(y, h, scratch);
++        self.output.run_from(y, h, scratch, shelf);
+         kernels::add_scaled(x, h, 1.);
+     }
+ 
++    /// Both matrices, in the order in which they are used.
++    pub fn weights(&self) -> [&Packed; 2] {
++        [&self.input.weight, &self.output.weight]
++    }
++
++    fn over(&self, from: &Bytes, copy: &Bytes) -> FeedForward {
++        FeedForward {
++            norm: self.norm.over(from, copy),
++            input: self.input.over(from, copy),
++            output: self.output.over(from, copy),
++        }
++    }
++
+     /// silu(gate) * up
+     fn activate(&self, both: &[f32], y: &mut [f32]) {
+         let inner = self.output.weight.cols();
+@@ -402,7 +441,6 @@ impl Encoder {
+             subsampling: Subsampling::load(source, config)?,
+             layers: layers.collect::<Result<_>>()?,
+             norm: source.vector("enc.norm", size.width)?,
+-            small: false,
+             size,
+         })
+     }
+@@ -412,6 +450,19 @@ impl Encoder {
+         self.features(t) + (t * self.size.width).max(count * self.subsampling.bands)
+     }
+ 
++    /// Bytes of weights in one layer.
++    pub fn layer(&self) -> usize {
++        self.layers[0].whole().len()
++    }
++
++    /// Bytes that so many threads work in for `t` frames: each has one block of them in the middle of a feed-forward, and all
++    /// together have never more than there are.
++    pub fn working(&self, threads: usize, t: usize) -> usize {
++        let rows = threads.max(1) * (BLOCK + BLOCK / 4).min(t.div_ceil(threads.max(1)));
++        // And for each its stack, rounded inputs and small buffers: 0.2 to 0.3 MB, measured with 8 to 16 threads.
++        4 * rows * (self.size.width + 3 * self.size.inner) + threads * (320 << 10)
++    }
++
+     /// Where in that space the features have to be. Once the first layer has begun nobody needs them, and their place is used
+     /// for something else.
+     pub fn features(&self, t: usize) -> usize {
+@@ -431,6 +482,8 @@ impl Encoder {
+     ///
+     /// With `share_least`, similar neighbours share their feed-forward ([`FeedForward::add_shared`]). Only for finished clips.
+     ///
++    /// With a `shelf`, the layers are read from the disk one after the other and forgotten again.
++    ///
+     /// Returns false if `stop` was set before the end. A step that makes frames final always runs to its end, because half a
+     /// step would leave the past half changed.
+     #[allow(clippy::too_many_arguments)]
+@@ -443,6 +496,7 @@ impl Encoder {
+         rotary: &mut Rotary,
+         space: &mut [f32],
+         workers: &mut [Worker],
++        mut shelf: Option<&mut Shelf>,
+         stop: &AtomicBool,
+     ) -> bool {
+         let width = self.size.width;
+@@ -463,6 +517,13 @@ impl Encoder {
+         // `q` holds the queries and then the result of the attention.
+         let [x, q, k, v] = std::array::from_fn(|_| parts.next().unwrap_or_default());
+ 
++        if let Some(shelf) = &mut shelf {
++            let order = self.layers[layers.clone()].iter().map(Layer::whole).collect();
++            let buffers = shelf.layers;
++            shelf.start(order, false, buffers);
++        }
++        let mut now = self.layers[layers.start].ready(&mut shelf);
++
+         let mel = &rest[..count * self.subsampling.bands];
+         share(
+             workers,
+@@ -475,28 +536,28 @@ impl Encoder {
+                         self.subsampling.run(mel, b.start + skip..b.end + skip, x, worker);
+                     }
+                     if share_least.is_none() {
+-                        self.before(layers.start, b.start + start, x, [q, k, v], rotary, worker);
++                        self.before(layers.start, now.layer(), b.start + start, x, [q, k, v], rotary, worker);
+                     }
+                 }
+             },
+         );
+         // From here on that is the place for the input of the depthwise convolution.
+         let g = &mut rest[..t * width];
+-        if self.small && count > 0 {
++        if shelf.is_some() && count > 0 {
+             self.subsampling.release();
+         }
+         // Groups may reach across blocks, so all frames go through one step before any goes on.
+-        let ask = |i: usize, x: &mut [f32], [q, k, v]: [&mut [f32]; 3], workers: &mut [Worker]| {
++        let ask = |i: usize, layer: &Layer, x: &mut [f32], [q, k, v]: [&mut [f32]; 3], workers: &mut [Worker]| {
+             share(workers, t, width, [x, q, k, v], |worker, range, [x, q, k, v]| {
+                 for (b, [x, q, k, v]) in rows(range, width, [x, q, k, v]) {
+-                    self.ask(i, b.start + start, x, [q, k, v], rotary, worker);
++                    self.ask(i, layer, b.start + start, x, [q, k, v], rotary, worker);
+                 }
+             });
+         };
+         if let Some(least) = share_least {
+-            let layer = &self.layers[layers.start];
++            let layer = now.layer();
+             layer.ff1.add_shared(x, [&mut *k, &mut *v], least, self.eps, workers);
+-            ask(layers.start, &mut *x, [&mut *q, &mut *k, &mut *v], workers);
++            ask(layers.start, layer, &mut *x, [&mut *q, &mut *k, &mut *v], workers);
+         }
+         for i in layers.clone() {
+             let looking = past.as_ref().is_none_or(|(_, keep)| *keep == 0);
+@@ -517,10 +578,12 @@ impl Encoder {
+                 [&mut *x, &mut *q, &mut *g],
+                 |worker, range, [x, q, g]| {
+                     for (b, [x, q, g]) in rows(range, width, [x, q, g]) {
+-                        self.after(i, b, x, q, g, worker);
++                        self.after(i, now.layer(), b, x, q, g, worker);
+                     }
+                 },
+             );
++            let next = (i + 1 < layers.end).then(|| self.layers[i + 1].ready(&mut shelf));
++            let (layer, following) = (now.layer(), next.as_ref().map(Ready::layer));
+             let (g_all, before) = (
+                 &*g,
+                 past.as_ref().map(|(p, _)| p.layers[i - layers.start].conv.as_slice()),
+@@ -533,12 +596,12 @@ impl Encoder {
+                 |worker, range, [x, q, k, v]| {
+                     for (b, [x, q, k, v]) in rows(range, width, [x, q, k, v]) {
+                         if share_least.is_some() {
+-                            self.convolve(i, b, x, g_all, before, worker);
++                            self.convolve(i, layer, b, x, g_all, before, worker);
+                             continue;
+                         }
+-                        self.finish(i, b.clone(), x, g_all, before, worker);
+-                        if i + 1 < layers.end {
+-                            self.before(i + 1, b.start + start, x, [q, k, v], rotary, worker);
++                        self.finish(i, layer, b.clone(), x, g_all, before, worker);
++                        if let Some(following) = following {
++                            self.before(i + 1, following, b.start + start, x, [q, k, v], rotary, worker);
+                         } else if i + 1 == self.layers.len() {
+                             // The last norm, through the queries, which are free now.
+                             kernels::rms_norm(x, self.norm.as_f32(), self.eps, q);
+@@ -548,14 +611,12 @@ impl Encoder {
+                 },
+             );
+             if let Some(least) = share_least {
+-                self.layers[i]
+-                    .ff2
+-                    .add_shared(x, [&mut *k, &mut *v], least, self.eps, workers);
+-                if i + 1 < layers.end {
+-                    self.layers[i + 1]
++                layer.ff2.add_shared(x, [&mut *k, &mut *v], least, self.eps, workers);
++                if let Some(following) = following {
++                    following
+                         .ff1
+                         .add_shared(x, [&mut *k, &mut *v], least, self.eps, workers);
+-                    ask(i + 1, &mut *x, [&mut *q, &mut *k, &mut *v], workers);
++                    ask(i + 1, following, &mut *x, [&mut *q, &mut *k, &mut *v], workers);
+                 } else if i + 1 == self.layers.len() {
+                     kernels::rms_norm(x, self.norm.as_f32(), self.eps, q);
+                     x.copy_from_slice(q);
+@@ -564,10 +625,18 @@ impl Encoder {
+             if let Some((past, keep)) = &mut past {
+                 past.keep_conv(i, &g[..*keep * width]);
+             }
+-            if self.small {
+-                self.layers[i].release();
++            let done = match next {
++                Some(next) => std::mem::replace(&mut now, next),
++                None => break,
++            };
++            if let (Ready::Copy(layer, copy), Some(shelf)) = (done, &mut shelf) {
++                drop(layer);
++                shelf.back(copy);
+             }
+         }
++        if let Some(shelf) = shelf {
++            shelf.start(Vec::new(), false, 0);
++        }
+         if let Some((past, keep)) = &mut past {
+             past.frames += *keep;
+             past.held = (past.held + *keep).min(Past::MOST);
+@@ -579,15 +648,35 @@ impl Encoder {
+     }
+ 
+     /// `start` is the position of the first row of `x`.
+-    fn before(&self, i: usize, start: usize, x: &mut [f32], qkv: [&mut [f32]; 3], rotary: &Rotary, w: &mut Worker) {
+-        self.layers[i].ff1.add(x, self.eps, &mut w.space, &mut w.scratch);
++    #[allow(clippy::too_many_arguments)]
++    fn before(
++        &self,
++        i: usize,
++        layer: &Layer,
++        start: usize,
++        x: &mut [f32],
++        qkv: [&mut [f32]; 3],
++        rotary: &Rotary,
++        w: &mut Worker,
++    ) {
++        layer.ff1.add(x, self.eps, &mut w.space, &mut w.scratch, None);
+         w.lap(Part::FeedForward);
+-        self.ask(i, start, x, qkv, rotary, w);
++        self.ask(i, layer, start, x, qkv, rotary, w);
+     }
+ 
+     /// Queries, keys and values.
+-    fn ask(&self, i: usize, start: usize, x: &[f32], qkv: [&mut [f32]; 3], rotary: &Rotary, w: &mut Worker) {
+-        let (width, layer, eps) = (self.size.width, &self.layers[i], self.eps);
++    #[allow(clippy::too_many_arguments)]
++    fn ask(
++        &self,
++        i: usize,
++        layer: &Layer,
++        start: usize,
++        x: &[f32],
++        qkv: [&mut [f32]; 3],
++        rotary: &Rotary,
++        w: &mut Worker,
++    ) {
++        let (width, eps) = (self.size.width, self.eps);
+         if let Some(trace) = &mut w.trace {
+             trace.put(&format!("enc.{i}.after_ff1"), width, start, x);
+         }
+@@ -643,8 +732,9 @@ impl Encoder {
+         w.lap(Part::Attention);
+     }
+ 
+-    fn after(&self, i: usize, b: Range<usize>, x: &mut [f32], q: &[f32], g: &mut [f32], w: &mut Worker) {
+-        let (width, layer) = (self.size.width, &self.layers[i]);
++    #[allow(clippy::too_many_arguments)]
++    fn after(&self, i: usize, layer: &Layer, b: Range<usize>, x: &mut [f32], q: &[f32], g: &mut [f32], w: &mut Worker) {
++        let width = self.size.width;
+         let h = room(&mut w.space, x.len());
+         layer.att_out.run(q, h, &mut w.scratch);
+         kernels::add_scaled(x, h, 1.);
+@@ -664,9 +754,19 @@ impl Encoder {
+         }
+     }
+ 
+-    fn finish(&self, i: usize, b: Range<usize>, x: &mut [f32], g: &[f32], before: Option<&[f32]>, w: &mut Worker) {
+-        self.convolve(i, b.clone(), x, g, before, w);
+-        self.layers[i].ff2.add(x, self.eps, &mut w.space, &mut w.scratch);
++    #[allow(clippy::too_many_arguments)]
++    fn finish(
++        &self,
++        i: usize,
++        layer: &Layer,
++        b: Range<usize>,
++        x: &mut [f32],
++        g: &[f32],
++        before: Option<&[f32]>,
++        w: &mut Worker,
++    ) {
++        self.convolve(i, layer, b.clone(), x, g, before, w);
++        layer.ff2.add(x, self.eps, &mut w.space, &mut w.scratch, None);
+         w.lap(Part::FeedForward);
+         if let Some(trace) = &mut w.trace {
+             trace.put(&format!("enc.{i}.out"), self.size.width, b.start, x);
+@@ -674,8 +774,18 @@ impl Encoder {
+     }
+ 
+     /// `before` are the rows that came before `g`, if there were any.
+-    fn convolve(&self, i: usize, b: Range<usize>, x: &mut [f32], g: &[f32], before: Option<&[f32]>, w: &mut Worker) {
+-        let (width, layer) = (self.size.width, &self.layers[i]);
++    #[allow(clippy::too_many_arguments)]
++    fn convolve(
++        &self,
++        i: usize,
++        layer: &Layer,
++        b: Range<usize>,
++        x: &mut [f32],
++        g: &[f32],
++        before: Option<&[f32]>,
++        w: &mut Worker,
++    ) {
++        let width = self.size.width;
+         let space = room(&mut w.space, 2 * x.len() + width);
+         let (outside, space) = space.split_at_mut(width);
+         outside.fill(0.);
+@@ -723,12 +833,44 @@ impl Layer {
+         })
+     }
+ 
+-    /// Gives back the pages of all weights, which lie in the file in the order in which they are loaded above. Should another
+-    /// file have another order, pages that are still needed go too and simply come back.
+-    fn release(&self) {
++    /// All its weights in one piece, which lie in the file in the order in which they are loaded above.
++    fn whole(&self) -> Bytes {
+         let last = self.conv_out.bias.as_ref();
+-        if let Some(all) = last.and_then(|last| self.ff1.norm.reach(last)) {
+-            all.release();
++        let whole = last.and_then(|last| self.ff1.norm.reach(last));
++        whole.expect("a mapped file")
++    }
++
++    fn ready(&self, shelf: &mut Option<&mut Shelf>) -> Ready<'_> {
++        let Some(shelf) = shelf else { return Ready::Here(self) };
++        let copy = shelf.next();
++        Ready::Copy(Box::new(self.over(&self.whole(), &copy)), copy)
++    }
++
++    /// The same layer in `copy`, which holds what `from` holds.
++    fn over(&self, from: &Bytes, copy: &Bytes) -> Layer {
++        let bytes = |b: &Bytes| b.over(from, copy);
++        Layer {
++            ff1: self.ff1.over(from, copy),
++            ff2: self.ff2.over(from, copy),
++            att_norm: bytes(&self.att_norm),
++            att_in: self.att_in.over(from, copy),
++            q_norm: bytes(&self.q_norm),
++            k_norm: bytes(&self.k_norm),
++            att_out: self.att_out.over(from, copy),
++            conv_norm: bytes(&self.conv_norm),
++            conv_in: self.conv_in.over(from, copy),
++            depth: bytes(&self.depth),
++            depth_bias: bytes(&self.depth_bias),
++            conv_out: self.conv_out.over(from, copy),
++        }
++    }
++}
++
++impl Ready<'_> {
++    fn layer(&self) -> &Layer {
++        match self {
++            Ready::Here(layer) => layer,
++            Ready::Copy(layer, _) => layer,
+         }
+     }
+ }
+@@ -799,7 +941,8 @@ impl Subsampling {
+         })
+     }
+ 
+-    /// As [`Layer::release`].
++    /// Gives the pages of its weights back to the system. Should they lie in the file in another order than they are loaded in,
++    /// pages that are still needed go too and simply come back.
+     fn release(&self) {
+         let last = self.out.bias.as_ref();
+         if let Some(all) = last.and_then(|last| self.conv.weight.bytes().reach(last)) {
+@@ -958,11 +1101,32 @@ pub(crate) mod tests {
+         }
+ 
+         fn config_json(&self) -> String {
+-            String::new()
++            let stack = |s: &Stack| {
++                serde_json::json!({
++                    "num_hidden_layers": s.layers, "hidden_size": s.width, "intermediate_size": s.inner, "hidden_act": "silu",
++                    "num_attention_heads": s.heads, "num_key_value_heads": s.kv_heads, "head_dim": s.head,
++                    "rope_parameters": {"rope_type": "default", "rope_theta": s.theta},
++                })
++            };
++            let (mut encoder, mut decoder) = (stack(&self.0.encoder), stack(&self.0.decoder));
++            for (key, value) in [
++                ("subsampling_factor", SUBSAMPLING),
++                ("conv_kernel_size", TAPS),
++                ("subsampling_conv_kernel_size", 3),
++                ("subsampling_conv_stride", 2),
++                ("num_mel_bins", self.0.mels),
++                ("subsampling_conv_channels", self.0.sub_channels),
++            ] {
++                encoder[key] = value.into();
++            }
++            encoder["rms_norm_eps"] = self.0.eps.into();
++            decoder["vocab_size"] = self.0.vocab.into();
++            decoder["eos_token_id"] = self.0.end_token.into();
++            serde_json::json!({"encoder_config": encoder, "decoder_config": decoder}).to_string()
+         }
+ 
+         fn tokenizer(&self) -> Result<Tokenizer> {
+-            Err("none".into())
++            Ok(Tokenizer::new((0..self.0.vocab).map(|_| "a"), 5))
+         }
+ 
+         fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed> {
+@@ -1002,6 +1166,7 @@ pub(crate) mod tests {
+                 &mut rotary,
+                 &mut space,
+                 &mut workers,
++                None,
+                 &never,
+             );
+             out.extend_from_slice(&space[..keep * encoder.size.width]);
+@@ -1022,11 +1187,31 @@ pub(crate) mod tests {
+         let mut rotary = Rotary::new(&encoder.size);
+         let (mut space, input) = space_with(&encoder, &mel, 90);
+         let mut workers = [Worker::default()];
+-        assert!(encoder.run(input, 0..3, None, None, &mut rotary, &mut space, &mut workers, &never));
++        assert!(encoder.run(
++            input,
++            0..3,
++            None,
++            None,
++            &mut rotary,
++            &mut space,
++            &mut workers,
++            None,
++            &never
++        ));
+         let whole = space[..90 * 16].to_vec();
+         // Two parts of the layers, one after the other, are the same as all at once.
+         let (mut space, input) = space_with(&encoder, &mel, 90);
+-        assert!(encoder.run(input, 0..1, None, None, &mut rotary, &mut space, &mut workers, &never));
++        assert!(encoder.run(
++            input,
++            0..1,
++            None,
++            None,
++            &mut rotary,
++            &mut space,
++            &mut workers,
++            None,
++            &never
++        ));
+         assert!(encoder.run(
+             Input::Ready(90),
+             1..3,
+@@ -1035,6 +1220,7 @@ pub(crate) mod tests {
+             &mut rotary,
+             &mut space,
+             &mut workers,
++            None,
+             &never
+         ));
+         assert!(close(&space[..90 * 16], &whole, 0.));
+@@ -1081,14 +1267,22 @@ pub(crate) mod tests {
+                 .run(&mel[..heard * 8 * bands], first..heard, &mut x, &mut worker);
+             for (i, held) in held.iter_mut().enumerate() {
+                 let [mut q, mut k, mut v, mut g] = [0; 4].map(|_| vec![0.; n * d]);
+-                encoder.before(i, first, &mut x, [&mut q, &mut k, &mut v], &rotary, &mut worker);
++                encoder.before(
++                    i,
++                    &encoder.layers[i],
++                    first,
++                    &mut x,
++                    [&mut q, &mut k, &mut v],
++                    &rotary,
++                    &mut worker,
++                );
+                 let join = |old: &[f32], new: &[f32]| [old, new].concat();
+                 let (all_k, all_v) = (join(&held[0], &k), join(&held[1], &v));
+                 encoder.attend(i, &mut q, &all_k, &all_v, None, &mut worker);
+-                encoder.after(i, 0..n, &mut x, &q, &mut g, &mut worker);
++                encoder.after(i, &encoder.layers[i], 0..n, &mut x, &q, &mut g, &mut worker);
+                 let all_g = join(&held[2], &g);
+                 // The convolution over all rows, of which only the new ones are used.
+-                encoder.finish(i, first..heard, &mut x, &all_g, None, &mut worker);
++                encoder.finish(i, &encoder.layers[i], first..heard, &mut x, &all_g, None, &mut worker);
+                 for (held, new) in held.iter_mut().zip([&k, &v, &g]) {
+                     held.extend_from_slice(&new[..(last - first) * d]);
+                 }
+@@ -1139,7 +1333,17 @@ pub(crate) mod tests {
+             let (mut space, input) = space_with(&encoder, &mel, 90);
+             let mut workers: Vec<Worker> = (0..threads).map(|_| Worker::default()).collect();
+             let never = AtomicBool::new(false);
+-            assert!(encoder.run(input, 0..3, least, None, &mut rotary, &mut space, &mut workers, &never));
++            assert!(encoder.run(
++                input,
++                0..3,
++                least,
++                None,
++                &mut rotary,
++                &mut space,
++                &mut workers,
++                None,
++                &never
++            ));
+             space.truncate(90 * 16);
+             (space, workers[0].rows)
+         };
+diff --git a/src/kernels/amx.rs b/src/kernels/amx.rs
+index a6705f0..755c489 100644
+--- a/src/kernels/amx.rs
++++ b/src/kernels/amx.rs
+@@ -13,7 +13,7 @@
+ 
+ use super::avx2::CHUNK;
+ use super::avx512::quantize_row;
+-use super::vnni::{BASE_BYTES, NR, SCALE_BYTES, block_bytes, panel_bytes};
++use super::vnni::{BASE_BYTES, BLOCKS, NR, SCALE_BYTES, block_bytes, panel_bytes};
+ use super::*;
+ use std::arch::asm;
+ use std::arch::x86_64::*;
+@@ -24,8 +24,6 @@ const TILE: usize = 16;
+ const TILE_BYTES: usize = 1024;
+ /// Fewer rows than this are not worth a tile.
+ pub(super) const LEAST_ROWS: usize = 4;
+-/// Blocks of inputs that stay in the first-level cache while all outputs pass by.
+-const BLOCKS: usize = 6;
+ 
+ pub(super) fn supported() -> bool {
+     static FOUND: OnceLock<bool> = OnceLock::new();
+diff --git a/src/kernels/avx2_blocks.rs b/src/kernels/avx2_blocks.rs
+index 6b9b9d4..7a1a144 100644
+--- a/src/kernels/avx2_blocks.rs
++++ b/src/kernels/avx2_blocks.rs
+@@ -202,7 +202,9 @@ unsafe fn block_4x24(x: *const u8, block: &Block, xs: *const f32, chunks: usize,
+             "vmovdqa ymm9, ymm0",
+             "vmovdqa ymm10, ymm1",
+             "vmovdqa ymm11, ymm2",
+-            ".p2align 5",
++            // The loop starts at the start of a cache line, or the rest of the program decides where it lies. In the middle of one it
++            // is about 1% slower for a whole clip on an i5-8400, and as much faster on Zen 3.
++            ".p2align 6",
+             "2:",
+             step!("0"),
+             step!("1"),
+diff --git a/src/kernels/bytes.rs b/src/kernels/bytes.rs
+index 543a324..9acbdca 100644
+--- a/src/kernels/bytes.rs
++++ b/src/kernels/bytes.rs
+@@ -1,6 +1,8 @@
+ //! Bytes that several matrices can share, either in memory or in a memory-mapped file.
+ //! A mapped file is read in place: every process that uses it shares one copy.
++//! [`Disk`] reads parts of the same file past the system's cache, for a process that must not hold all of it.
+ use std::fs::File;
++use std::io::Write;
+ use std::ops::Range;
+ use std::sync::Arc;
+ 
+@@ -15,14 +17,16 @@ pub struct Bytes {
+ 
+ #[derive(Clone)]
+ enum Owner {
+-    Memory(Arc<Vec<Line>>),
++    Memory(Arc<Vec<Page>>),
+     File(Arc<memmap2::Mmap>),
+ }
+ 
+-/// One cache line, so that memory of our own is as well aligned as a mapped file.
++/// The unit of memory of our own: as well aligned as a mapped file, and so that a disk can write into it without a copy.
+ #[derive(Clone, Copy)]
+-#[repr(C, align(64))]
+-struct Line([u8; 64]);
++#[repr(C, align(4096))]
++pub struct Page([u8; PAGE]);
++
++const PAGE: usize = 4096;
+ 
+ /// For a program, not a library: from now on every block of 64 KB or more goes straight back to the system when it is freed.
+ /// The allocator of Linux (glibc) would raise that limit to the largest block it has seen, and keep the holes: 5 MB for a long
+@@ -40,16 +44,122 @@ pub fn return_large_blocks() {
+     }
+ }
+ 
++fn pages_as_bytes(pages: &[Page]) -> &[u8] {
++    // SAFETY: a page is 4096 plain bytes without padding, and the length covers exactly the slice.
++    unsafe { std::slice::from_raw_parts(pages.as_ptr().cast::<u8>(), size_of_val(pages)) }
++}
++
++fn pages_as_bytes_mut(pages: &mut [Page]) -> &mut [u8] {
++    // SAFETY: as above, and every bit pattern is a page.
++    unsafe { std::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<u8>(), size_of_val(pages)) }
++}
++
++/// A file that is mapped too, opened a second time to be read piece by piece. On Linux the pieces come straight from the disk and
++/// never enter the system's cache, where they would count as memory of this process and push out what is still needed.
++///
++/// It never asks whether a part is in memory already. The answer cannot tell what others hold from what this process brought in
++/// itself, and it can be wrong a moment later.
++pub struct Disk(File);
++
++impl Disk {
++    /// `file` once more, so it is the same one even if another has taken its name.
++    pub fn new(file: &File) -> std::io::Result<Disk> {
++        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
++        {
++            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
++            const O_DIRECT: i32 = if cfg!(target_arch = "x86_64") { 0x4000 } else { 0x10000 };
++            let path = format!("/proc/self/fd/{}", file.as_raw_fd());
++            let direct = File::options().read(true).custom_flags(O_DIRECT).open(path);
++            // Not every file system can do it.
++            if let Ok(direct) = direct {
++                return Ok(Disk(direct));
++            }
++        }
++        Ok(Disk(file.try_clone()?))
++    }
++
++    /// Puts the bytes `place` of the file into `buffer`, which is used again and again. Returns where in it they start.
++    #[cfg(unix)]
++    pub fn fill(&self, place: Range<usize>, buffer: &mut Vec<Page>) -> std::io::Result<usize> {
++        use std::io::{Error, ErrorKind};
++        use std::os::unix::fs::FileExt;
++        // The disk only knows whole pages.
++        let from = place.start / PAGE * PAGE;
++        let need = place.end - from;
++        let count = need.div_ceil(PAGE);
++        if buffer.len() < count {
++            // Not `resize`, which would hold the old and the new one for a moment.
++            *buffer = Vec::new();
++            buffer.reserve_exact(count);
++            buffer.resize(count, Page([0; PAGE]));
++        }
++        let bytes = &mut pages_as_bytes_mut(buffer)[..count * PAGE];
++        let mut got = 0;
++        while got < need {
++            match self.0.read_at(&mut bytes[got..], (from + got) as u64) {
++                Ok(0) => {
++                    let what = "the file with the weights is shorter than it was";
++                    return Err(Error::new(ErrorKind::UnexpectedEof, what));
++                }
++                Ok(n) => got += n,
++                Err(e) if e.kind() == ErrorKind::Interrupted => {}
++                Err(e) => return Err(Error::new(e.kind(), format!("the weights cannot be read: {e}"))),
++            }
++        }
++        // Whole pages: the system leaves one alone of which only a part is named.
++        self.forget(from, count * PAGE);
++        Ok(place.start - from)
++    }
++
++    /// Some file systems cannot read past the cache, or do it only for some files. What was read is in our buffer now, so its pages
++    /// have to go: they are read again for every token, look important for that, and would push out the weights that stay. The
++    /// system keeps pages that another process has mapped.
++    #[cfg(unix)]
++    fn forget(&self, from: usize, length: usize) {
++        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
++        {
++            use std::os::fd::AsRawFd;
++            unsafe extern "C" {
++                fn posix_fadvise(file: i32, from: i64, length: i64, advice: i32) -> i32;
++            }
++            const DONTNEED: i32 = 4;
++            // SAFETY: the function's signature in fcntl.h with 64-bit offsets, and an open file. It is only advice.
++            let _ = unsafe { posix_fadvise(self.0.as_raw_fd(), from as i64, length as i64, DONTNEED) };
++        }
++        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
++        let _ = (from, length);
++    }
++
++    #[cfg(not(unix))]
++    pub fn fill(&self, _: Range<usize>, _: &mut Vec<Page>) -> std::io::Result<usize> {
++        Err(std::io::ErrorKind::Unsupported.into())
++    }
++
++    /// A copy of `part` of the mapped file. If reading fails, the part itself, and the buffer back.
++    pub fn bring(&self, part: &Bytes, mut buffer: Vec<Page>) -> (Bytes, Option<Vec<Page>>) {
++        match self.fill(part.place(), &mut buffer) {
++            Ok(start) => (Bytes::from_pages(buffer, start..start + part.len()), None),
++            Err(e) => {
++                // Said once: the map may still have the answer, but if the disk is broken the system ends the program without a word.
++                static SAID: std::sync::Once = std::sync::Once::new();
++                SAID.call_once(|| {
++                    // Not `eprintln`, which ends the thread if nobody listens any more.
++                    let _ = writeln!(
++                        std::io::stderr(),
++                        "{e}. Using the mapped file, which can take more memory"
++                    );
++                });
++                (part.clone(), Some(buffer))
++            }
++        }
++    }
++}
++
+ impl Bytes {
+     pub fn map(file: &File) -> std::io::Result<Bytes> {
+         // SAFETY: the map is read-only. Changing or cutting the file while it is mapped would be undefined behaviour, so
+         // files are only ever replaced by renaming a finished one over them, which leaves the mapped one alone.
+         let map = unsafe { memmap2::Mmap::map(file)? };
+-        // A trial, off by default. A system that cannot do it says so, and nothing changes.
+-        #[cfg(target_os = "linux")]
+-        if std::env::var_os("QUILL_HUGE").is_some() {
+-            let _ = map.advise(memmap2::Advice::HugePage);
+-        }
+         Ok(Bytes {
+             range: 0..map.len(),
+             owner: Owner::File(Arc::new(map)),
+@@ -57,20 +167,43 @@ impl Bytes {
+     }
+ 
+     pub fn from_slice(bytes: &[u8]) -> Bytes {
+-        let lines = bytes
+-            .chunks(64)
++        let pages = bytes
++            .chunks(PAGE)
+             .map(|part| {
+-                let mut line = Line([0; 64]);
+-                line.0[..part.len()].copy_from_slice(part);
+-                line
++                let mut page = Page([0; PAGE]);
++                page.0[..part.len()].copy_from_slice(part);
++                page
+             })
+             .collect();
++        Bytes::from_pages(pages, 0..bytes.len())
++    }
++
++    fn from_pages(pages: Vec<Page>, range: Range<usize>) -> Bytes {
+         Bytes {
+-            owner: Owner::Memory(Arc::new(lines)),
+-            range: 0..bytes.len(),
++            owner: Owner::Memory(Arc::new(pages)),
++            range,
+         }
+     }
+ 
++    /// The memory itself, to be used again, if it is not a file and nobody else holds a part of it.
++    pub fn into_pages(self) -> Option<Vec<Page>> {
++        match self.owner {
++            Owner::Memory(pages) => Arc::try_unwrap(pages).ok(),
++            Owner::File(_) => None,
++        }
++    }
++
++    /// The same bytes in `copy`, which holds what `from` holds. These are a part of `from`.
++    pub fn over(&self, from: &Bytes, copy: &Bytes) -> Bytes {
++        let start = self.range.start - from.range.start;
++        copy.part(start..start + self.len()).expect("a part of the original")
++    }
++
++    /// Where they are in their file, or in their memory.
++    pub fn place(&self) -> Range<usize> {
++        self.range.clone()
++    }
++
+     pub fn from_f32(values: Vec<f32>) -> Bytes {
+         // SAFETY: any four bytes of an f32 are four valid bytes, and the length covers exactly the vector.
+         let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) };
+@@ -119,10 +252,7 @@ impl Bytes {
+ 
+     pub fn as_slice(&self) -> &[u8] {
+         let all = match &self.owner {
+-            // SAFETY: a line is 64 plain bytes without padding, and the length covers exactly the vector.
+-            Owner::Memory(lines) => unsafe {
+-                std::slice::from_raw_parts(lines.as_ptr().cast::<u8>(), lines.len() * 64)
+-            },
++            Owner::Memory(pages) => pages_as_bytes(pages),
+             Owner::File(map) => map,
+         };
+         &all[self.range.clone()]
+diff --git a/src/kernels/mod.rs b/src/kernels/mod.rs
+index 47f0170..2225ad9 100644
+--- a/src/kernels/mod.rs
++++ b/src/kernels/mod.rs
+@@ -28,7 +28,7 @@
+ mod bytes;
+ pub mod scalar;
+ 
+-pub use bytes::{Bytes, return_large_blocks};
++pub use bytes::{Bytes, Disk, Page, return_large_blocks};
+ 
+ #[cfg(target_arch = "x86_64")]
+ mod amx;
+@@ -58,6 +58,8 @@ use std::sync::OnceLock;
+ pub const X_BLOCK: usize = 128;
+ /// Keys and values can be prepared in parts of whole multiples of this many frames.
+ pub const PACK_FRAMES: usize = 16;
++/// Every backend but `scalar` stores this many rows of a matrix together, or a whole fraction of them, so a matrix can be cut there.
++pub const CUT_ROWS: usize = 96;
+ /// Largest `|sw|` for each quantized format.
+ pub const Q4_SW_MAX: i32 = 16384;
+ pub const Q8_SW_MAX: i32 = 2048;
+@@ -426,7 +428,7 @@ pub struct Packed {
+     backend: &'static Backend,
+     /// What AVX2 found out about each block of Q4 weights (24 outputs x 128 inputs) when it first used it.
+     #[cfg(target_arch = "x86_64")]
+-    marks: Vec<std::sync::atomic::AtomicU8>,
++    marks: std::sync::Arc<[std::sync::atomic::AtomicU8]>,
+ }
+ 
+ impl Packed {
+@@ -442,7 +444,7 @@ impl Packed {
+                 Format::Q4 => (0..rows.div_ceil(avx2::NR) * cols.div_ceil(X_BLOCK))
+                     .map(|_| Default::default())
+                     .collect(),
+-                _ => Vec::new(),
++                _ => Default::default(),
+             },
+         }
+     }
+@@ -509,6 +511,11 @@ impl Packed {
+         Packed::new(backend, rows, cols, format, data)
+     }
+ 
++    /// A matrix with nothing in it, for somebody who only writes the weights down.
++    pub fn none() -> Packed {
++        Packed::new(best(), 0, 0, Format::F32, Bytes::from_slice(&[]))
++    }
++
+     /// Weights that were packed earlier with the same [`Packed::layout`], used in place from a memory-mapped file.
+     /// They must start on a 64-byte boundary.
+     pub fn from_bytes(data: Bytes, rows: usize, cols: usize, format: Format) -> Result<Packed, String> {
+@@ -541,6 +548,28 @@ impl Packed {
+         &self.data
+     }
+ 
++    /// The same matrix in `copy`, which holds what `from` holds, see [`Bytes::over`].
++    pub fn over(&self, from: &Bytes, copy: &Bytes) -> Packed {
++        Packed {
++            data: self.data.over(from, copy),
++            #[cfg(target_arch = "x86_64")]
++            marks: self.marks.clone(),
++            ..*self
++        }
++    }
++
++    /// Some of the rows as a matrix of their own, in the same place. They start at a multiple of [`CUT_ROWS`] and end at one or
++    /// with the matrix. `None` if this backend stores the rows in another way.
++    pub fn cut(&self, rows: Range<usize>) -> Option<Packed> {
++        let ends = rows.end == self.rows || rows.end.is_multiple_of(CUT_ROWS);
++        if self.backend.name == scalar::BACKEND.name || !rows.start.is_multiple_of(CUT_ROWS) || !ends {
++            return None;
++        }
++        let place = |rows| (self.backend.byte_len)(rows, self.cols, self.format);
++        let data = self.data.part(place(rows.start)..place(rows.end))?;
++        Some(Packed::new(self.backend, rows.len(), self.cols, self.format, data))
++    }
++
+     /// The real weights of one output, for a token embedding that shares its matrix with the output layer.
+     pub fn row(&self, row: usize, out: &mut [f32]) {
+         assert!(row < self.rows, "there is no row {row}");
+diff --git a/src/kernels/scalar.rs b/src/kernels/scalar.rs
+index 30e2ca3..b6c7482 100644
+--- a/src/kernels/scalar.rs
++++ b/src/kernels/scalar.rs
+@@ -247,32 +247,58 @@ pub fn quantize(w: &[f32], rows: usize, cols: usize, format: Format) -> Quantize
+     assert_eq!(w.len(), rows * cols, "weights are not rows x cols");
+     assert!(w.iter().all(|v| v.is_finite()), "weights contain NaN or infinity");
+     let mut out = Quantized::zeros(rows, cols, format);
+-    let groups = out.groups();
+-    for r in 0..rows {
+-        let row = &w[r * cols..][..cols];
+-        let q = &mut out.w[r * cols..][..cols];
+-        let steps: Vec<f32> = row
+-            .chunks(w_group(format))
+-            .zip(q.chunks_mut(w_group(format)))
+-            .map(|(w, q)| best_step(w, format, q))
+-            .collect();
+-        let base = steps.iter().fold(0.0f32, |m, s| m.max(s.abs())) / limits(format).2;
+-        out.base[r] = base;
+-        if base == 0.0 {
+-            q.fill(0);
+-            continue;
+-        }
+-        for (g, (w, q)) in row
+-            .chunks(w_group(format))
+-            .zip(q.chunks_mut(w_group(format)))
+-            .enumerate()
+-        {
+-            out.sw[r * groups + g] = settle(w, steps[g], base, format, q);
+-        }
++    if w.is_empty() {
++        return out;
+     }
++    let groups = out.groups();
++    // The search takes minutes for a whole model, and every row is on its own. Small matrices are not worth a thread.
++    let threads = match w.len() < 1 << 18 {
++        true => 1,
++        false => std::thread::available_parallelism().map_or(1, |n| n.get()),
++    };
++    let share = rows.div_ceil(threads);
++    std::thread::scope(|scope| {
++        let parts = w
++            .chunks(share * cols)
++            .zip(out.w.chunks_mut(share * cols))
++            .zip(out.sw.chunks_mut(share * groups))
++            .zip(out.base.chunks_mut(share));
++        for (((w, q), sw), base) in parts {
++            let part = move || {
++                let rows = w.chunks(cols).zip(q.chunks_mut(cols));
++                for (((w, q), sw), base) in rows.zip(sw.chunks_mut(groups)).zip(base) {
++                    *base = quantize_row(w, format, q, sw);
++                }
++            };
++            if threads == 1 {
++                part();
++            } else {
++                scope.spawn(part);
++            }
++        }
++    });
+     out
+ }
+ 
++/// Fills in the whole numbers and the scales of one row, and returns its `base`.
++fn quantize_row(row: &[f32], format: Format, q: &mut [i8], sw: &mut [i16]) -> f32 {
++    let steps: Vec<f32> = row
++        .chunks(w_group(format))
++        .zip(q.chunks_mut(w_group(format)))
++        .map(|(w, q)| best_step(w, format, q))
++        .collect();
++    let base = steps.iter().fold(0.0f32, |m, s| m.max(s.abs())) / limits(format).2;
++    if base == 0.0 {
++        q.fill(0);
++        return base;
++    }
++    let groups = row.chunks(w_group(format)).zip(q.chunks_mut(w_group(format)));
++    for (((w, q), sw), step) in groups.zip(sw).zip(steps) {
++        *sw = settle(w, step, base, format, q);
++    }
++    base
++}
++
+ /// See [`Quantized::from_scaled`].
+ pub fn from_scaled(codes: &[i8], scales: &[f32], group: usize, rows: usize, cols: usize, format: Format) -> Quantized {
+     assert_eq!(codes.len(), rows * cols, "codes are not rows x cols");
+diff --git a/src/kernels/tests.rs b/src/kernels/tests.rs
+index 70c7667..fc1dea1 100644
+--- a/src/kernels/tests.rs
++++ b/src/kernels/tests.rs
+@@ -113,9 +113,13 @@ fn matmul_matches_scalar_bit_for_bit() {
+                     5 => (16, 2304),
+                     6 => (40, 3072),
+                     7 => (17, 4096),
++                    8 => (56, 1280),
++                    9 => (32, 3840),
++                    // More inputs than any backend takes at once.
++                    10 => (33, 5000),
+                     _ => (1 + rng.below(80), 1 + rng.below(700)),
+                 };
+-                let n = if case < 8 { 9 } else { rng.below(45) };
++                let n = if case < 11 { 9 } else { rng.below(45) };
+                 let w = rng.normals(rows * cols, 0.02);
+                 let q = Packed::from_f32_with(b, &w, rows, cols, format);
+                 let r = Packed::from_f32_with(&scalar::BACKEND, &w, rows, cols, format);
+@@ -141,6 +145,8 @@ fn few_rows_match_scalar_bit_for_bit() {
+             (56, 1024),
+             (50, 1500),
+             (31, 3072),
++            (40, 1280),
++            (25, 3840),
+         ] {
+             for format in [Format::F32, Format::Q8, Format::Q4] {
+                 let w = rng.normals(rows * cols, 0.02);
+@@ -287,10 +293,10 @@ fn feed_forward_in_one_pass_changes_no_bit() {
+     let mut rng = Rng(13);
+     let mut s = Scratch::new();
+     for b in others() {
+-        for case in 0..32 {
+-            let (width, inner) = [(128, 384), (50, 768), (300, 384), (768, 2304)][case % 4];
++        for case in 0..40 {
++            let (width, inner) = [(128, 384), (50, 768), (300, 384), (768, 2304), (1280, 3840)][case % 5];
+             // The encoder sends 64 rows at once, and up to 80 at the end of a clip.
+-            let n = [32, 64, 80].get(case / 4).copied().unwrap_or_else(|| 1 + rng.below(80));
++            let n = [32, 64, 80].get(case / 5).copied().unwrap_or_else(|| 1 + rng.below(80));
+             let format = if case == 13 { Format::Q8 } else { Format::Q4 };
+             let mut matrix = |rows: usize, cols: usize| {
+                 let mut w = rng.normals(rows * cols, 0.05);
+@@ -446,6 +452,76 @@ fn packed_bytes_can_be_used_again() {
+     }
+ }
+ 
++/// A matrix in pieces, each used from a copy of its bytes, gives what it gives as a whole.
++#[test]
++fn pieces_of_a_matrix_give_the_same_bits() {
++    let mut rng = Rng(16);
++    let mut s = Scratch::new();
++    for b in others() {
++        for (rows, cols) in [(1000, 256), (96, 128), (50, 256), (193, 128)] {
++            let w = rng.normals(rows * cols, 1.0);
++            for format in [Format::F32, Format::Q8, Format::Q4] {
++                let p = Packed::from_f32_with(b, &w, rows, cols, format);
++                for (n, step) in [(1, 96), (3, 192), (17, 480)] {
++                    let x = nasty_rows(&mut rng, n, cols);
++                    let mut want = vec![0.0; n * rows];
++                    matmul(&p, &x, n, None, &mut want, &mut s);
++                    let mut length = 0;
++                    for start in (0..rows).step_by(step) {
++                        let range = start..(start + step).min(rows);
++                        let piece = p.cut(range.clone()).unwrap();
++                        length += piece.as_bytes().len();
++                        let copy = Bytes::from_slice(piece.as_bytes());
++                        let piece = piece.over(piece.bytes(), &copy);
++                        let mut got = vec![0.0; n * range.len()];
++                        matmul(&piece, &x, n, None, &mut got, &mut s);
++                        let part: Vec<f32> = want.chunks(rows).flat_map(|y| &y[range.clone()]).copied().collect();
++                        same_bits(
++                            &got,
++                            &part,
++                            &format!("{} {format:?} {rows} x {cols}, rows {range:?}", b.name),
++                        );
++                        let (mut a, mut b) = (vec![0.0; cols], vec![0.0; cols]);
++                        p.row(range.end - 1, &mut a);
++                        piece.row(range.len() - 1, &mut b);
++                        same_bits(&a, &b, "row");
++                    }
++                    assert_eq!(length, p.as_bytes().len(), "pieces leave nothing out");
++                }
++                assert!(p.cut(1..rows).is_none() && p.cut(0..rows.min(97) - 7).is_none());
++            }
++        }
++    }
++}
++
++#[test]
++fn parts_of_a_file_come_as_they_are() {
++    let path = std::env::temp_dir().join(format!("quill-test-{}-disk", std::process::id()));
++    let all: Vec<u8> = (0..70_001u32)
++        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
++        .collect();
++    std::fs::write(&path, &all).unwrap();
++    let file = std::fs::File::open(&path).unwrap();
++    let (map, disk) = (Bytes::map(&file).unwrap(), Disk::new(&file).unwrap());
++    // Another file takes the name. The first one stays what is read.
++    std::fs::remove_file(&path).unwrap();
++    let mut buffer = Vec::new();
++    for place in [
++        0..1,
++        0..70_001,
++        4096..8192,
++        64..65,
++        69_999..70_001,
++        8191..8193,
++        5000..5000,
++    ] {
++        let (copy, left) = disk.bring(&map.part(place.clone()).unwrap(), buffer);
++        assert!(copy.as_slice() == &all[place.clone()] && left.is_none(), "{place:?}");
++        buffer = copy.into_pages().expect("a copy, and nobody else has it");
++    }
++    assert!(disk.fill(70_000..70_002, &mut buffer).is_err(), "behind the end");
++}
++
+ #[test]
+ fn gemm_matches_scalar_bit_for_bit() {
+     let mut rng = Rng(7);
+@@ -480,6 +556,7 @@ fn depthwise_matches_scalar_bit_for_bit() {
+                 1 => (1, 768),
+                 2 => (3, 768),
+                 3 => (437, 768),
++                4 => (125, 1280),
+                 _ => (rng.below(30), 1 + rng.below(100)),
+             };
+             let (x, k, bias) = (rng.normals(t * ch, 1.0), rng.normals(9 * ch, 1.0), rng.normals(ch, 1.0));
+@@ -788,6 +865,7 @@ fn attention_matches_its_definition() {
+                 2 => (438, 96, 33),
+                 3 => (317, 128, 1),
+                 4 => (161, 96, 64),
++                5 => (438, 160, 33),
+                 _ => (1 + rng.below(90), 1 + rng.below(130), rng.below(70)),
+             };
+             let (sk, sv, sq) = (head + rng.below(5), head + rng.below(5), head + rng.below(5));
+@@ -849,7 +927,16 @@ fn attention_matches_its_definition() {
+ fn attention_can_be_prepared_in_parts() {
+     let mut rng = Rng(15);
+     for b in attention_backends() {
+-        for (t, head) in [(1, 96), (16, 128), (31, 96), (33, 20), (90, 5), (318, 128), (438, 96)] {
++        for (t, head) in [
++            (1, 96),
++            (16, 128),
++            (31, 96),
++            (33, 20),
++            (90, 5),
++            (318, 128),
++            (438, 96),
++            (437, 160),
++        ] {
+             let (sk, sv) = (head + rng.below(5), head + rng.below(5));
+             let (k, v) = (rng.normals(t * sk, 1.0), rng.normals(t * sv, 1.0));
+             let mut whole = vec![f32::NAN; (b.attention_len)(t, head)];
+@@ -874,8 +961,16 @@ fn attention_with_nearly_all_weight_on_few_frames() {
+     let mut rng = Rng(14);
+     let mut s = Scratch::new();
+     for b in attention_backends() {
+-        for (t, head, n) in [(438, 128, 7), (40, 96, 25), (17, 20, 30), (1, 96, 2), (16, 16, 4)] {
+-            let k = rng.normals(t * head, 4.0);
++        for (t, head, n) in [
++            (438, 128, 7),
++            (437, 160, 7),
++            (40, 96, 25),
++            (17, 20, 30),
++            (1, 96, 2),
++            (16, 16, 4),
++        ] {
++            // Scores as large with 160 values as with 128: the model divides them by the root of that number.
++            let k = rng.normals(t * head, 4.0 * (128.0 / head.max(128) as f32).sqrt());
+             let v = rng.normals(t * head, 1.0);
+             let start = rng.normals(n * head, 1.0);
+             let mut packed = vec![f32::NAN; (b.attention_len)(t, head)];
+@@ -952,6 +1047,7 @@ fn wider_backends_give_the_bits_of_avx2() {
+             let (t, head, n) = match case {
+                 0 => (438, 96, 32),
+                 1 => (317, 128, 1),
++                2 => (437, 160, 32),
+                 _ => (1 + rng.below(200), 1 + rng.below(130), 1 + rng.below(40)),
+             };
+             let k = rng.normals(t * head, [0.2, 4.0][case % 2]);
+diff --git a/src/kernels/vnni.rs b/src/kernels/vnni.rs
+index 323a499..7dfb30e 100644
+--- a/src/kernels/vnni.rs
++++ b/src/kernels/vnni.rs
+@@ -386,9 +386,10 @@ unsafe fn interleave(from: *const i32, rows: usize, steps: usize, to: *mut i32,
+ 
+ /// Most rows of Q4 in one call of the kernel.
+ const ROWS: usize = 12;
+-/// Blocks of inputs that stay in the first-level cache while all outputs pass by, from 8 rows on: 6 blocks of 32 rows are
+-/// 24 KB. The sums of the outputs wait in `y` until the next blocks.
+-const BLOCKS: usize = 6;
++/// Blocks of inputs that all outputs see before the next ones come, from 8 rows on. The sums of the outputs wait in `y` until then.
++/// That is dear: 6 blocks of 64 rows would stay in the first-level cache, but taking all 30 of the larger model's widest matrix at
++/// once makes that model 2 to 3% faster, and 10% with AMX.
++pub(super) const BLOCKS: usize = 32;
+ /// Weights of one panel for the blocks in use, and what belongs to them.
+ #[derive(Clone, Copy)]
+ struct Weights {
+diff --git a/src/lib.rs b/src/lib.rs
+index 47356f1..2d0db71 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,6 +12,8 @@ pub mod kernels;
+ pub mod live;
+ mod mel;
+ mod pack;
++mod runaway;
++mod shelf;
+ mod tokenizer;
+ pub mod weights;
+ mod worker;
+@@ -24,10 +26,15 @@ use config::Config;
+ use decoder::{Cache, Sequence, largest};
+ use encoder::{Input, Past};
+ use guess::Guesses;
+-use kernels::Format;
++use kernels::{Disk, Format};
+ use pack::{ModelFile, Recorder};
++use runaway::Watch;
++use shelf::Shelf;
++use tokenizer::Tokenizer;
++use std::fs::File;
+ use std::ops::Range;
+ use std::path::Path;
++use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use weights::{Checkpoint, Source};
+ 
+@@ -40,6 +47,8 @@ pub struct Model {
+     encoder: encoder::Encoder,
+     decoder: decoder::Decoder,
+     tokenizer: tokenizer::Tokenizer,
++    /// The file, if its weights are used in place.
++    file: Option<File>,
+ }
+ 
+ impl Model {
+@@ -47,7 +56,10 @@ impl Model {
+     /// `format`) and a portable file work too, but are packed into this process's own memory every time.
+     pub fn open(path: &Path, format: Format) -> Result<Model> {
+         if ModelFile::is_one(path) {
+-            Model::load(&ModelFile::open(path)?)
++            let file = ModelFile::open(path)?;
++            let mut model = Model::load(&file)?;
++            model.file = file.into_file();
++            Ok(model)
+         } else {
+             Model::load(&Checkpoint::open(path, format)?)
+         }
+@@ -77,20 +89,11 @@ impl Model {
+             encoder: encoder::Encoder::load(source)?,
+             decoder: decoder::Decoder::load(source)?,
+             tokenizer: source.tokenizer()?,
++            file: None,
+             config,
+         })
+     }
+ 
+-    /// Takes the weights of every encoder layer out of this process as soon as the layer has run. Then only the decoder's stay
+-    /// resident, a fifth of all. The next clip gets the others back from the system's cache. The texts are the same.
+-    ///
+-    /// The weights are pages of a file, which the system drops by itself when memory is short. So this does not make a computer
+-    /// with little memory faster. It is for limits and alarms that count resident pages. Linux only, and only with a file made by
+-    /// [`Model::pack`]: macOS keeps the pages.
+-    pub fn keep_small(&mut self) {
+-        self.encoder.small = true;
+-    }
+-
+     /// The tokens every text starts with.
+     fn prompt(&self, request: &Request) -> Result<Vec<u32>> {
+         let mode = if request.clean { "<|clean|>" } else { "<|verbatim|>" };
+@@ -144,10 +147,23 @@ pub struct Transcript {
+ /// For work that nobody will stop.
+ static NEVER: AtomicBool = AtomicBool::new(false);
+ 
+-/// How many pieces of a long recording are written at the same time, unless [`Session::together`] says something else.
++/// How many pieces of a long recording are written at the same time. More need more memory, and less time, because they read the
++/// decoder's weights together. The texts are the same with any number.
+ const TOGETHER: usize = 4;
++/// What a process takes besides weights, sound and text: its code, small buffers and what the system keeps about it.
++const OWN: usize = 4 << 20;
++/// What has to be left over before a third layer of the encoder is read ahead.
++const SPARE: usize = 3 << 20;
++/// More pages than this from the disk in one step are a sign that too much was to stay.
++const SOME_READS: u64 = 8;
++/// So many bytes fewer stay then.
++const LESS: usize = 2 << 20;
++/// For 35 s of speech this many tokens are enough, nearly always.
++const USUAL: usize = 128;
+ /// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.
+ const GUESSES: usize = 7;
++/// Tokens in a long word.
++const WORD: usize = 8;
+ 
+ /// The working memory for one clip at a time. Keep it for the next clip.
+ pub struct Session<'a> {
+@@ -155,16 +171,29 @@ pub struct Session<'a> {
+     pub workers: Vec<Worker>,
+     /// Finished clips: neighbouring frames at least this similar (cosine) share their feed-forward in the encoder.
+     pub share: Option<f32>,
+-    /// Finished clips: how many pieces of a long recording are written at the same time, at least 1. More need more memory, and
+-    /// less time, because they read the decoder's weights together. The texts are the same.
+-    pub together: usize,
+     /// Where something close to the text is known, at most this many tokens of it are checked in one step. 0 for one token after
+     /// the other. The texts are the same with any number.
+     pub guesses: usize,
+     rotary: encoder::Rotary,
+-    /// One for a short clip, up to `together` for a long one.
++    /// One for a short clip, up to [`TOGETHER`] for a long one.
+     pieces: Vec<Piece>,
+     logits: Vec<f32>,
++    limit: Option<Limit>,
++}
++
++/// For work in little memory.
++struct Limit {
++    bytes: usize,
++    shelf: Shelf,
++    /// Bytes that turned out to be missing: the system had taken away weights that were to stay.
++    missing: usize,
++    /// None of that was found out during this text.
++    calm: bool,
++    /// See [`shelf::page_reads`], and whether the next step may read, because the weights that stay have to come in first.
++    reads: u64,
++    loading: bool,
++    /// What sound and text took when the shelf was last planned.
++    used: Option<usize>,
+ }
+ 
+ /// At most 35 s of sound on its way to text.
+@@ -183,6 +212,9 @@ struct Piece {
+     /// Tokens the decoder has seen.
+     seen: usize,
+     done: bool,
++    watch: Watch,
++    /// After a runaway: how much of the text stayed, and the token that may not follow there.
++    not: Option<(usize, u32)>,
+     /// It stops at this many tokens at the latest.
+     limit: usize,
+ }
+@@ -201,12 +233,15 @@ impl Piece {
+                 guesses: Guesses::default(),
+                 seen: 0,
+                 done: true,
++                watch: Watch::default(),
++                not: None,
+                 limit: 0,
+             });
+         }
+         let piece = &mut pieces[i];
+         (piece.seen, piece.done, piece.limit) = (0, true, model.config.max_tokens);
+-        (piece.guesses, piece.guessed) = (Guesses::default(), 0);
++        (piece.guesses, piece.guessed, piece.not) = (Guesses::default(), 0, None);
++        piece.watch.clear();
+         piece.cache.clear();
+         piece
+     }
+@@ -221,11 +256,19 @@ impl Piece {
+ 
+     /// Goes through the scores after the last certain token and after every guess, up to the first guess that is wrong. Returns
+     /// how many tokens that gave.
+-    fn check(&mut self, scores: &[f32], vocab: usize, end: u32) -> usize {
++    fn check(&mut self, scores: &[f32], vocab: usize, tokenizer: &Tokenizer, end: u32) -> usize {
+         let known = self.tokens.len() - self.guessed;
+         let mut right = 0;
+         for scores in scores.chunks_exact(vocab) {
+-            let (next, at) = (largest(scores) as u32, known + right);
++            let at = known + right;
++            let next = match self.not {
++                Some((place, token)) if place == at => {
++                    let mut others = scores.to_vec();
++                    others[token as usize] = f32::NEG_INFINITY;
++                    largest(&others) as u32
++                }
++                _ => largest(scores) as u32,
++            };
+             self.done = next == end || at + 1 >= self.limit;
+             if self.done || self.tokens.get(at) != Some(&next) {
+                 self.tokens.truncate(at);
+@@ -234,12 +277,52 @@ impl Piece {
+             }
+             right += 1;
+         }
+-        self.cache.accept(right, self.frames);
++        let places = self.cache.accept(right, self.frames);
++        for (i, place) in places.into_iter().enumerate() {
++            if let Some(phrase) = self.watch.see(&self.tokens[..=known + i], place, self.frames) {
++                self.turn_back(phrase, tokenizer, end);
++                return i + 1;
++            }
++        }
+         self.guesses.learn(self.guessed, right);
+         self.guesses.see(&self.tokens[known..]);
+         (self.seen, self.guessed) = (known + right, 0);
+         right + 1
+     }
++
++    /// Out of a runaway: the phrase stays once, and the text goes on with the next best token after it. If it runs away again, or
++    /// if there is no phrase, the sound can not be understood, and the text ends where the first runaway began.
++    fn turn_back(&mut self, phrase: Range<usize>, tokenizer: &Tokenizer, end: u32) {
++        let lost = self.not.is_some() || phrase.is_empty();
++        let (stay, _) = *self.not.get_or_insert_with(|| {
++            let stay = between_words(&self.tokens, self.watch.first(), phrase, tokenizer);
++            (stay, self.tokens[stay])
++        });
++        self.tokens.truncate(stay);
++        if lost {
++            self.tokens.push(end);
++        }
++        // The last token that stays is read again, for what may follow it.
++        (self.seen, self.guessed, self.guesses, self.done) = (stay - 1, 0, Guesses::default(), lost);
++        self.cache.turn_back(stay - 1);
++        self.watch.clear();
++    }
++}
++
++/// How many tokens to keep if `phrase` is the first round of a runaway. Where a round is seen to begin depends on capitals and the
++/// like, so it may be in the middle of a phrase or of a word. The best place is after a comma or a full stop, the next best one
++/// between two words. An empty phrase stands for a text that goes round without repeating itself, and is good up to there. The
++/// tokens before `first` stay in any case.
++fn between_words(tokens: &[u32], first: usize, phrase: Range<usize>, tokenizer: &Tokenizer) -> usize {
++    let after_sign = |&at: &usize| tokenizer.ends_phrase(tokens[at - 1]);
++    let between = |at: &usize| tokenizer.starts_word(tokens[*at]) || after_sign(at);
++    if phrase.is_empty() {
++        let near = phrase.end.saturating_sub(WORD).max(first).max(1)..=phrase.end;
++        return near.rev().find(between).unwrap_or(phrase.end);
++    }
++    let round = || (phrase.start + 1..=phrase.end).rev();
++    let found = round().find(after_sign).or_else(|| round().find(between));
++    found.unwrap_or(phrase.end)
+ }
+ 
+ impl<'a> Session<'a> {
+@@ -248,11 +331,105 @@ impl<'a> Session<'a> {
+             model,
+             workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
+             share: None,
+-            together: TOGETHER,
+             guesses: GUESSES,
+             rotary: encoder::Rotary::new(&model.config.encoder),
+             pieces: Vec::new(),
+             logits: Vec::new(),
++            limit: None,
++        }
++    }
++
++    /// From now on works in about `bytes` of memory, counted as a system with a hard limit counts: with the pages of the weights
++    /// file that this process brings into memory. The texts are the same.
++    ///
++    /// Encoder layers are then read from the disk for every piece of sound, one ahead of the arithmetic, and forgotten again. If the
++    /// decoder does not fit either, a part of it is read again for every token, so the time depends on the disk. The model has to be
++    /// a file made by [`Model::pack`]. It is read even if another process holds it in the system's cache.
++    ///
++    /// For finished clips. What a live [`live::Call`] keeps is not counted, and it would read all weights again every two seconds.
++    ///
++    /// With less than [`Session::least_memory`] it takes what it needs.
++    pub fn limit_memory(&mut self, bytes: usize) -> Result<()> {
++        let file = self.model.file.as_ref();
++        let file = file.ok_or("a limit for the memory needs a file made with --pack")?;
++        self.limit = Some(Limit {
++            bytes,
++            shelf: Shelf::new(Arc::new(Disk::new(file)?)),
++            missing: 0,
++            calm: true,
++            reads: 0,
++            loading: true,
++            used: None,
++        });
++        Ok(())
++    }
++
++    /// The least that makes sense for [`Session::limit_memory`], for 35 s of sound: two layers of the encoder with all that its
++    /// threads work in, or later the part of the decoder that always stays. Nothing if the model is not a mapped file.
++    pub fn least_memory(&self) -> Option<usize> {
++        self.model.file.as_ref()?;
++        let (encoder, decoder) = (&self.model.encoder, &self.model.decoder);
++        let count = mel::frames(chunk::LONGEST);
++        let t = encoder::frames(count);
++        // Several threads are counted as 16, because more than one was only tried with room for all.
++        let threads = if self.workers.len() > 1 {
++            self.workers.len().max(16)
++        } else {
++            1
++        };
++        let hearing = 2 * encoder.layer() + 4 * encoder.space(t, count) + encoder.working(threads, t);
++        let writing = decoder.attention() + 4 * decoder.space(t) + Cache::bytes(96, &decoder.size) + shelf::READING;
++        // Smaller limits than this were never tried.
++        Some((OWN + hearing.max(writing)).max(32 << 20))
++    }
++
++    /// How many pieces of a long recording can be written at the same time, with the whole decoder in memory if possible.
++    fn together(&self) -> usize {
++        let Some(limit) = &self.limit else { return TOGETHER };
++        let (decoder, longest) = (&self.model.decoder, encoder::frames(mel::frames(chunk::LONGEST)));
++        let piece = 4 * decoder.space(longest) + Cache::bytes(USUAL, &decoder.size);
++        let left = limit.bytes.saturating_sub(OWN + decoder.weights());
++        (left / piece).clamp(1, TOGETHER)
++    }
++
++    /// Before the encoder writes piece `i`, `t` frames, into `space` values: gives back what this piece and those after it took for the last
++    /// text, and decides whether there is room to read ahead.
++    fn clear_room(&mut self, i: usize, t: usize, space: usize) {
++        let Some(limit) = &mut self.limit else { return };
++        for piece in self.pieces.iter_mut().skip(i) {
++            (piece.arena, piece.cache) = (Vec::new(), Cache::new(&self.model.config.decoder));
++        }
++        self.logits = Vec::new();
++        let others = self.pieces.iter().map(|p| 4 * p.arena.len() + p.cache.memory());
++        let used = OWN + self.model.encoder.working(self.workers.len(), t) + 4 * space + others.sum::<usize>();
++        // The third one only saves waiting for the disk, so it has to fit well.
++        let three = used + 3 * self.model.encoder.layer() + SPARE <= limit.bytes;
++        limit.shelf.layers = if three { 3 } else { 2 };
++    }
++
++    /// Leaves as much of the decoder on the disk as sound and text do not leave room for.
++    fn make_room(&mut self) {
++        let Some(limit) = &mut self.limit else { return };
++        let pieces = self.pieces.iter().map(|p| 4 * p.arena.len() + p.cache.memory());
++        let used = pieces.sum::<usize>() + 4 * self.logits.len();
++        if limit.used != Some(used) {
++            let room = limit.bytes.saturating_sub(OWN + limit.missing + used);
++            self.model.decoder.fit(room, &mut limit.shelf);
++            (limit.used, limit.loading) = (Some(used), true);
++        }
++    }
++
++    /// After a step of the decoder. Weights that stay are read once. If pages come from the disk again after that, the system needs
++    /// more memory than was thought, and one page pushes out the next in every step. Then a little less stays, at least for this
++    /// text and the next.
++    fn learn_room(&mut self) {
++        let Some(limit) = &mut self.limit else { return };
++        let reads = shelf::page_reads();
++        let again = !limit.loading && reads > limit.reads + SOME_READS;
++        (limit.reads, limit.loading) = (reads, false);
++        if again && limit.missing < self.model.decoder.weights() {
++            limit.missing += LESS;
++            (limit.used, limit.calm) = (None, false);
+         }
+     }
+ 
+@@ -267,7 +444,7 @@ impl<'a> Session<'a> {
+         let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
+         while at < wav.len {
+             let mut count = 0;
+-            while at < wav.len && count < self.together.max(1) {
++            while at < wav.len && count < self.together() {
+                 at += self.listen(count, wav, at, &prompt)?;
+                 let likely = likely.get(tokens.len() + count).cloned();
+                 self.pieces[count].guesses = Guesses::new(likely, self.guesses);
+@@ -289,15 +466,20 @@ impl<'a> Session<'a> {
+ 
+     /// Encodes at most 35 s from sample `at` on, as piece `i`. Returns how many samples that were.
+     fn listen(&mut self, i: usize, wav: &mut Wav, at: usize, prompt: &[u32]) -> Result<usize> {
+-        let (model, workers) = (self.model, &mut self.workers);
++        let model = self.model;
+         let (mels, width) = (model.config.mels, model.config.encoder.width);
+-        let piece = Piece::fresh(&mut self.pieces, i, model);
+-        piece.tokens = prompt.to_vec();
+-
+         let mut taken = (wav.len - at).min(chunk::LONGEST);
+         let longest = mel::frames(taken);
+         let t = encoder::frames(longest);
+-        let size = model.encoder.space(t, longest).max(model.decoder.space(t)).max(taken);
++        let mut size = model.encoder.space(t, longest).max(taken);
++        self.clear_room(i, t, size);
++        // One block for both, unless every page counts.
++        if self.limit.is_none() {
++            size = size.max(model.decoder.space(t));
++        }
++        let workers = &mut self.workers;
++        let piece = Piece::fresh(&mut self.pieces, i, model);
++        piece.tokens = prompt.to_vec();
+         let arena = fresh(&mut piece.arena, size);
+ 
+         workers[0].start();
+@@ -321,17 +503,27 @@ impl<'a> Session<'a> {
+         }
+         let (input, layers) = (Input::Mel(frames), 0..model.encoder.size.layers);
+         let rotary = &mut self.rotary;
++        let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
+         model
+             .encoder
+-            .run(input, layers, self.share, None, rotary, arena, workers, &NEVER);
++            .run(input, layers, self.share, None, rotary, arena, workers, shelf, &NEVER);
+ 
+         // A copy for a moment is a tenth of the decoder's memory. Without it every piece would keep its frames to the end.
+         let encoded = arena[..t * width].to_vec();
+         // The encoder needed three to four times as much working space as the decoder does. A live call goes back and forth between
+         // the two all the time, so there it stays.
+         workers.iter_mut().for_each(|w| w.space = Vec::new());
++        if self.limit.is_some() {
++            piece.arena = Vec::new();
++        }
+         let size = model.decoder.space(t);
+-        model.decoder.begin(&encoded, &mut arena[..size], workers);
++        model.decoder.begin(&encoded, fresh(&mut piece.arena, size), workers);
++        // The text is written by one thread. What the others worked in is of no use to it.
++        if self.limit.is_some() {
++            for w in workers.iter_mut().skip(1) {
++                (w.space, w.scratch) = (Vec::new(), Default::default());
++            }
++        }
+         (piece.memory, piece.frames, piece.done) = (size, t, false);
+         Ok(taken)
+     }
+@@ -345,18 +537,21 @@ impl<'a> Session<'a> {
+         past: Option<(&mut Past, usize)>,
+         stop: &AtomicBool,
+     ) -> Option<&[f32]> {
+-        let (model, workers) = (self.model, &mut self.workers);
+-        let piece = Piece::fresh(&mut self.pieces, 0, model);
++        let model = self.model;
+         let skip = past.as_ref().map_or(0, |(p, _)| p.frames() - p.first());
+         let new = encoder::frames(count) - skip;
++        self.clear_room(0, new, model.encoder.space(new, count));
++        let workers = &mut self.workers;
++        let piece = Piece::fresh(&mut self.pieces, 0, model);
+         let arena = fresh(&mut piece.arena, model.encoder.space(new, count));
+         workers[0].start();
+         fill(&mut arena[model.encoder.features(new)..][..count * model.config.mels]);
+         workers[0].lap(Part::Mel);
+         let (input, rotary) = (Input::Mel(count), &mut self.rotary);
++        let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
+         let whole = model
+             .encoder
+-            .run(input, layers, None, past, rotary, arena, workers, stop);
++            .run(input, layers, None, past, rotary, arena, workers, shelf, stop);
+         if whole {
+             Some(&arena[..new * model.config.encoder.width])
+         } else {
+@@ -373,14 +568,16 @@ impl<'a> Session<'a> {
+         stop: &AtomicBool,
+     ) -> Option<&[f32]> {
+         let model = self.model;
+-        let piece = Piece::fresh(&mut self.pieces, 0, model);
+         let t = x.len() / model.config.encoder.width;
++        self.clear_room(0, t, model.encoder.space(t, 0));
++        let piece = Piece::fresh(&mut self.pieces, 0, model);
+         let arena = fresh(&mut piece.arena, model.encoder.space(t, 0));
+         arena[..x.len()].copy_from_slice(x);
+         let (rotary, workers) = (&mut self.rotary, &mut self.workers);
++        let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
+         let whole = model
+             .encoder
+-            .run(Input::Ready(t), layers, None, past, rotary, arena, workers, stop);
++            .run(Input::Ready(t), layers, None, past, rotary, arena, workers, shelf, stop);
+         if whole { Some(&arena[..x.len()]) } else { None }
+     }
+ 
+@@ -416,9 +613,22 @@ impl<'a> Session<'a> {
+     /// Writes the texts of the first `count` pieces. Returns false if it was stopped.
+     fn write(&mut self, count: usize, stop: &AtomicBool) -> bool {
+         let (config, vocab) = (&self.model.config, self.model.config.vocab);
+-        let pieces = &mut self.pieces[..count];
+         self.workers[0].start();
++        // The encoder has planned something else since the last text.
++        if let Some(limit) = &mut self.limit {
++            // Perhaps somebody else needed the memory for a while. After a text without trouble a little more stays again.
++            if limit.calm {
++                limit.missing = limit.missing.saturating_sub(LESS);
++            }
++            (limit.used, limit.calm) = (None, true);
++        }
++        let mut first = true;
+         loop {
++            if !std::mem::take(&mut first) {
++                self.learn_room();
++            }
++            self.make_room();
++            let pieces = &mut self.pieces[..count];
+             pieces.iter_mut().filter(|p| !p.done).for_each(Piece::guess);
+             let mut sequences: Vec<Sequence> = pieces
+                 .iter_mut()
+@@ -439,11 +649,14 @@ impl<'a> Session<'a> {
+             }
+             let rows: usize = sequences.iter().map(|s| 1 + s.guesses).sum();
+             let mut logits = room(&mut self.logits, rows * vocab);
+-            self.model.decoder.step(&mut sequences, logits, &mut self.workers[0]);
++            let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
++            self.model
++                .decoder
++                .step(&mut sequences, logits, &mut self.workers[0], shelf);
+             self.workers[0].steps[0] += 1;
+             for p in pieces.iter_mut().filter(|p| !p.done) {
+                 let scores = logits.split_off_mut(..(1 + p.guessed) * vocab);
+-                let written = p.check(scores.expect("rows for each"), vocab, config.end_token);
++                let written = p.check(scores.expect("rows for each"), vocab, &self.model.tokenizer, config.end_token);
+                 self.workers[0].steps[1] += written;
+             }
+         }
+@@ -460,6 +673,10 @@ mod tests {
+ 
+     /// A small model that writes nonsense, but always the same.
+     fn model(format: Format) -> Model {
++        Model::load(&source(format)).unwrap()
++    }
++
++    fn source(format: Format) -> Random {
+         let mut source = Random::new();
+         source.1 = format;
+         let config = &mut source.0;
+@@ -473,13 +690,7 @@ mod tests {
+             head: 16,
+             theta: 1e4,
+         };
+-        Model {
+-            mel: mel::Mel::new(config.mels),
+-            encoder: encoder::Encoder::load(&source).unwrap(),
+-            decoder: decoder::Decoder::load(&source).unwrap(),
+-            tokenizer: tokenizer::Tokenizer::new((0..VOCAB).map(|_| "a"), 5),
+-            config: source.0,
+-        }
++        source
+     }
+ 
+     /// Encoder frames that no encoder has made.
+@@ -509,6 +720,56 @@ mod tests {
+         ]
+     }
+ 
++    /// Whatever stays on the disk, frames and texts are those of a model in memory, bit for bit.
++    #[test]
++    fn a_limit_for_the_memory_changes_nothing() {
++        let path = std::env::temp_dir().join(format!("quill-test-{}-limit", std::process::id()));
++        for format in [Format::F32, Format::Q8, Format::Q4] {
++            let mut source = source(format);
++            // Enough rows for several pieces that can be cut.
++            source.0.vocab = 1000;
++            let recorder = Recorder::new(&source, &path).unwrap();
++            Model::load(&recorder).unwrap();
++            recorder.finish().unwrap();
++            let model = Model::open(&path, format).unwrap();
++            std::fs::remove_file(&path).unwrap();
++            let decoder = model.decoder.weights();
++            for threads in [1, 3] {
++                let mut plain = Session::new(&model, threads);
++                let mut small = Session::new(&model, threads);
++                // From nothing up to all of the decoder stays in memory.
++                let some = (0..8).map(|i| OWN + i * decoder / 4);
++                let limits = some.chain([0, usize::MAX]);
++                for limit in limits {
++                    small.limit_memory(limit).unwrap();
++                    for clip in 0..3 {
++                        let count = 100 + 90 * clip;
++                        let mels = Random::numbers(&format!("mel {clip}"), count * 16);
++                        let encode = |session: &mut Session| {
++                            let fill = |to: &mut [f32]| to.copy_from_slice(&mels);
++                            session.encode(count, fill, 0..3, None, &NEVER).unwrap().to_vec()
++                        };
++                        let (want, got) = (encode(&mut plain), encode(&mut small));
++                        assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()));
++                        let write = |session: &mut Session, ahead| {
++                            let guesses = Guesses::new([vec![5; 20]], ahead);
++                            session
++                                .answer(want.clone(), PROMPT.to_vec(), guesses, 50, &NEVER)
++                                .unwrap()
++                        };
++                        for ahead in [0, 7] {
++                            assert_eq!(
++                                write(&mut plain, ahead),
++                                write(&mut small, ahead),
++                                "{format:?}, {limit}"
++                            );
++                        }
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn guesses_never_change_a_text() {
+         let mut lengths = Vec::new();
+@@ -521,19 +782,21 @@ mod tests {
+                     let mut answer = |guesses| {
+                         session.workers[0].steps = [0; 2];
+                         let answer = session.answer(encoded.clone(), PROMPT.to_vec(), guesses, most, &NEVER);
+-                        (answer.unwrap(), session.workers[0].steps)
++                        // What a runaway wrote is counted, but not in the text.
++                        let whole = session.pieces[0].not.is_none();
++                        (answer.unwrap(), session.workers[0].steps, whole)
+                     };
+-                    let (want, [steps, written]) = answer(Guesses::default());
++                    let (want, [steps, written], whole) = answer(Guesses::default());
+                     let text = &want.0[PROMPT.len()..];
+-                    assert!(steps == written && written == text.len());
++                    assert!(!whole || steps == written && written == text.len());
+                     lengths.push(text.len());
+                     for (i, likely) in likely(text).into_iter().enumerate() {
+                         for ahead in [0, 1, 3, 7, 60] {
+-                            let (got, [steps, written]) = answer(Guesses::new([likely.clone()], ahead));
++                            let (got, [steps, written], _) = answer(Guesses::new([likely.clone()], ahead));
+                             let what = format!("{format:?}, clip {clip}, at most {most}, guess {i}, {ahead} ahead");
+                             assert_eq!(got, want, "{what}");
+-                            assert_eq!(written, text.len(), "{what}");
+-                            if i == 0 && ahead == 7 {
++                            assert!(!whole || written == text.len(), "{what}");
++                            if whole && i == 0 && ahead == 7 {
+                                 assert_eq!(steps, text.len().div_ceil(8), "{what}");
+                             }
+                         }
+@@ -547,6 +810,53 @@ mod tests {
+         assert!(lengths.contains(&longest) && lengths.iter().any(|&n| n > 9 && n < longest));
+     }
+ 
++    #[test]
++    fn a_runaway_is_cut_between_phrases() {
++        let pieces = ["<s>", "▁Do", "▁not", ",", "▁do", "▁sat", "isf", "y", "好"];
++        let tokenizer = Tokenizer::new(pieces.into_iter(), 1);
++        let cut = |tokens: &[u32], phrase| between_words(tokens, 1, phrase, &tokenizer);
++        // Do not, do not, do not,
++        assert_eq!(cut(&[0, 1, 2, 3, 4, 2, 3, 4, 2, 3], 2..5), 4);
++        // not satisfy satisfy satisfy
++        assert_eq!(cut(&[0, 2, 5, 6, 7, 5, 6, 7, 5, 6, 7], 2..5), 5);
++        // So does a round that is seen to begin inside the word.
++        assert_eq!(cut(&[0, 2, 5, 6, 7, 5, 6, 7, 5, 6, 7], 3..6), 5);
++        // Nothing to go by: the whole round stays.
++        assert_eq!(cut(&[0, 8, 8, 8, 8], 1..2), 2);
++        // No phrase: back to the last word that is whole.
++        assert_eq!(cut(&[0, 1, 5, 6, 7, 6, 6], 4..4), 2);
++        assert_eq!(between_words(&[0, 1, 5, 6, 7, 6, 6], 3, 4..4, &tokenizer), 4);
++    }
++
++    #[test]
++    fn a_text_that_runs_away_ends_the_same_with_guesses() {
++        let mut runaways = 0;
++        for format in [Format::F32, Format::Q4] {
++            let mut model = model(format);
++            model.config.max_tokens = 400;
++            let mut session = Session::new(&model, 1);
++            for clip in 0..12 {
++                let mut answer = |guesses| {
++                    let answer = session.answer(frames(clip), PROMPT.to_vec(), guesses, usize::MAX, &NEVER);
++                    (answer.unwrap(), session.pieces[0].not)
++                };
++                let want = answer(Guesses::default());
++                runaways += usize::from(want.1.is_some());
++                let text = &want.0.0[PROMPT.len()..];
++                // A guess that itself never ends.
++                let endless = [&text[..text.len() / 2], &[text[text.len() / 2]; 300]].concat();
++                for likely in likely(text).into_iter().chain([endless]) {
++                    for ahead in [1, 3, 7, 60] {
++                        let got = answer(Guesses::new([likely.clone()], ahead));
++                        assert_eq!(got, want, "{format:?}, clip {clip}, {ahead} ahead");
++                    }
++                }
++            }
++        }
++        println!("{runaways} of 24 texts ran away");
++        assert!(runaways > 0);
++    }
++
+     #[test]
+     fn pieces_with_and_without_guesses_go_together() {
+         let model = model(Format::Q4);
+diff --git a/src/main.rs b/src/main.rs
+index 84435c2..e675942 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -18,9 +18,9 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
+   --threads 1       threads for the encoder
+   --bits 32         32, 8 or 4 bits per weight, for a folder
+   --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
+-  --small           Linux: the encoder's weights leave this process once they are used, so that less memory counts as resident, which
+-                    does not help a computer that is short of memory, because the system drops unused weights by itself
+-  --together 4      pieces of a long recording that are written at once: fewer need less memory and more time
++  --memory 64       run in about so many MiB, weights included: they are read from the disk when they are needed, and what fits
++                    stays. The same texts. Needs a file from --pack (not live). The Nano model needs at least 32, or 44 with
++                    several threads, and takes more time below about 55 (long recordings: 90)
+   --json            one line of JSON per clip
+   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
+                     Without clips: serve calls over standard input and output (src/serve.rs)
+@@ -40,8 +40,7 @@ struct Options {
+     model: PathBuf,
+     threads: usize,
+     share: Option<f32>,
+-    small: bool,
+-    together: Option<usize>,
++    memory: Option<usize>,
+     format: Format,
+     json: bool,
+     live: bool,
+@@ -62,8 +61,7 @@ fn options() -> Result<Options> {
+         model: PathBuf::new(),
+         threads: 1,
+         share: None,
+-        small: false,
+-        together: None,
++        memory: None,
+         format: Format::F32,
+         json: false,
+         live: false,
+@@ -96,8 +94,7 @@ fn options() -> Result<Options> {
+                 }
+             }
+             "--share" => o.share = Some(value()?.parse()?),
+-            "--small" => o.small = true,
+-            "--together" => o.together = Some(value()?.parse()?),
++            "--memory" => o.memory = Some(value()?.parse()?),
+             "--json" => o.json = true,
+             "--live" => o.live = true,
+             "--wait" => o.wait = true,
+@@ -142,6 +139,14 @@ fn options() -> Result<Options> {
+     if o.model.as_os_str().is_empty() || (o.clips.is_empty() && o.pack.is_none() && !o.live) {
+         return Err(USAGE.into());
+     }
++    if o.live && o.memory.is_some() {
++        return Err("--memory is only for finished clips: a live call needs all weights every two seconds".into());
++    }
++    if let Some(memory) = o.memory
++        && memory > usize::MAX >> 20
++    {
++        return Err(format!("--memory {memory} is too much: it counts in MiB").into());
++    }
+     o.request = request;
+     Ok(o)
+ }
+@@ -156,10 +161,7 @@ fn run() -> Result<()> {
+         return Model::pack(&o.model, o.format, file);
+     }
+     let start = Instant::now();
+-    let mut model = Model::open(&o.model, o.format)?;
+-    if o.small {
+-        model.keep_small();
+-    }
++    let model = Model::open(&o.model, o.format)?;
+     let loaded = start.elapsed().as_secs_f64();
+     let mut session = Session::new(&model, if o.trace.is_some() { 1 } else { o.threads });
+     if o.profile {
+@@ -175,8 +177,13 @@ fn run() -> Result<()> {
+         return Err("--share is only for finished clips".into());
+     }
+     session.share = o.share;
+-    if let Some(together) = o.together {
+-        session.together = together;
++    if let Some(memory) = o.memory {
++        let least = session.least_memory().map_or(0, |bytes| (bytes + (1 << 19)) >> 20);
++        if memory < least {
++            let threads = o.threads.max(1);
++            return Err(format!("--memory {memory}: this model needs at least {least} with {threads} threads").into());
++        }
++        session.limit_memory(memory << 20)?;
+     }
+     session.guesses = o.guesses.unwrap_or(session.guesses);
+     if o.live && o.clips.is_empty() {
+diff --git a/src/pack.rs b/src/pack.rs
+index d4f036e..f9c8694 100644
+--- a/src/pack.rs
++++ b/src/pack.rs
+@@ -23,6 +23,7 @@ pub struct ModelFile {
+     portable: bool,
+     index: Value,
+     data: Bytes,
++    file: File,
+ }
+ 
+ impl ModelFile {
+@@ -33,7 +34,8 @@ impl ModelFile {
+     }
+ 
+     pub fn open(path: &Path) -> Result<ModelFile> {
+-        let data = Bytes::map(&File::open(path)?)?;
++        let file = File::open(path)?;
++        let data = Bytes::map(&file)?;
+         let bytes = data.as_slice();
+         if bytes.get(..8) != Some(MAGIC) {
+             return Err("not a quill file".into());
+@@ -56,9 +58,15 @@ impl ModelFile {
+             portable,
+             index,
+             data,
++            file,
+         })
+     }
+ 
++    /// The file itself, if its parts can be used as they are.
++    pub fn into_file(self) -> Option<File> {
++        (!self.portable).then_some(self.file)
++    }
++
+     fn bytes(&self, name: &str, kind: &str) -> Result<(Bytes, &Value)> {
+         let entry = &self.index["tensors"][name];
+         if !kind.is_empty() && entry["type"] != kind {
+@@ -168,7 +176,8 @@ impl Source for ModelFile {
+     }
+ }
+ 
+-/// A source that writes down everything that is asked of it. Loading a model through it makes the file.
++/// A source that writes down everything that is asked of it. Loading a model through it makes the file. The matrices of that model
++/// are empty, so that never more than one of them is in memory: all together would be as large as the file.
+ pub struct Recorder<'a, S> {
+     source: &'a S,
+     file: RefCell<BufWriter<File>>,
+@@ -242,7 +251,7 @@ impl<S: Source> Source for Recorder<'_, S> {
+         let w = self.source.matrix(name, rows, cols)?;
+         let kind = format!("{:?}", w.format());
+         self.put(name, w.as_bytes(), json!({"type": kind, "rows": rows, "cols": cols}))?;
+-        Ok(w)
++        Ok(Packed::none())
+     }
+ 
+     fn vector(&self, name: &str, len: usize) -> Result<Bytes> {
+diff --git a/src/runaway.rs b/src/runaway.rs
+new file mode 100644
+index 0000000..df5078e
+--- /dev/null
++++ b/src/runaway.rs
+@@ -0,0 +1,136 @@
++//! Notices when the decoder repeats itself without end.
++//!
++//! On rare sounds the model writes one word or phrase again and again until the text may not get any longer. People repeat
++//! themselves too, so a repeat alone means nothing. It is a runaway only if nobody could have said that much in the whole
++//! recording, and if the decoder has long stopped looking at sound that it had not looked at before.
++use std::ops::Range;
++
++/// The longest phrase that is looked for, in tokens.
++const PHRASE: usize = 16;
++/// Repeated tokens that nobody can say: so many in a second of sound, and so many on top. A short phrase has up to seven tokens in
++/// some languages. Played again and again, a third faster than it was spoken, such phrases gave up to 13 tokens a second that were
++/// written down rightly.
++const SPEED: usize = 16;
++const MORE: usize = 10;
++/// More than this is too much however long the recording is, because much of it may be silence. In 144 hours of meetings nobody
++/// said anything more than ten times in a row.
++const MOST: usize = 300;
++/// Encoder frames in two seconds.
++const FRAMES: usize = 25;
++/// So many tokens without a look at new sound. In ordinary texts it is hardly ever more than eight.
++const STILL: usize = 32;
++
++/// Follows one text while it is written.
++#[derive(Default)]
++pub struct Watch {
++    /// For every length of a phrase: so many of the last tokens are the same as the ones that long before them.
++    same: [usize; PHRASE],
++    /// Where the first token that was watched stands in the text.
++    first: usize,
++    /// Tokens so far, and how many there were after the last look at new sound.
++    seen: usize,
++    heard: usize,
++    /// The frames that were looked at, one bit for each.
++    frames: Vec<u64>,
++}
++
++impl Watch {
++    /// Where the first token that was watched stands in the text.
++    pub fn first(&self) -> usize {
++        self.first
++    }
++
++    pub fn clear(&mut self) {
++        (self.same, self.seen, self.heard) = ([0; PHRASE], 0, 0);
++        self.frames.clear();
++    }
++
++    /// Takes the last one of `tokens`, which was written while the decoder looked most at frame `place` of `frames`. If the text
++    /// has run away, returns where the phrase stands for the first time. Some go round without repeating themselves exactly. For
++    /// those it is an empty range after the last token with a look at new sound.
++    pub fn see(&mut self, tokens: &[u32], place: usize, frames: usize) -> Option<Range<usize>> {
++        if self.seen == 0 {
++            self.first = tokens.len() - 1;
++        }
++        self.seen += 1;
++        let (word, bit) = (place / 64, 1 << (place % 64));
++        if self.frames.len() <= word {
++            self.frames.resize(word + 1, 0);
++        }
++        if self.frames[word] & bit == 0 {
++            self.frames[word] |= bit;
++            self.heard = self.seen;
++        }
++        let n = tokens.len();
++        for (phrase, same) in (1..).zip(&mut self.same) {
++            // Only what was written while watching.
++            let again = self.seen > phrase && tokens[n - 1] == tokens[n - 1 - phrase];
++            *same = if again { *same + 1 } else { 0 };
++        }
++        let still = self.seen - self.heard;
++        if still < STILL {
++            return None;
++        }
++        let limit = (MORE + 2 * SPEED * frames / FRAMES).clamp(STILL - 1, MOST);
++        let long = |tokens: usize| tokens > limit;
++        // Without new sound a phrase needs one round to be known as one. By then the tokens may already be too many.
++        let phrase = |&same: &usize| long(same) || long(still) && 2 * same >= still;
++        match self.same.iter().position(phrase) {
++            Some(i) => {
++                let start = n - self.same[i] - (i + 1);
++                Some(start..start + i + 1)
++            }
++            None => long(still).then_some(n - still..n - still),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Feeds a text and the frames looked at. Returns after which token it has run away.
++    fn watch(text: &[u32], places: &[usize], frames: usize) -> Option<(usize, Range<usize>)> {
++        let mut watch = Watch::default();
++        (0..text.len()).find_map(|i| Some((i + 1, watch.see(&text[..=i], places[i], frames)?)))
++    }
++
++    #[test]
++    fn a_phrase_without_end_is_found() {
++        // Five seconds. Three words, then "a b" three times with the sound, and on and on without it.
++        let text: Vec<u32> = [1, 2, 3].into_iter().chain([7, 8].repeat(200)).collect();
++        let places: Vec<usize> = (0..text.len()).map(|i| if i < 8 { 5 * i } else { 0 }).collect();
++        // More than 10 + 16 * 4.96 repeated tokens, after the first "a b".
++        assert_eq!(watch(&text, &places, 62), Some((3 + 2 + 90, 3..5)));
++        // In half a minute the fixed limit counts.
++        assert_eq!(watch(&text, &places, 400), Some((3 + 2 + 301, 3..5)));
++    }
++
++    #[test]
++    fn a_long_phrase_at_one_place_is_still_a_phrase() {
++        // One second, sixteen different tokens again and again, and only the first one with new sound.
++        let text = (0..16).collect::<Vec<u32>>().repeat(20);
++        assert_eq!(watch(&text, &[0; 320], 12), Some((1 + 32, 0..16)));
++        assert_eq!(watch(&[7; 320], &[0; 320], 12), Some((1 + 32, 0..1)));
++    }
++
++    #[test]
++    fn what_people_say_is_left_alone() {
++        // 25 a second for four seconds, but always with new sound.
++        let moving: Vec<usize> = (0..100).map(|i| i.min(49)).collect();
++        assert_eq!(watch(&[9; 80], &moving, 50), None);
++        // No new sound, but not more than can be said.
++        assert_eq!(watch(&[9; 170], &[0; 170], 125), None);
++        assert_eq!(watch(&[9; 301], &[0; 301], 437), None);
++    }
++
++    #[test]
++    fn going_round_without_an_exact_repeat_is_found_too() {
++        // Two seconds, and new sound only for the first four tokens.
++        let text: Vec<u32> = (0..400).map(|i| i * i % 397).collect();
++        let places: Vec<usize> = (0..400).map(|i| i.min(3)).collect();
++        assert_eq!(watch(&text, &places, 25), Some((4 + 43, 4..4)));
++        // In half a minute it could be speech.
++        assert_eq!(watch(&text[..300], &places[..300], 375), None);
++    }
++}
+diff --git a/src/shelf.rs b/src/shelf.rs
+new file mode 100644
+index 0000000..830ea99
+--- /dev/null
++++ b/src/shelf.rs
+@@ -0,0 +1,268 @@
++//! Weights that stay on the disk until they are needed, so that a model can run in less memory than its weights take.
++//!
++//! Encoder layers are read once per piece of sound, each into a buffer that the one before has left. Of the decoder, which needs
++//! all of its weights for every token, some matrices are read again for every token, in pieces, and the rest stays in memory.
++//! A thread of its own reads ahead, so the arithmetic only waits when the disk is slower. The numbers are the same as always.
++use crate::kernels::{self, Bytes, Disk, Packed, Page, Scratch};
++use std::ops::Range;
++use std::sync::Arc;
++use std::sync::mpsc::{Receiver, Sender, channel};
++
++/// At most about this many bytes of a matrix are read at once, and an eighth at least. Tests have small matrices.
++const PIECE: usize = if cfg!(test) { 8 << 10 } else { 1 << 20 };
++/// Buffers for such pieces: one is in use while the other is being filled.
++const BUFFERS: usize = 2;
++
++/// What they take.
++pub const READING: usize = BUFFERS * (PIECE + PIECE / 16);
++
++pub struct Shelf {
++    disk: Arc<Disk>,
++    ask: Sender<(Bytes, Vec<Page>)>,
++    got: Receiver<(Bytes, Option<Vec<Page>>)>,
++    /// What is read, in this order, and whether it starts again after the end.
++    order: Vec<Bytes>,
++    round: bool,
++    /// How many parts were asked for since the start, and how many of them have come.
++    asked: usize,
++    taken: usize,
++    /// Buffers that are free.
++    spare: Vec<Vec<Page>>,
++    /// Matrices that are not, or not completely, in memory.
++    matrices: Vec<Matrix>,
++    /// How many encoder layers may exist at the same time: two are in use, and a third one can be read meanwhile.
++    pub layers: usize,
++    /// For a few rows, and for the results of several rows of inputs.
++    page: Vec<Page>,
++    part: Vec<f32>,
++}
++
++struct Matrix {
++    /// Where it is in the file.
++    start: usize,
++    pieces: Vec<Piece>,
++}
++
++struct Piece {
++    rows: Range<usize>,
++    /// The piece in the mapped file.
++    weight: Packed,
++    /// It is read every time. Otherwise it is used in place.
++    read: bool,
++}
++
++impl Shelf {
++    pub fn new(disk: Arc<Disk>) -> Shelf {
++        let (ask, asked) = channel::<(Bytes, Vec<Page>)>();
++        let (give, got) = channel();
++        let reader = disk.clone();
++        std::thread::spawn(move || {
++            for (part, buffer) in asked {
++                if give.send(reader.bring(&part, buffer)).is_err() {
++                    break;
++                }
++            }
++        });
++        Shelf {
++            disk,
++            ask,
++            got,
++            order: Vec::new(),
++            round: false,
++            asked: 0,
++            taken: 0,
++            spare: Vec::new(),
++            matrices: Vec::new(),
++            layers: 3,
++            page: Vec::new(),
++            part: Vec::new(),
++        }
++    }
++
++    /// From now on [`Shelf::next`] gives these parts, one after the other and `round` after round. Up to `buffers` of them exist
++    /// at the same time, those in use included. What was planned before is forgotten.
++    pub fn start(&mut self, order: Vec<Bytes>, round: bool, buffers: usize) {
++        while self.taken < self.asked {
++            let _ = self.got.recv();
++            self.taken += 1;
++        }
++        self.spare.clear();
++        self.matrices.clear();
++        (self.asked, self.taken) = (0, 0);
++        (self.order, self.round) = (order, round);
++        for _ in 0..buffers {
++            self.ask_for(Vec::new());
++        }
++    }
++
++    fn ask_for(&mut self, buffer: Vec<Page>) {
++        if self.order.is_empty() || (!self.round && self.asked >= self.order.len()) {
++            return;
++        }
++        let part = self.order[self.asked % self.order.len()].clone();
++        self.ask.send((part, buffer)).expect("the reading thread never ends");
++        self.asked += 1;
++    }
++
++    /// The next part. Give it back with [`Shelf::back`] once nobody uses it any more, or the reading stops.
++    pub fn next(&mut self) -> Bytes {
++        assert!(
++            self.taken < self.asked,
++            "nothing more is planned, or nothing was given back"
++        );
++        let (part, buffer) = self.got.recv().expect("the reading thread never ends");
++        self.taken += 1;
++        self.spare.extend(buffer);
++        part
++    }
++
++    /// Takes back a part that is no longer needed, and reads another one in its place.
++    pub fn back(&mut self, part: Bytes) {
++        let buffer = part.into_pages().or_else(|| self.spare.pop());
++        self.ask_for(buffer.unwrap_or_default());
++    }
++
++    /// Leaves so much of these matrices on the disk, those of the first ones first, that `missing` bytes of memory become free.
++    /// `by_use` are all of them in the order in which [`Shelf::product`] will need them, again and again.
++    pub fn leave(&mut self, first: &[&Packed], by_use: &[&Packed], missing: usize) {
++        // Large pieces cost less per byte, but their buffers take room too, and what they take has to be read as well.
++        let size = (missing / 4).clamp(PIECE / 8, PIECE);
++        let buffers = if missing > 0 { BUFFERS * (size + size / 16) } else { 0 };
++        let (mut left, mut matrices) = (missing + buffers, Vec::new());
++        for weight in first {
++            if left == 0 {
++                break;
++            }
++            let mut pieces = cut(weight, size);
++            for piece in pieces.iter_mut().rev() {
++                piece.read = left > 0;
++                left = left.saturating_sub(piece.weight.bytes().len());
++            }
++            let start = weight.bytes().place().start;
++            matrices.push(Matrix { start, pieces });
++        }
++        let place = |m: &Matrix| by_use.iter().position(|w| w.bytes().place().start == m.start);
++        matrices.sort_by_key(place);
++        let pieces = matrices.iter().flat_map(|m| &m.pieces).filter(|p| p.read);
++        let order: Vec<Bytes> = pieces.map(|p| p.weight.bytes().clone()).collect();
++        for part in &order {
++            part.release();
++        }
++        self.start(order, true, BUFFERS);
++        self.matrices = matrices;
++    }
++
++    pub fn holds(&self, weight: &Packed) -> bool {
++        self.find(weight).is_none()
++    }
++
++    fn find(&self, weight: &Packed) -> Option<usize> {
++        let start = weight.bytes().place().start;
++        self.matrices.iter().position(|m| m.start == start)
++    }
++
++    /// The real weights of one row, as [`Packed::row`].
++    pub fn row(&mut self, weight: &Packed, row: usize, out: &mut [f32]) {
++        let first = row / kernels::CUT_ROWS * kernels::CUT_ROWS;
++        let rows = first..(first + kernels::CUT_ROWS).min(weight.rows());
++        let Some(few) = self.find(weight).and_then(|_| weight.cut(rows)) else {
++            return weight.row(row, out);
++        };
++        let (copy, buffer) = self.disk.bring(few.bytes(), std::mem::take(&mut self.page));
++        few.over(few.bytes(), &copy).row(row - first, out);
++        self.page = buffer.or_else(|| copy.into_pages()).unwrap_or_default();
++    }
++}
++
++/// How often this process had to wait for a page that was not in memory. Always 0 where the system does not say.
++pub fn page_reads() -> u64 {
++    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
++    // The name of the program comes in brackets and can hold anything. The tenth number after it is the one.
++    let numbers = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
++    numbers
++        .split_whitespace()
++        .nth(9)
++        .and_then(|n| n.parse().ok())
++        .unwrap_or(0)
++}
++
++/// [`kernels::matmul`] with a matrix that may have been left on the disk.
++pub fn product(
++    w: &Packed,
++    x: &[f32],
++    n: usize,
++    bias: Option<&[f32]>,
++    y: &mut [f32],
++    scratch: &mut Scratch,
++    shelf: Option<&mut Shelf>,
++) {
++    let found = shelf.and_then(|s| s.find(w).map(|m| (s, m)));
++    let Some((shelf, m)) = found else {
++        return kernels::matmul(w, x, n, bias, y, scratch);
++    };
++    let matrix = std::mem::replace(
++        &mut shelf.matrices[m],
++        Matrix {
++            start: usize::MAX,
++            pieces: Vec::new(),
++        },
++    );
++    let mut part = std::mem::take(&mut shelf.part);
++    for Piece { rows, weight, read } in &matrix.pieces {
++        let bias = bias.map(|b| &b[rows.clone()]);
++        let mut multiply = |weight: &Packed| {
++            if n == 1 {
++                return kernels::matmul(weight, x, n, bias, &mut y[rows.clone()], scratch);
++            }
++            part.resize(n * rows.len(), 0.);
++            kernels::matmul(weight, x, n, bias, &mut part, scratch);
++            for (y, part) in y.chunks_exact_mut(w.rows()).zip(part.chunks_exact(rows.len())) {
++                y[rows.clone()].copy_from_slice(part);
++            }
++        };
++        if *read {
++            let copy = shelf.next();
++            multiply(&weight.over(weight.bytes(), &copy));
++            shelf.back(copy);
++        } else {
++            multiply(weight);
++        }
++    }
++    (shelf.matrices[m], shelf.part) = (matrix, part);
++}
++
++/// Cuts a matrix into pieces of about `size` bytes, or leaves it whole if this CPU's kernels store it in another way.
++fn cut(weight: &Packed, size: usize) -> Vec<Piece> {
++    let all = weight.rows();
++    let per_row = weight.bytes().len().div_ceil(all.max(1));
++    let step = (size / per_row.max(1) / kernels::CUT_ROWS).max(1) * kernels::CUT_ROWS;
++    let piece = |start: usize| {
++        let rows = start..(start + step).min(all);
++        let weight = weight.cut(rows.clone())?;
++        let read = false;
++        Some(Piece { rows, weight, read })
++    };
++    let pieces: Option<Vec<Piece>> = (0..all).step_by(step).map(piece).collect();
++    pieces.unwrap_or_else(|| {
++        let whole = weight.over(weight.bytes(), weight.bytes());
++        vec![Piece {
++            rows: 0..all,
++            weight: whole,
++            read: false,
++        }]
++    })
++}
++
++#[cfg(all(test, target_os = "linux"))]
++mod tests {
++    #[test]
++    fn page_reads_are_the_number_that_the_system_calls_so() {
++        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
++        let after = stat.split(')').next_back().unwrap();
++        let fields: Vec<&str> = after.split_whitespace().collect();
++        // One letter for the state and then many numbers. All faults stand two places before those that had to read.
++        assert!(fields.len() > 40 && fields[0].len() == 1);
++        let all: u64 = fields[7].parse().unwrap();
++        assert!(all > 0 && super::page_reads() <= all);
++    }
++}
+diff --git a/src/tokenizer.rs b/src/tokenizer.rs
+index 76864a0..9c61300 100644
+--- a/src/tokenizer.rs
++++ b/src/tokenizer.rs
+@@ -101,6 +101,11 @@ impl Tokenizer {
+         self.piece(id).starts_with(SPACE)
+     }
+ 
++    /// After this token a new phrase may begin.
++    pub fn ends_phrase(&self, id: u32) -> bool {
++        self.piece(id).ends_with(['.', ',', '!', '?', ';', ':', '…', '。', '、', '，', '！', '？', '؟', '،', '؛', '·'])
++    }
++
+     pub fn find(&self, piece: &str) -> Option<u32> {
+         (0..self.len() as u32).find(|&id| self.bytes(id) == piece.as_bytes())
+     }
+diff --git a/tools/quantize/convert.py b/tools/quantize/convert.py
+index 1c717c1..c7574d8 100644
+--- a/tools/quantize/convert.py
++++ b/tools/quantize/convert.py
+@@ -114,12 +114,13 @@ def main():
+     class Raw(qsim.Model):
+         def __init__(self):
+             self.w = qsim.Weights(f"{model_dir}/model.safetensors")
++            self.size = qsim.Sizes(f"{model_dir}/model.safetensors")
+ 
+     m = Raw()
+     tmp = out + ".part"
+     f = open(tmp, "wb+")
+     # The header's place comes first, so that offsets are known while writing. It is filled in at the end.
+-    room = 1 << 17
++    room = (enc + dec + 4) * 4096
+     f.write(b"\0" * room)
+     tensors = {}
+ 
+diff --git a/tools/quantize/fit.py b/tools/quantize/fit.py
+index 68f53a4..50ad68b 100644
+--- a/tools/quantize/fit.py
++++ b/tools/quantize/fit.py
+@@ -137,7 +137,8 @@ def main():
+     ref_path = f"{out}/tokens.json"
+     ref = json.load(open(ref_path)) if os.path.exists(ref_path) else {}
+     groups = {}
+-    for n in qsim.NAMES:
++    size = qsim.Sizes(f"{model_dir}/model.safetensors")
++    for n in qsim.matrix_names(size.enc, size.dec):
+         groups.setdefault(same_input(n), []).append(n)
+     # six passes over the audio keep the moments of only a part of the matrices in memory
+     order = list(groups)
+diff --git a/tools/quantize/qsim.py b/tools/quantize/qsim.py
+index 290954e..29e0fdf 100644
+--- a/tools/quantize/qsim.py
++++ b/tools/quantize/qsim.py
+@@ -1,4 +1,4 @@
+-"""Cohere Transcribe 2 Nano, forward pass of one clip, with the exact rounding that the integer kernels will do.
++"""Cohere Transcribe 2, any size, forward pass of one clip, with the exact rounding that the integer kernels will do.
+ 
+ Every matrix product goes through Model.lin. Weights are replaced by q * scale, inputs by round(x / s) * s with one
+ scale per row and block of 128. An integer kernel computes sum(q_w * q_x) exactly and multiplies the scales in f32, so
+@@ -6,6 +6,7 @@ the only difference between this and the Rust kernels is f32 rounding (about 1e-
+ """
+ import json
+ import math
++import os
+ import re
+ import struct
+ 
+@@ -172,15 +173,30 @@ class Weights:
+         return torch.frombuffer(bytearray(self.f.read(b - a)), dtype=torch.bfloat16).reshape(t["shape"]).float()
+ 
+ 
+-def matrix_names():
++class Sizes:
++    """What `config.json` beside the weights says."""
++
++    def __init__(self, weights):
++        with open(os.path.join(os.path.dirname(weights), "config.json"), encoding="utf-8") as f:
++            c = json.load(f)
++        e, d = c["encoder_config"], c["decoder_config"]
++        self.enc, self.dec = e["num_hidden_layers"], d["num_hidden_layers"]
++        self.width, self.heads = e["hidden_size"], e["num_attention_heads"]
++        self.head = self.width // self.heads
++        self.d_heads, self.d_kv, self.d_head = d["num_attention_heads"], d["num_key_value_heads"], d["head_dim"]
++        self.channels = e["subsampling_conv_channels"]
++        self.flat = self.channels * e["num_mel_bins"] // e["subsampling_factor"]
++
++
++def matrix_names(enc, dec):
+     out = ["encoder.pre_encode.conv.3", "encoder.pre_encode.conv.6", "encoder.pre_encode.out"]
+-    for i in range(24):
++    for i in range(enc):
+         p = f"encoder.layers.{i}."
+         for k in ("feed_forward1", "feed_forward2"):
+             out += [f"{p}{k}.{m}_proj" for m in ("gate", "up", "down")]
+         out += [f"{p}self_attn.linear_{m}" for m in ("q", "k", "v", "out")]
+         out += [f"{p}conv.pointwise_conv{m}" for m in (1, 2)]
+-    for i in range(4):
++    for i in range(dec):
+         p = f"{D}layers.{i}."
+         for k in ("self_attention", "cross_attention"):
+             out += [f"{p}{k}.{m}_proj" for m in "qkvo"]
+@@ -188,20 +204,20 @@ def matrix_names():
+     return out + [D + "embedding.token_embedding"]
+ 
+ 
+-NAMES = matrix_names()
+ EMB = D + "embedding.token_embedding"
+ FOLDED = re.compile(r"cross_attention\.[kv]_proj$")
+ 
+ 
+ class Model:
+     def __init__(self, path, device, decoder=True):
+-        self.w, self.dev = Weights(path), device
++        self.w, self.dev, self.size = Weights(path), device, Sizes(path)
++        self.names = matrix_names(self.size.enc, self.size.dec)
+         self.mat, self.spec, self.bias, self.v = {}, {}, {}, {}
+         self.act = None      # (bits, block) of the inputs, or None
+         self.act_skip = None  # regex of matrices that keep f32 inputs
+         self.hook = None
+         self.override = {}   # name -> f32 matrix that replaces the checkpoint's (fitted weights)
+-        for n in NAMES:
++        for n in self.names:
+             if not decoder and n.startswith(D):
+                 continue
+             self.mat[n] = self.raw(n).to(device)
+@@ -212,10 +228,10 @@ class Model:
+             if k.startswith("aux_ctc") or k.startswith("preprocessor") or k.endswith("num_batches_tracked"):
+                 continue
+             n = k.rsplit(".", 1)[0]
+-            if n not in NAMES and "encoder_bridge" not in k and (decoder or not k.startswith(D)):
++            if n not in self.names and "encoder_bridge" not in k and (decoder or not k.startswith(D)):
+                 self.v[k] = self.w[k].to(device)
+-        self.rope_e = self.rope(96, 1024)
+-        self.rope_d = self.rope(128, 1024)
++        self.rope_e = self.rope(self.size.head, 1024)
++        self.rope_d = self.rope(self.size.d_head, 1024)
+ 
+     def rope(self, d, n):
+         f = torch.outer(torch.arange(n).float(), 1.0 / 10000.0 ** (torch.arange(0, d, 2).float() / d))
+@@ -224,16 +240,16 @@ class Model:
+     def raw(self, n):
+         w = self.w[n + ".weight"]
+         w = w.reshape(w.shape[0], w.shape[1])
+-        if FOLDED.search(n):  # keys and values straight from the encoder's 768, without the bridge
++        if FOLDED.search(n):  # keys and values straight from the encoder's frames, without the bridge
+             w = w @ self.w[D + "encoder_bridge.weight"]
+         if n == "encoder.pre_encode.out":  # the engine's column order: frequency outer, channel inner
+-            w = w.reshape(-1, 256, 16).transpose(1, 2).reshape(-1, 4096)
++            w = w.reshape(len(w), self.size.channels, -1).transpose(1, 2).reshape(len(w), -1)
+         return w
+ 
+     def set(self, spec_of, imp=None):
+         """spec_of(name) -> None, (bits, block, search) or a tuple with a tag for fitted weights. Only changes are redone."""
+         size = 0
+-        for n in NAMES:
++        for n in self.names:
+             s = spec_of(n)
+             if s != self.spec[n]:
+                 if s is not None and len(s) > 3:
+@@ -278,13 +294,13 @@ class Model:
+         x = mel.to(self.dev)[None, None]
+         x = F.silu(F.conv2d(x, v[c + "0.weight"], v[c + "0.bias"], 2, 1))
+         for dw, pw in ((2, 3), (5, 6)):
+-            x = F.conv2d(x, v[f"{c}{dw}.weight"], v[f"{c}{dw}.bias"], 2, 1, groups=256)
++            x = F.conv2d(x, v[f"{c}{dw}.weight"], v[f"{c}{dw}.bias"], 2, 1, groups=self.size.channels)
+             x = F.silu(self.lin(f"{c}{pw}", x[0].permute(1, 2, 0))).permute(2, 0, 1)[None]
+-        return self.lin("encoder.pre_encode.out", x[0].permute(1, 2, 0).reshape(x.shape[2], 4096))
++        return self.lin("encoder.pre_encode.out", x[0].permute(1, 2, 0).reshape(x.shape[2], self.size.flat))
+ 
+     def encode(self, mel):
+         x = self.subsample(mel)
+-        for i in range(24):
++        for i in range(self.size.enc):
+             x = self.block(i, x)
+         return self.norm("encoder.final_norm", x)
+ 
+@@ -295,57 +311,59 @@ class Model:
+         p, t = f"encoder.layers.{i}.", x.shape[0]
+         x = x + 0.5 * self.ff(p + "feed_forward1", self.norm(p + "norm_feed_forward1", x))
+         h = self.norm(p + "norm_self_att", x)
+-        q, k, u = (self.lin(f"{p}self_attn.linear_{m}", h).view(t, 8, 96).transpose(0, 1) for m in "qkv")
++        z = self.size
++        q, k, u = (self.lin(f"{p}self_attn.linear_{m}", h).view(t, z.heads, z.head).transpose(0, 1) for m in "qkv")
+         h = self.attention(i, self.norm(p + "self_attn.q_norm", q), self.norm(p + "self_attn.k_norm", k), u)
+-        x = x + self.lin(p + "self_attn.linear_out", h.transpose(0, 1).reshape(t, 768))
++        x = x + self.lin(p + "self_attn.linear_out", h.transpose(0, 1).reshape(t, z.width))
+         h = F.glu(self.lin(p + "conv.pointwise_conv1", self.norm(p + "norm_conv", x)), -1)
+         x = x + self.lin(p + "conv.pointwise_conv2", F.silu(self.depthwise(i, h)))
+         return x + 0.5 * self.ff(p + "feed_forward2", self.norm(p + "norm_feed_forward2", x))
+ 
+     def attention(self, i, q, k, u):
+-        """q, k (normed, not yet rotated) and u (values): heads x frames x 96. Returns heads x frames x 96."""
++        """q, k (normed, not yet rotated) and u (values): heads x frames x head. Returns the same."""
+         return F.scaled_dot_product_attention(self.rot(q, self.rope_e)[None], self.rot(k, self.rope_e)[None], u[None])[0]
+ 
+     def depthwise(self, i, h):
+-        """The convolution over time with its BatchNorm. h: frames x 768, after the GLU."""
++        """The convolution over time with its BatchNorm. h: frames x width, after the GLU."""
+         v, p = self.v, f"encoder.layers.{i}.conv."
+         b = p + "batch_norm."
+-        h = F.conv1d(h.T[None], v[p + "depthwise_conv.weight"], v[p + "depthwise_conv.bias"], 1, 4, groups=768)[0].T
++        w, bias = v[p + "depthwise_conv.weight"], v[p + "depthwise_conv.bias"]
++        h = F.conv1d(h.T[None], w, bias, 1, 4, groups=self.size.width)[0].T
+         return (h - v[b + "running_mean"]) * torch.rsqrt(v[b + "running_var"] + 1e-5) * v[b + "weight"] + v[b + "bias"]
+ 
+     def cross(self, enc):
+-        out, t = [], enc.shape[0]
+-        for i in range(4):
++        out, t, z = [], enc.shape[0], self.size
++        for i in range(z.dec):
+             p = f"{D}layers.{i}.cross_attention."
+-            k = self.norm(p + "k_norm", self.lin(p + "k_proj", enc).view(t, 8, 128).transpose(0, 1))
+-            out.append((k, self.lin(p + "v_proj", enc).view(t, 8, 128).transpose(0, 1)))
++            k = self.norm(p + "k_norm", self.lin(p + "k_proj", enc).view(t, z.d_heads, z.d_head).transpose(0, 1))
++            out.append((k, self.lin(p + "v_proj", enc).view(t, z.d_heads, z.d_head).transpose(0, 1)))
+         return out
+ 
+     def decode(self, tokens, cross, cache=None):
+         """tokens: list of ids after what is in the cache. Returns the last hidden states, one per token."""
+         x = self.mat[EMB][torch.tensor(tokens, device=self.dev)]
+-        n = len(tokens)
+-        for i in range(4):
++        n, heads, kv, head = len(tokens), self.size.d_heads, self.size.d_kv, self.size.d_head
++        for i in range(self.size.dec):
+             p = f"{D}layers.{i}."
+             h = self.norm(p + "self_norm", x)
+             a = p + "self_attention."
+             past = cache[i] if cache is not None and cache[i] is not None else None
+             st = past[0].shape[1] if past is not None else 0
+-            q = self.rot(self.norm(a + "q_norm", self.lin(a + "q_proj", h).view(n, 8, 128).transpose(0, 1)), self.rope_d, st)
+-            k = self.rot(self.norm(a + "k_norm", self.lin(a + "k_proj", h).view(n, 4, 128).transpose(0, 1)), self.rope_d, st)
+-            u = self.lin(a + "v_proj", h).view(n, 4, 128).transpose(0, 1)
++            q = self.rot(self.norm(a + "q_norm", self.lin(a + "q_proj", h).view(n, heads, head).transpose(0, 1)), self.rope_d, st)
++            k = self.rot(self.norm(a + "k_norm", self.lin(a + "k_proj", h).view(n, kv, head).transpose(0, 1)), self.rope_d, st)
++            u = self.lin(a + "v_proj", h).view(n, kv, head).transpose(0, 1)
+             if past is not None:
+                 k, u = torch.cat([past[0], k], 1), torch.cat([past[1], u], 1)
+             if cache is not None:
+                 cache[i] = (k, u)
+-            h = F.scaled_dot_product_attention(q[None], k.repeat_interleave(2, 0)[None], u.repeat_interleave(2, 0)[None],
+-                                               is_causal=n > 1)[0]
+-            x = x + self.lin(a + "o_proj", h.transpose(0, 1).reshape(n, 1024))
++            k, u = (x.repeat_interleave(heads // kv, 0) for x in (k, u))
++            h = F.scaled_dot_product_attention(q[None], k[None], u[None], is_causal=n > 1)[0]
++            x = x + self.lin(a + "o_proj", h.transpose(0, 1).reshape(n, heads * head))
+             h = self.norm(p + "cross_norm", x)
+             a = p + "cross_attention."
+-            q = self.norm(a + "q_norm", self.lin(a + "q_proj", h).view(n, 8, 128).transpose(0, 1))
++            q = self.norm(a + "q_norm", self.lin(a + "q_proj", h).view(n, heads, head).transpose(0, 1))
+             h = F.scaled_dot_product_attention(q[None], cross[i][0][None], cross[i][1][None])[0]
+-            x = x + self.lin(a + "o_proj", h.transpose(0, 1).reshape(n, 1024))
++            x = x + self.lin(a + "o_proj", h.transpose(0, 1).reshape(n, heads * head))
+             x = x + self.ff(p + "ffn", self.norm(p + "ffn_norm", x))
+         return self.norm(D + "final_norm", x)
+ 
+@@ -353,7 +371,7 @@ class Model:
+         return self.lin(EMB, h)
+ 
+     def greedy(self, cross, prompt, limit=512):
+-        cache, out, step = [None] * 4, [], list(prompt)
++        cache, out, step = [None] * self.size.dec, [], list(prompt)
+         while len(out) + len(prompt) < limit:
+             t = int(self.logits(self.decode(step, cross, cache)[-1:]).argmax())
+             if t == 3:
