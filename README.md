@@ -65,6 +65,19 @@ In accuracy all five are about level: the differences over all clips are within 
 
 **Live calls.** On the same clips with a short pause around each one, the final texts have 6.56% word error, the original 6.46% on the same sound (+0.10, -0.05 to +0.25). Pauses make the original worse too. While somebody speaks, a call takes 15.6% of an i5-8400 core with early words and 8.0% without. On servers a call with early words takes about 7% of a core on Granite Rapids, 11% on Emerald Rapids and 12% on Zen 4. A word first appears after about 1.2 s in the middle.
 
+**Little memory.** With `--memory` the weights are read from the disk while they are needed. A 25 s recording then runs in 64 MiB, everything included, with the same words. On the i5-8400 that takes no more processor time than starting with a cold file does without the option; five minutes of speech take about 10% more.
+
+**The larger model.** Quill also runs [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) with 2 billion parameters. In 4 bits, on one thread and a 25 s recording:
+
+| | Speed, times real time |
+|---|---:|
+| Intel i5-8400 | 4.5 |
+| Apple M1 | 6.0 |
+| Intel Granite Rapids, AMD Zen 5 | 14 to 15 |
+| ARM Neoverse N2, V3 | 4.4 to 4.7 |
+
+It needs about 1.15 GB of memory, or 100 MiB with `--memory 100`, again with the same words. A live call takes 25 to 28% of a core on Granite Rapids and 73% on the i5-8400. Its word error with our 4-bit weights will follow.
+
 ## Try it
 
 You need Rust 1.98 or newer and about 1.5 GB of disk space for the model and the packed file.
