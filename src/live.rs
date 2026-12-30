@@ -12,6 +12,9 @@
 //! - **Early words.** They come from steps through all layers ([`Call::early`]). After a pause in a long turn the upper half
 //!   and the text start afresh. What was said before then comes from a pass over the turn so far, like a final text.
 //!
+//! - **Sounds**, only with [`Call::listen_for`]. A small second network reads what the lower half gives in every step, and in the
+//!   steps for a final text. So a laugh is known about a second after it, or in the pause that follows ([`Call::sounds`]).
+//!
 //! Each of these texts is close to the one before it, so the decoder gets the last ones as guesses ([`crate::guess`]). That makes it
 //! faster and changes nothing else.
 //!
@@ -21,6 +24,8 @@ use crate::audio::RATE;
 use crate::encoder::{self, MELS, Past};
 use crate::guess::Guesses;
 use crate::mel::{self, Level};
+use crate::sounds::{Reader, Sound};
+use crate::worker::{Part, Worker};
 use crate::{Model, NEVER, Request, Result, Session, chunk, tokenizer};
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;
@@ -129,7 +134,8 @@ pub struct Call<'a> {
     /// What to do after the last alarm.
     next: Pass,
 
-    lower: Past,
+    /// One for all of the lower half, or several if somebody has to read what lies between its layers.
+    lower: Vec<Past>,
     /// What the lower half gave for every final frame.
     middle: Vec<f32>,
 
@@ -147,6 +153,62 @@ pub struct Call<'a> {
     /// What the last pass wrote, and how much of it is settled.
     tokens: Vec<u32>,
     settled: usize,
+
+    ears: Option<Ears<'a>>,
+    /// Samples since the last turn ended, and the sounds of the parts that are done.
+    pushed: usize,
+    sounds: Vec<Sound>,
+    /// The turn is over, and nothing has come in since.
+    over: bool,
+}
+
+/// Listens for laughs and other sounds in what the lower half gives. No frame is read twice once nothing can change it any more.
+struct Ears<'a> {
+    reader: &'a Reader,
+    /// What [`Reader::take`] made of the final frames from number `from` on. Older ones are not needed any more.
+    sums: Vec<f32>,
+    from: usize,
+    /// What [`Reader::read`] gave: for the frames that nothing can change, and for those after them.
+    sure: Vec<f32>,
+    open: Vec<f32>,
+}
+
+impl Ears<'_> {
+    /// Takes in rows for all frames that were not final yet, the first `keep` of which are so now.
+    fn hear(&mut self, rows: &[f32], keep: usize, w: &mut Worker) {
+        let (width, count, reach) = (self.reader.width(), self.reader.count(), self.reader.reach());
+        let known = self.sure.len() / count;
+        let last = self.from + self.sums.len() / width + rows.len() / width;
+        // The text of an earlier part of the turn needs a look that tells nothing new.
+        if keep == 0 && last < known + self.open.len() / count {
+            return;
+        }
+        self.sums.extend_from_slice(&rows[..keep * width]);
+        let all = [&self.sums[..], &rows[keep * width..]].concat();
+        let read = self.reader.read(all, &mut w.scratch);
+        // The first rows only stand there for those after them.
+        let read = &read[(known - self.from) * count..];
+        let last = self.from + self.sums.len() / width;
+        let now = last.saturating_sub(reach).max(known);
+        let (sure, open) = read.split_at((now - known) * count);
+        self.sure.extend_from_slice(sure);
+        self.open = open.to_vec();
+        let from = now.saturating_sub(reach);
+        self.sums.drain(..(from - self.from) * width);
+        self.from = from;
+    }
+
+    /// The sounds in the first `frames` of the turn, which began at second `start`.
+    fn sounds(&self, frames: usize, start: f64) -> Vec<Sound> {
+        let mut p = [&self.sure[..], &self.open].concat();
+        p.truncate(frames.saturating_mul(self.reader.count()));
+        self.reader.find(&p, start)
+    }
+
+    fn clear(&mut self) {
+        (self.sums, self.sure, self.open) = (Vec::new(), Vec::new(), Vec::new());
+        self.from = 0;
+    }
 }
 
 /// Early words start afresh at `frame`.
@@ -315,6 +377,42 @@ fn listen(
     Some(session.encode(range.len(), fill, layers, past, stop)?.to_vec())
 }
 
+/// Runs the lower half over all frames up to row `to` of the energy that are not final yet, and makes the first `keep` final. The
+/// result is the same with and without `ears`.
+fn climb_half(
+    session: &mut Session,
+    energy: &[f32],
+    to: usize,
+    lower: &mut [Past],
+    keep: usize,
+    ears: &mut Option<Ears>,
+    stop: &AtomicBool,
+) -> Option<Vec<f32>> {
+    let (rows, mut x, mut sum) = (lower[0].first() * MELS..to, Vec::new(), Vec::new());
+    for (i, past) in lower.iter_mut().enumerate() {
+        let layers = past.layers();
+        x = match i {
+            0 => listen(session, energy, rows.clone(), layers, Some((past, keep)), stop)?,
+            _ => session.climb(&x, layers, Some((past, keep)), stop)?.to_vec(),
+        };
+        if let Some(ears) = ears
+            && i < ears.reader.layers.len()
+        {
+            let w = &mut session.workers[0];
+            w.start();
+            ears.reader.take(i, &x, &mut sum, &mut w.scratch);
+            w.lap(Part::Sounds);
+        }
+    }
+    if let Some(ears) = ears {
+        let w = &mut session.workers[0];
+        w.start();
+        ears.hear(&sum, keep, w);
+        w.lap(Part::Sounds);
+    }
+    Some(x)
+}
+
 impl<'a> Call<'a> {
     pub fn new(model: &'a Model, request: &Request, steps: Steps) -> Result<Call<'a>> {
         if steps.block == 0 || steps.block > Past::MOST {
@@ -343,7 +441,7 @@ impl<'a> Call<'a> {
             newer: false,
             alarms: Alarms::default(),
             next: Pass::Full,
-            lower: Past::new(size, 0..lower),
+            lower: vec![Past::new(size, 0..lower)],
             middle: Vec::new(),
             upper: Past::new(size, lower..size.layers),
             begun: 0,
@@ -354,12 +452,56 @@ impl<'a> Call<'a> {
             missed: None,
             tokens: Vec::new(),
             settled: 0,
+            ears: None,
+            pushed: 0,
+            sounds: Vec::new(),
+            over: false,
         })
+    }
+
+    /// Also listens for laughs and other sounds from now on. Only before anything has come in. The texts stay the same.
+    pub fn listen_for(&mut self, reader: &'a Reader) -> Result<()> {
+        let end = self.model.encoder.lower();
+        if !self.model.fits_live(reader) {
+            return Err("this network for sounds reads layers that a live call does not have in time".into());
+        }
+        let mut ends = [&reader.layers[..], &[end]].concat();
+        ends.dedup();
+        let starts = std::iter::once(0).chain(ends.iter().copied());
+        let size = &self.model.encoder.size;
+        self.lower = starts.zip(&ends).map(|(a, &b)| Past::new(size, a..b)).collect();
+        self.ears = Some(Ears {
+            reader,
+            sums: Vec::new(),
+            from: 0,
+            sure: Vec::new(),
+            open: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// The sounds of the turn so far, in seconds since the last turn ended. After [`Call::finish`] they are those of the turn that is
+    /// over, until more sound comes in. The last ones may still change, like early words. A long turn is cut after 30 to 35 s: a sound across
+    /// the cut stays one, but one that is too short on both sides is lost.
+    pub fn sounds(&self) -> Vec<Sound> {
+        let mut all = self.sounds.clone();
+        if let Some(ears) = &self.ears {
+            ears.reader.join(&mut all, self.heard_in(usize::MAX));
+        }
+        all
+    }
+
+    /// Those in the first `frames` of the part that is not done.
+    fn heard_in(&self, frames: usize) -> Vec<Sound> {
+        let start = (self.pushed - self.heard) as f64 / RATE as f64;
+        self.ears.as_ref().map_or(Vec::new(), |e| e.sounds(frames, start))
     }
 
     /// Takes in new sound (16,000 samples per second, -1 to 1). This is cheap. Returns true if the speaker has just paused:
     /// a good moment for a [`Call::job`].
     pub fn push(&mut self, samples: &[f32]) -> bool {
+        self.begin();
+        self.pushed += samples.len();
         self.all.resumed(samples);
         let Some(onset) = &mut self.onset else {
             return self.hear(samples);
@@ -370,6 +512,14 @@ impl<'a> Call<'a> {
         let turn = lead.split_off(quiet);
         (self.onset, self.lead, self.quiet) = (None, lead, quiet);
         self.hear(&turn)
+    }
+
+    /// Forgets the sounds of the last turn, if a new one begins with this.
+    fn begin(&mut self) {
+        if std::mem::take(&mut self.over) {
+            self.pushed = 0;
+            self.sounds.clear();
+        }
     }
 
     /// Sound of the turn itself.
@@ -464,13 +614,12 @@ impl<'a> Call<'a> {
         } else if pass != Pass::Upper {
             Work::Whole(energy)
         } else {
-            let known = t.min(self.lower.frames());
+            let known = t.min(self.lower[0].frames());
             let mut middle = Vec::with_capacity(t * width);
             middle.extend_from_slice(&self.middle[..known * width]);
             if known < t {
-                let (rows, layers) = (self.lower.first() * MELS..count, 0..self.model.encoder.lower());
-                let past = Some((&mut self.lower, 0));
-                middle.extend(listen(session, &energy, rows, layers, past, stop)?);
+                let (lower, ears) = (&mut self.lower, &mut self.ears);
+                middle.extend(climb_half(session, &energy, count, lower, 0, ears, stop)?);
             }
             Work::Upper(middle)
         };
@@ -563,6 +712,7 @@ impl<'a> Call<'a> {
         let from = chunk::EARLIEST - self.start;
         let end = chunk::EARLIEST + chunk::quietest(&self.samples[from..from + chunk::LONGEST - chunk::EARLIEST]);
         let tokens = self.pass(Until::Sample(end), false, session);
+        self.last_sounds(end, session);
         let rest = self.samples.split_off(end - self.start);
         self.clear();
         self.parts.push(self.model.tokenizer.decode(&tokens));
@@ -572,6 +722,8 @@ impl<'a> Call<'a> {
 
     /// The turn is over: its final text. The call is ready for the next turn.
     pub fn finish(&mut self, session: &mut Session) -> String {
+        // It may be a turn in which nothing came.
+        self.begin();
         while self.too_long() {
             self.cut(session);
         }
@@ -579,11 +731,30 @@ impl<'a> Call<'a> {
             Some(tokens) => tokens,
             None => self.pass(Until::Sample(self.end()), true, session),
         };
+        self.last_sounds(self.heard, session);
+        self.over = true;
         self.clear();
         self.onset = self.steps.onset();
         let mut parts = std::mem::take(&mut self.parts);
         parts.push(self.model.tokenizer.decode(&last));
         tokenizer::join(&parts, self.spaced)
+    }
+
+    /// Keeps the sounds of the turn up to this sample.
+    fn last_sounds(&mut self, end: usize, session: &mut Session) {
+        let Some(reader) = self.ears.as_ref().map(|e| e.reader) else {
+            return;
+        };
+        let count = mel::frames(end);
+        let frames = encoder::frames(count);
+        // Nobody has needed the lower half for the last frames if the text came from a full pass.
+        if self.steps.whole && count >= 2 && !self.flat && frames > self.lower[0].frames() {
+            let energy = self.energy_until(end);
+            let (lower, ears) = (&mut self.lower, &mut self.ears);
+            climb_half(session, &energy, count, lower, 0, ears, &NEVER);
+        }
+        let last = self.heard_in(frames);
+        reader.join(&mut self.sounds, last);
     }
 
     /// The text of the turn up to there, at once and in every way it takes. `last` if the turn ends there.
@@ -627,7 +798,8 @@ impl<'a> Call<'a> {
         self.flat = true;
         self.ready = None;
         self.passed.clear();
-        self.lower.release();
+        self.lower.iter_mut().for_each(Past::release);
+        self.ears.iter_mut().for_each(Ears::clear);
         self.middle = Vec::new();
         self.said.clear();
         self.missed = None;
@@ -655,7 +827,7 @@ impl<'a> Call<'a> {
         if self.flat {
             return None;
         }
-        let (there, first, block) = (self.there(), self.lower.frames(), self.steps.block);
+        let (there, first, block) = (self.there(), self.lower[0].frames(), self.steps.block);
         // The first block waits for clear speech. Its end does not depend on when somebody looks, so the final text does not.
         let keep = match first {
             0 => self
@@ -728,15 +900,8 @@ impl<'a> Call<'a> {
 
     /// The lower half over all frames up to `seen`. The first `keep` new ones become final.
     fn step(&mut self, seen: usize, keep: usize, session: &mut Session) -> Option<Vec<f32>> {
-        let (rows, layers) = (self.lower.first() * MELS..seen * MELS, 0..self.model.encoder.lower());
-        let open = listen(
-            session,
-            &self.energy,
-            rows,
-            layers,
-            Some((&mut self.lower, keep)),
-            &NEVER,
-        )?;
+        let (lower, ears) = (&mut self.lower, &mut self.ears);
+        let open = climb_half(session, &self.energy, seen * MELS, lower, keep, ears, &NEVER)?;
         let width = self.model.encoder.size.width;
         self.middle.reserve_exact(keep * width);
         self.middle.extend_from_slice(&open[..keep * width]);
@@ -772,12 +937,12 @@ impl<'a> Call<'a> {
             };
             self.refresh(frame);
             // What was said since then has been on the screen already.
-            (changed, look) = (true, speaking && self.there() > self.lower.frames());
+            (changed, look) = (true, speaking && self.there() > self.lower[0].frames());
         }
         let mut stepped = false;
         while let Some((seen, keep)) = self.next().or_else(|| look.then(|| (self.there(), 0))) {
             look = false;
-            let first = self.lower.frames();
+            let first = self.lower[0].frames();
             let mut rows = self.step(seen, keep, session)?;
             // The upper half has its own start. That may be later than the open frames, or earlier.
             let from = self.upper.frames();
@@ -855,7 +1020,9 @@ impl<'a> Call<'a> {
             &self.open,
         ];
         let floats: usize = floats.iter().map(|v| v.capacity()).sum();
-        4 * floats + self.lower.memory() + self.upper.memory()
+        let ears = |e: &Ears| e.sums.capacity() + e.sure.capacity() + e.open.capacity();
+        let floats = floats + self.ears.as_ref().map_or(0, ears);
+        4 * floats + self.lower.iter().map(Past::memory).sum::<usize>() + self.upper.memory()
     }
 }
 
@@ -1086,6 +1253,7 @@ impl Pauses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder::tests::Random;
 
     /// Speech is noise at one level here, a pause noise at another.
     fn noise(seconds: f32, size: f32, seed: &mut u32) -> Vec<f32> {
@@ -1131,6 +1299,130 @@ mod tests {
         );
         assert!(!pauses.loud[..99].contains(&true));
         assert!(after.is_sorted_by(|a, b| a >= b));
+    }
+
+    /// However the frames come in, the sounds are those of one look at everything.
+    #[test]
+    fn sounds_do_not_depend_on_the_steps() {
+        const T: usize = 90;
+        let reader = Reader::made_up(&[1, 2], 7);
+        let (width, reach, mut w) = (reader.width(), reader.reach(), Worker::default());
+        let rows: Vec<f32> = (0..T * width).map(|i| ((i * 37) % 101) as f32 / 50. - 1.).collect();
+        let want = reader.read(rows.clone(), &mut w.scratch);
+        let close = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+        // How many frames become final in every step, and how many are seen beyond them.
+        for steps in [
+            &[(0, 5), (24, 12), (0, 24), (24, 12), (0, 20), (24, 18)][..],
+            &[(3, 0); 30],
+            &[(0, 90)],
+        ] {
+            let mut ears = Ears {
+                reader: &reader,
+                sums: Vec::new(),
+                from: 0,
+                sure: Vec::new(),
+                open: Vec::new(),
+            };
+            let mut first = 0;
+            for &(keep, more) in steps {
+                let end = first + keep + more;
+                ears.hear(&rows[first * width..end * width], keep, &mut w);
+                first += keep;
+                let sure = ears.sure.len() / reader.count();
+                assert_eq!(sure, first.saturating_sub(reach));
+                assert!(close(&ears.sure, &want[..ears.sure.len()]));
+                assert!(ears.sums.len() / width <= 2 * reach);
+                // The open ones are those of a recording that ends here.
+                let now = reader.read(rows[..end * width].to_vec(), &mut w.scratch);
+                assert!(close(&ears.open, &now[ears.sure.len()..]));
+            }
+            // A look at less than what is known already changes nothing.
+            let before = ears.open.clone();
+            ears.hear(
+                &rows[first * width..(first + 1).min(T - 1).max(first) * width],
+                0,
+                &mut w,
+            );
+            assert!(close(&ears.open, &before));
+            let found = ears.sounds(usize::MAX, 2.);
+            let all = reader.find(&want, 2.);
+            assert_eq!(found.len(), all.len());
+            assert!(
+                !all.is_empty()
+                    && found
+                        .iter()
+                        .zip(&all)
+                        .all(|(a, b)| (a.start, a.end) == (b.start, b.end))
+            );
+            assert!(ears.sounds(0, 0.).is_empty());
+        }
+    }
+
+    /// With a network that always hears something, the sounds show from where to where it has listened.
+    #[test]
+    fn sounds_belong_to_their_turn() {
+        let mut source = Random::new();
+        source.0.max_tokens = 48;
+        let mut model = Model::load(&source).unwrap();
+        let tokens = [
+            "a",
+            "\u{2581}",
+            "<|startofcontext|>",
+            "<|startoftranscript|>",
+            "<|pnc|>",
+            "<|verbatim|>",
+            "<|unklang|>",
+        ];
+        let others = std::iter::repeat_n("b", model.config.vocab - tokens.len());
+        model.tokenizer = tokenizer::Tokenizer::new(tokens.into_iter().chain(others), tokens.len());
+        let reader = Reader::always(&[1], model.config.encoder.width);
+        let mut session = Session::new(&model, 1);
+        let mut seed = 11;
+        for trim in [false, true] {
+            let steps = Steps {
+                trim,
+                ..Steps::default()
+            };
+            let mut call = Call::new(&model, &Request::default(), steps).unwrap();
+            call.listen_for(&reader).unwrap();
+            let mut turn = |parts: &[(f32, f32)]| {
+                for &(seconds, size) in parts {
+                    for packet in noise(seconds, size, &mut seed).chunks(1600) {
+                        call.push(packet);
+                        if call.too_long() {
+                            call.cut(&mut session);
+                        }
+                        call.early(&mut session);
+                    }
+                }
+                call.finish(&mut session);
+                let sounds = call.sounds();
+                assert!(sounds.is_sorted_by(|a, b| a.start <= b.start));
+                sounds.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>()
+            };
+            let near = |a: f64, b: f64| (a - b).abs() < 0.2;
+            // Without the quiet before the first sound, a turn begins where it gets louder.
+            let first = |quiet: f64| if trim { quiet } else { 0. };
+            let one = turn(&[(0.5, 0.0005), (3.5, 0.2)]);
+            assert!(
+                !one.is_empty() && one.iter().all(|s| near(s.0, first(0.5)) && near(s.1, 4.)),
+                "{one:?}"
+            );
+            // An end without a turn before it has no sounds, also not those of the last turn.
+            assert!(turn(&[]).is_empty() && turn(&[]).is_empty());
+            // The time counts from the end of the last turn, also if the quiet before the first sound is left out.
+            let quiet = turn(&[(3., 0.0005), (4., 0.2)]);
+            assert!(
+                !quiet.is_empty() && quiet.iter().all(|s| near(s.0, first(3.)) && near(s.1, 7.)),
+                "{quiet:?}"
+            );
+            // A long turn is cut somewhere from 30 to 35 s. Each of the two kinds goes on across the cut.
+            let long = turn(&[(0.5, 0.0005), (40.5, 0.2)]);
+            assert!(
+                long.len() == 2 && long.iter().all(|s| near(s.0, first(0.5)) && near(s.1, 41.)),
+                "{long:?}"
+            );
+        }
     }
 
     #[test]

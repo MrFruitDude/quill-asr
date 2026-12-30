@@ -374,6 +374,11 @@ impl Past {
         self.frames
     }
 
+    /// The layers it belongs to.
+    pub fn layers(&self) -> Range<usize> {
+        self.first_layer..self.first_layer + self.layers.len()
+    }
+
     /// The first encoder frame whose features the next step has to be given.
     pub fn first(&self) -> usize {
         self.frames.saturating_sub(CONTEXT)

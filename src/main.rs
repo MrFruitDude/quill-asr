@@ -3,8 +3,8 @@ mod serve;
 use quill::audio::{RATE, Wav};
 use quill::kernels::Format;
 use quill::live::{Call, Steps};
-use quill::sounds::Reader;
-use quill::{Model, PARTS, Profile, Request, Result, Session, Trace, Transcript};
+use quill::sounds::{Reader, Sound};
+use quill::{Heard, Model, PARTS, Profile, Request, Result, Session, Trace, Transcript};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -23,9 +23,9 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
                     stays. The same texts. Needs a file from --pack (not live). The Nano model needs at least 32, or 44 with
                     several threads, and takes more time below about 55 (long recordings: 90)
   --json            one line of JSON per clip
-  --sounds FILE     finished clips, on trial, made for meetings: also hear laughs and coughs, and put [laughs] and [coughs] between
-                    the words. FILE holds the small network for it. With --json: the sounds and the words with their times. The
-                    words do not change
+  --sounds FILE     on trial, made for meetings: also hear laughs and coughs, and put [laughs] and [coughs] between the words. FILE
+                    holds the small network for it. With --json: the sounds and the words with their times. Live calls: only the
+                    sounds, and only with --json. The words do not change
   --delivery        finished clips: also measure how it was said, and put tags such as [whispers], [louder] or [slower] before a
                     phrase. With --json: loudness, pitch, speed and pauses of every phrase
   --states 3,6:DIR  write what the encoder has after these layers to DIR, a file per clip, instead of a text (tools/sounds)
@@ -204,6 +204,9 @@ fn run() -> Result<()> {
     if sounds.as_ref().is_some_and(|r| !model.fits(r)) {
         return Err("the file for sounds was made for another model".into());
     }
+    if o.live && sounds.as_ref().is_some_and(|r| !model.fits_live(r)) {
+        return Err("this file for sounds reads layers that a live call does not have in time".into());
+    }
     let loaded = start.elapsed().as_secs_f64();
     let mut session = Session::new(&model, if o.trace.is_some() { 1 } else { o.threads });
     if o.profile {
@@ -218,8 +221,8 @@ fn run() -> Result<()> {
     if o.live && o.share.is_some() {
         return Err("--share is only for finished clips".into());
     }
-    if o.live && (o.sounds.is_some() || o.delivery) {
-        return Err("--sounds and --delivery are only for finished clips so far".into());
+    if o.live && o.delivery {
+        return Err("--delivery is only for finished clips so far".into());
     }
     (session.sounds, session.delivery) = (sounds.as_ref(), o.delivery);
     session.share = o.share;
@@ -263,17 +266,16 @@ fn run() -> Result<()> {
             });
             if let Some(heard) = &clip.heard {
                 let round = |x: f64| (x * 100.).round() / 100.;
-                let sounds = heard.sounds.iter().map(|s| {
-                    let sure = round(s.confidence.into());
-                    serde_json::json!({"kind": s.kind, "start": round(s.start), "end": round(s.end), "confidence": sure})
-                });
                 let words = heard
                     .words
                     .iter()
                     .map(|w| serde_json::json!({"text": w.text, "start": round(w.start), "end": round(w.end)}));
-                line["tagged"] = heard.text.as_str().into();
-                line["sounds"] = sounds.collect();
-                line["words"] = words.collect();
+                line["sounds"] = heard.sounds.iter().map(Sound::to_json).collect();
+                // A live call does not say where in the text they were.
+                if !o.live {
+                    line["tagged"] = heard.text.as_str().into();
+                    line["words"] = words.collect();
+                }
                 let phrases = heard.phrases.iter().map(|p| {
                     serde_json::json!({
                         "start": round(p.start), "end": round(p.end), "words": [p.words.start, p.words.end], "manner": p.manner,
@@ -370,6 +372,9 @@ fn live(
 ) -> Result<Transcript> {
     const PACKET: usize = RATE / 10;
     let mut call = Call::new(model, request, o.steps)?;
+    if let Some(reader) = session.sounds {
+        call.listen_for(reader)?;
+    }
     let (mut packet, mut most) = (vec![0.; PACKET], 0);
     for at in (0..wav.len).step_by(PACKET) {
         let packet = &mut packet[..PACKET.min(wav.len - at)];
@@ -385,9 +390,12 @@ fn live(
         while !early && call.advance(session) {}
         if early && let Some(early) = call.early(session) {
             let seconds = (at + packet.len()) as f64 / RATE as f64;
-            let line = serde_json::json!({
+            let mut line = serde_json::json!({
                 "file": path, "at": seconds, "settled": early.settled, "open": early.open,
             });
+            if session.sounds.is_some() {
+                line["sounds"] = call.sounds().iter().map(Sound::to_json).collect();
+            }
             println!("{line}");
         }
     }
@@ -400,12 +408,17 @@ fn live(
             call.alarms.all()
         );
     }
+    let heard = session.sounds.map(|_| Heard {
+        text: text.clone(),
+        sounds: call.sounds(),
+        ..Heard::default()
+    });
     Ok(Transcript {
         text,
         tokens: Vec::new(),
         seconds: wav.len as f64 / RATE as f64,
         alarms: call.alarms,
-        heard: None,
+        heard,
     })
 }
 

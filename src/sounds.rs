@@ -154,6 +154,21 @@ impl Reader {
         self.inputs
     }
 
+    /// How many frames before and after its own a frame depends on.
+    pub fn reach(&self) -> usize {
+        self.taps.iter().map(|c| c.taps / 2 * c.dilation).sum()
+    }
+
+    /// Values in one row of what [`Reader::take`] makes.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Kinds of sounds, which is also the length of a row of [`Reader::read`].
+    pub fn count(&self) -> usize {
+        self.kinds.len()
+    }
+
     /// Takes in the rows of the layer `self.layers[i]`. `sum` is empty before the first one, and then grows complete.
     pub fn take(&self, i: usize, x: &[f32], sum: &mut Vec<f32>, scratch: &mut Scratch) {
         let part = &self.first[i * self.inputs * self.width..][..self.inputs * self.width];
@@ -166,7 +181,7 @@ impl Reader {
     }
 
     /// One row for every frame: how sure it is of every kind, 0 to 1.
-    fn read(&self, mut h: Vec<f32>, scratch: &mut Scratch) -> Vec<f32> {
+    pub fn read(&self, mut h: Vec<f32>, scratch: &mut Scratch) -> Vec<f32> {
         let (t, width) = (h.len() / self.width, self.width);
         kernels::silu(&mut h);
         for c in &self.taps {
@@ -193,7 +208,11 @@ impl Reader {
     /// The sounds in some encoder frames, the first of which is `from` seconds after the start of the recording. `sum` is what
     /// [`Reader::take`] made of all layers.
     pub fn hear(&self, sum: Vec<f32>, from: f64, scratch: &mut Scratch) -> Vec<Sound> {
-        let p = self.read(sum, scratch);
+        self.find(&self.read(sum, scratch), from)
+    }
+
+    /// The sounds in rows of [`Reader::read`].
+    pub fn find(&self, p: &[f32], from: f64) -> Vec<Sound> {
         let mut sounds = Vec::new();
         for (i, kind) in self.kinds.iter().enumerate() {
             let p: Vec<f32> = p.iter().skip(i).step_by(self.kinds.len()).copied().collect();
@@ -207,6 +226,33 @@ impl Reader {
         }
         sounds.sort_by(|a, b| a.start.total_cmp(&b.start));
         sounds
+    }
+}
+
+impl Reader {
+    /// Puts the sounds of the next part of a recording behind those before it. One that goes on across the cut stays one.
+    pub fn join(&self, all: &mut Vec<Sound>, next: Vec<Sound>) {
+        for sound in next {
+            let gap = self.kinds.iter().find(|k| k.name == sound.kind).map_or(0, |k| k.gap);
+            // Within a part they are never this close.
+            let near = |s: &&mut Sound| sound.start - s.end < (gap as f64 + 0.5) * FRAME;
+            let before = all.iter_mut().rev().find(|s| s.kind == sound.kind).filter(near);
+            match before {
+                Some(last) => {
+                    last.end = last.end.max(sound.end);
+                    last.confidence = last.confidence.max(sound.confidence);
+                }
+                None => all.push(sound),
+            }
+        }
+    }
+}
+
+impl Sound {
+    pub fn to_json(&self) -> Value {
+        let round = |x: f64| (x * 100.).round() / 100.;
+        let sure = round(self.confidence.into());
+        serde_json::json!({"kind": self.kind, "start": round(self.start), "end": round(self.end), "confidence": sure})
     }
 }
 
@@ -282,6 +328,51 @@ pub fn with_tags(text: &str, words: &[(usize, f64)], tags: &[(f64, &str)]) -> St
 mod tests {
     use super::*;
 
+    fn numbers(n: usize, seed: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i * 37 + seed * 91) % 101) as f32 / 101. - 0.5)
+            .collect()
+    }
+
+    impl Reader {
+        /// Two kinds, and weights that mean nothing.
+        pub fn made_up(layers: &[usize], inputs: usize) -> Reader {
+            let width = 4;
+            let taps = |taps, dilation, seed| Taps {
+                weight: numbers(taps * width * width, seed),
+                bias: numbers(width, seed + 1),
+                taps,
+                dilation,
+            };
+            let kind = |name: &str| Kind {
+                name: name.into(),
+                tag: String::new(),
+                on: 0.5,
+                off: 0.3,
+                least: 1,
+                gap: 0,
+            };
+            Reader {
+                layers: layers.to_vec(),
+                inputs,
+                width,
+                first: numbers(layers.len() * inputs * width, 1),
+                first_bias: numbers(width, 2),
+                taps: vec![taps(5, 1, 3), taps(3, 4, 5)],
+                last: numbers(width * 2, 7),
+                last_bias: numbers(2, 8),
+                kinds: vec![kind("one"), kind("two")],
+            }
+        }
+
+        /// It hears both kinds in every frame.
+        pub fn always(layers: &[usize], inputs: usize) -> Reader {
+            let mut reader = Reader::made_up(layers, inputs);
+            reader.kinds.iter_mut().for_each(|k| (k.on, k.off) = (0., 0.));
+            reader
+        }
+    }
+
     #[test]
     fn tags_stand_where_the_sound_was() {
         let text = "That was surprising. Yes.";
@@ -298,6 +389,41 @@ mod tests {
             with_tags("東京は晴れ", &[(0, 0.), (9, 1.)], &[(0.5, "laughs")]),
             "東京は [laughs] 晴れ"
         );
+    }
+
+    #[test]
+    fn a_sound_across_a_cut_is_one() {
+        let mut reader = Reader::made_up(&[1], 7);
+        reader.kinds[0].gap = 2;
+        let sound = |kind: &str, start: f64, end: f64, confidence| Sound {
+            kind: kind.into(),
+            tag: String::new(),
+            start,
+            end,
+            confidence,
+        };
+        let mut all = vec![
+            sound("one", 1., 2., 0.7),
+            sound("one", 31., 32.07, 0.8),
+            sound("two", 31.5, 32., 0.9),
+        ];
+        let next = vec![
+            sound("one", 32., 32.5, 0.95),
+            sound("two", 32.08, 33., 0.6),
+            sound("one", 32.74, 33., 0.6),
+        ];
+        reader.join(&mut all, next);
+        let want = [
+            sound("one", 1., 2., 0.7),
+            // The second kind allows no pause, the first one two frames.
+            sound("one", 31., 32.5, 0.95),
+            sound("two", 31.5, 32., 0.9),
+            sound("two", 32.08, 33., 0.6),
+            sound("one", 32.74, 33., 0.6),
+        ];
+        assert_eq!(all, want);
+        reader.join(&mut all, vec![sound("one", 33.16, 34., 0.5)]);
+        assert_eq!((all.len(), all[4].end, all[4].confidence), (5, 34., 0.6));
     }
 
     #[test]
@@ -319,37 +445,8 @@ mod tests {
     /// A small network with made-up weights against the same sums written out one by one.
     #[test]
     fn the_products_are_the_plain_sums() {
-        let numbers = |n: usize, seed: usize| -> Vec<f32> {
-            (0..n)
-                .map(|i| ((i * 37 + seed * 91) % 101) as f32 / 101. - 0.5)
-                .collect()
-        };
         let (inputs, width, t) = (7, 4, 23);
-        let taps = |taps, dilation, seed| Taps {
-            weight: numbers(taps * width * width, seed),
-            bias: numbers(width, seed + 1),
-            taps,
-            dilation,
-        };
-        let kind = || Kind {
-            name: String::new(),
-            tag: String::new(),
-            on: 0.5,
-            off: 0.3,
-            least: 1,
-            gap: 0,
-        };
-        let reader = Reader {
-            layers: vec![1, 2],
-            inputs,
-            width,
-            first: numbers(2 * inputs * width, 1),
-            first_bias: numbers(width, 2),
-            taps: vec![taps(5, 1, 3), taps(3, 4, 5)],
-            last: numbers(width * 2, 7),
-            last_bias: numbers(2, 8),
-            kinds: vec![kind(), kind()],
-        };
+        let reader = Reader::made_up(&[1, 2], inputs);
         // Two layers, once one after the other and once side by side.
         let layers = [numbers(t * inputs, 9), numbers(t * inputs, 10)];
         let rows = layers[0].chunks_exact(inputs).zip(layers[1].chunks_exact(inputs));

@@ -104,6 +104,11 @@ impl Model {
         reader.inputs() == size.width && reader.layers.iter().all(|l| (1..=size.layers).contains(l))
     }
 
+    /// Whether a live call has the layers it reads in time: those of the lower half.
+    pub fn fits_live(&self, reader: &sounds::Reader) -> bool {
+        self.fits(reader) && reader.layers.iter().all(|&l| l <= self.encoder.lower())
+    }
+
     /// The tokens every text starts with.
     fn prompt(&self, request: &Request) -> Result<Vec<u32>> {
         let mode = if request.clean { "<|clean|>" } else { "<|verbatim|>" };

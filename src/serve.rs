@@ -2,9 +2,14 @@
 //!
 //! Input: frames with a header of three 32-bit numbers, little-endian (call, kind, bytes), and then the bytes. Kind 0 is sound
 //! (16-bit samples, 16 kHz, mono), 1 the end of a turn, 2 the end of a call. Output: one line of JSON per event, `ready` once
-//! the model is loaded, `partial` with the whole text of the turn so far, and `final` exactly once per turn.
+//! the model is loaded, `partial` with the whole text of the turn so far, and `final` exactly once per turn. With a network for
+//! sounds both also have all `sounds` of the turn so far, and a `partial` comes also when only they have changed. Without early
+//! words its text is empty then. `start` and `end` of a sound are seconds since the end of the last turn, or since the start of the
+//! call, and count all sound that came in, quiet too. A turn is cut after 30 to 35 s: a sound across the cut stays one, but one that
+//! is too short on both sides is lost.
 use quill::audio::RATE;
 use quill::live::{Alarms, Call, Ear, Steps};
+use quill::sounds::Sound;
 use quill::{Model, Request, Result, Session};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -28,12 +33,21 @@ struct Line<'a> {
     resumed: Arc<AtomicBool>,
     /// The last early words that were sent.
     shown: String,
+    settled: String,
+    /// The sounds as they were last sent. What is rounded away there is no news.
+    sounds: serde_json::Value,
     /// Alarms up to the end of the last turn.
     alarms: Alarms,
 }
 
 /// `steady` is for tests: do all work that is due after every packet, however fast they come, as if there were always time.
-pub fn serve(model: &Model, session: &mut Session, request: &Request, steps: Steps, steady: bool) -> Result<()> {
+pub fn serve<'a>(
+    model: &'a Model,
+    session: &mut Session<'a>,
+    request: &Request,
+    steps: Steps,
+    steady: bool,
+) -> Result<()> {
     say(&json!({"ready": true}))?;
     let (sender, events) = channel();
     let reader = std::thread::spawn(move || read(&sender, steps));
@@ -79,9 +93,9 @@ fn work(lines: &mut BTreeMap<u32, Line>, last: &mut u32, words: bool, session: &
         line.call.cut(session);
         return Ok(());
     }
-    if let Some(line) = lines.values_mut().find(|l| l.paused) {
+    if let Some((&id, line)) = lines.iter_mut().find(|(_, l)| l.paused) {
         prepare(line, session);
-        return Ok(());
+        return tell(id, line, session.sounds.is_some());
     }
     // For early words the calls take turns.
     let mut due = lines.iter().filter(|(_, l)| l.call.due()).map(|(&id, _)| id);
@@ -97,30 +111,64 @@ fn work(lines: &mut BTreeMap<u32, Line>, last: &mut u32, words: bool, session: &
         line.call.advance(session);
     } else if let Some(early) = line.call.early(session) {
         let text = early.settled.clone() + &early.open;
-        if text != line.shown {
-            say(&json!({"call": id, "turn": line.turn, "kind": "partial", "text": text, "settled": early.settled}))?;
-            line.shown = text;
+        let new = text != line.shown;
+        (line.shown, line.settled) = (text, early.settled);
+        if new {
+            line.sounds = printed(&line.call);
+            return partial(id, line, session.sounds.is_some());
         }
     }
-    Ok(())
+    tell(id, line, session.sounds.is_some())
+}
+
+/// Says so if there are other sounds than before.
+fn tell(id: u32, line: &mut Line, listening: bool) -> Result<()> {
+    if !listening {
+        return Ok(());
+    }
+    let sounds = printed(&line.call);
+    if sounds == line.sounds {
+        return Ok(());
+    }
+    line.sounds = sounds;
+    partial(id, line, listening)
+}
+
+fn partial(id: u32, line: &Line, listening: bool) -> Result<()> {
+    let mut news =
+        json!({"call": id, "turn": line.turn, "kind": "partial", "text": line.shown, "settled": line.settled});
+    if listening {
+        news["sounds"] = line.sounds.clone();
+    }
+    say(&news)
+}
+
+fn printed(call: &Call) -> serde_json::Value {
+    call.sounds().iter().map(Sound::to_json).collect()
 }
 
 fn handle<'a>(
     id: u32,
     event: Event,
     model: &'a Model,
-    session: &mut Session,
+    session: &mut Session<'a>,
     request: &Request,
     steps: Steps,
     lines: &mut BTreeMap<u32, Line<'a>>,
 ) -> Result<()> {
     if let std::collections::btree_map::Entry::Vacant(place) = lines.entry(id) {
+        let mut call = Call::new(model, request, steps)?;
+        if let Some(reader) = session.sounds {
+            call.listen_for(reader)?;
+        }
         place.insert(Line {
-            call: Call::new(model, request, steps)?,
+            call,
             turn: 0,
             paused: false,
             resumed: Arc::default(),
             shown: String::new(),
+            settled: String::new(),
+            sounds: json!([]),
             alarms: Alarms::default(),
         });
     }
@@ -134,13 +182,17 @@ fn handle<'a>(
             let text = line.call.finish(session);
             let alarms = line.call.alarms.since(line.alarms);
             line.alarms = line.call.alarms;
-            say(
-                &json!({"call": id, "turn": line.turn, "kind": "final", "text": text, "alarms": alarms.all(),
-                "unheard": alarms.unheard, "too_much": alarms.too_much, "empty": alarms.empty}),
-            )?;
+            let mut news = json!({"call": id, "turn": line.turn, "kind": "final", "text": text, "alarms": alarms.all(),
+                "unheard": alarms.unheard, "too_much": alarms.too_much, "empty": alarms.empty});
+            if session.sounds.is_some() {
+                news["sounds"] = printed(&line.call);
+            }
+            say(&news)?;
             line.turn += 1;
             line.paused = false;
             line.shown.clear();
+            line.settled.clear();
+            line.sounds = json!([]);
         }
         Event::CallEnd => {
             lines.remove(&id);
