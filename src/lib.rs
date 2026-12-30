@@ -30,6 +30,7 @@ use kernels::{Disk, Format};
 use pack::{ModelFile, Recorder};
 use runaway::Watch;
 use shelf::Shelf;
+use tokenizer::Tokenizer;
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
@@ -161,6 +162,8 @@ const LESS: usize = 2 << 20;
 const USUAL: usize = 128;
 /// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.
 const GUESSES: usize = 7;
+/// Tokens in a long word.
+const WORD: usize = 8;
 
 /// The working memory for one clip at a time. Keep it for the next clip.
 pub struct Session<'a> {
@@ -253,7 +256,7 @@ impl Piece {
 
     /// Goes through the scores after the last certain token and after every guess, up to the first guess that is wrong. Returns
     /// how many tokens that gave.
-    fn check(&mut self, scores: &[f32], vocab: usize, end: u32) -> usize {
+    fn check(&mut self, scores: &[f32], vocab: usize, tokenizer: &Tokenizer, end: u32) -> usize {
         let known = self.tokens.len() - self.guessed;
         let mut right = 0;
         for scores in scores.chunks_exact(vocab) {
@@ -277,7 +280,7 @@ impl Piece {
         let places = self.cache.accept(right, self.frames);
         for (i, place) in places.into_iter().enumerate() {
             if let Some(phrase) = self.watch.see(&self.tokens[..=known + i], place, self.frames) {
-                self.turn_back(phrase, end);
+                self.turn_back(phrase, tokenizer, end);
                 return i + 1;
             }
         }
@@ -289,9 +292,12 @@ impl Piece {
 
     /// Out of a runaway: the phrase stays once, and the text goes on with the next best token after it. If it runs away again, or
     /// if there is no phrase, the sound can not be understood, and the text ends where the first runaway began.
-    fn turn_back(&mut self, phrase: Range<usize>, end: u32) {
+    fn turn_back(&mut self, phrase: Range<usize>, tokenizer: &Tokenizer, end: u32) {
         let lost = self.not.is_some() || phrase.is_empty();
-        let (stay, _) = *self.not.get_or_insert((phrase.end, self.tokens[phrase.start]));
+        let (stay, _) = *self.not.get_or_insert_with(|| {
+            let stay = between_words(&self.tokens, self.watch.first(), phrase, tokenizer);
+            (stay, self.tokens[stay])
+        });
         self.tokens.truncate(stay);
         if lost {
             self.tokens.push(end);
@@ -301,6 +307,22 @@ impl Piece {
         self.cache.turn_back(stay - 1);
         self.watch.clear();
     }
+}
+
+/// How many tokens to keep if `phrase` is the first round of a runaway. Where a round is seen to begin depends on capitals and the
+/// like, so it may be in the middle of a phrase or of a word. The best place is after a comma or a full stop, the next best one
+/// between two words. An empty phrase stands for a text that goes round without repeating itself, and is good up to there. The
+/// tokens before `first` stay in any case.
+fn between_words(tokens: &[u32], first: usize, phrase: Range<usize>, tokenizer: &Tokenizer) -> usize {
+    let after_sign = |&at: &usize| tokenizer.ends_phrase(tokens[at - 1]);
+    let between = |at: &usize| tokenizer.starts_word(tokens[*at]) || after_sign(at);
+    if phrase.is_empty() {
+        let near = phrase.end.saturating_sub(WORD).max(first).max(1)..=phrase.end;
+        return near.rev().find(between).unwrap_or(phrase.end);
+    }
+    let round = || (phrase.start + 1..=phrase.end).rev();
+    let found = round().find(after_sign).or_else(|| round().find(between));
+    found.unwrap_or(phrase.end)
 }
 
 impl<'a> Session<'a> {
@@ -634,7 +656,7 @@ impl<'a> Session<'a> {
             self.workers[0].steps[0] += 1;
             for p in pieces.iter_mut().filter(|p| !p.done) {
                 let scores = logits.split_off_mut(..(1 + p.guessed) * vocab);
-                let written = p.check(scores.expect("rows for each"), vocab, config.end_token);
+                let written = p.check(scores.expect("rows for each"), vocab, &self.model.tokenizer, config.end_token);
                 self.workers[0].steps[1] += written;
             }
         }
@@ -786,6 +808,24 @@ mod tests {
         let longest = 48 - PROMPT.len();
         println!("lengths {lengths:?}");
         assert!(lengths.contains(&longest) && lengths.iter().any(|&n| n > 9 && n < longest));
+    }
+
+    #[test]
+    fn a_runaway_is_cut_between_phrases() {
+        let pieces = ["<s>", "▁Do", "▁not", ",", "▁do", "▁sat", "isf", "y", "好"];
+        let tokenizer = Tokenizer::new(pieces.into_iter(), 1);
+        let cut = |tokens: &[u32], phrase| between_words(tokens, 1, phrase, &tokenizer);
+        // Do not, do not, do not,
+        assert_eq!(cut(&[0, 1, 2, 3, 4, 2, 3, 4, 2, 3], 2..5), 4);
+        // not satisfy satisfy satisfy
+        assert_eq!(cut(&[0, 2, 5, 6, 7, 5, 6, 7, 5, 6, 7], 2..5), 5);
+        // So does a round that is seen to begin inside the word.
+        assert_eq!(cut(&[0, 2, 5, 6, 7, 5, 6, 7, 5, 6, 7], 3..6), 5);
+        // Nothing to go by: the whole round stays.
+        assert_eq!(cut(&[0, 8, 8, 8, 8], 1..2), 2);
+        // No phrase: back to the last word that is whole.
+        assert_eq!(cut(&[0, 1, 5, 6, 7, 6, 6], 4..4), 2);
+        assert_eq!(between_words(&[0, 1, 5, 6, 7, 6, 6], 3, 4..4, &tokenizer), 4);
     }
 
     #[test]

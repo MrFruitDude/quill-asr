@@ -7,10 +7,14 @@ use std::ops::Range;
 
 /// The longest phrase that is looked for, in tokens.
 const PHRASE: usize = 16;
-/// Repeated tokens that nobody can say: so many in a second of sound, and so many on top. In 144 hours of meetings nobody
-/// repeated more than 6.4 words in a second, or anything more than ten times.
-const SPEED: usize = 8;
+/// Repeated tokens that nobody can say: so many in a second of sound, and so many on top. A short phrase has up to seven tokens in
+/// some languages. Played again and again, a third faster than it was spoken, such phrases gave up to 13 tokens a second that were
+/// written down rightly.
+const SPEED: usize = 16;
 const MORE: usize = 10;
+/// More than this is too much however long the recording is, because much of it may be silence. In 144 hours of meetings nobody
+/// said anything more than ten times in a row.
+const MOST: usize = 300;
 /// Encoder frames in two seconds.
 const FRAMES: usize = 25;
 /// So many tokens without a look at new sound. In ordinary texts it is hardly ever more than eight.
@@ -21,6 +25,8 @@ const STILL: usize = 32;
 pub struct Watch {
     /// For every length of a phrase: so many of the last tokens are the same as the ones that long before them.
     same: [usize; PHRASE],
+    /// Where the first token that was watched stands in the text.
+    first: usize,
     /// Tokens so far, and how many there were after the last look at new sound.
     seen: usize,
     heard: usize,
@@ -29,6 +35,11 @@ pub struct Watch {
 }
 
 impl Watch {
+    /// Where the first token that was watched stands in the text.
+    pub fn first(&self) -> usize {
+        self.first
+    }
+
     pub fn clear(&mut self) {
         (self.same, self.seen, self.heard) = ([0; PHRASE], 0, 0);
         self.frames.clear();
@@ -38,6 +49,9 @@ impl Watch {
     /// has run away, returns where the phrase stands for the first time. Some go round without repeating themselves exactly. For
     /// those it is an empty range after the last token with a look at new sound.
     pub fn see(&mut self, tokens: &[u32], place: usize, frames: usize) -> Option<Range<usize>> {
+        if self.seen == 0 {
+            self.first = tokens.len() - 1;
+        }
         self.seen += 1;
         let (word, bit) = (place / 64, 1 << (place % 64));
         if self.frames.len() <= word {
@@ -57,7 +71,8 @@ impl Watch {
         if still < STILL {
             return None;
         }
-        let long = |tokens: usize| tokens >= STILL && tokens.saturating_sub(MORE) * FRAMES > 2 * SPEED * frames;
+        let limit = (MORE + 2 * SPEED * frames / FRAMES).clamp(STILL - 1, MOST);
+        let long = |tokens: usize| tokens > limit;
         // Without new sound a phrase needs one round to be known as one. By then the tokens may already be too many.
         let phrase = |&same: &usize| long(same) || long(still) && 2 * same >= still;
         match self.same.iter().position(phrase) {
@@ -85,8 +100,10 @@ mod tests {
         // Five seconds. Three words, then "a b" three times with the sound, and on and on without it.
         let text: Vec<u32> = [1, 2, 3].into_iter().chain([7, 8].repeat(200)).collect();
         let places: Vec<usize> = (0..text.len()).map(|i| if i < 8 { 5 * i } else { 0 }).collect();
-        // More than 10 + 8 * 4.96 repeated tokens, after the first "a b".
-        assert_eq!(watch(&text, &places, 62), Some((3 + 2 + 50, 3..5)));
+        // More than 10 + 16 * 4.96 repeated tokens, after the first "a b".
+        assert_eq!(watch(&text, &places, 62), Some((3 + 2 + 90, 3..5)));
+        // In half a minute the fixed limit counts.
+        assert_eq!(watch(&text, &places, 400), Some((3 + 2 + 301, 3..5)));
     }
 
     #[test]
@@ -99,12 +116,12 @@ mod tests {
 
     #[test]
     fn what_people_say_is_left_alone() {
-        // Nine a second for four seconds, but always with new sound.
-        let text = vec![9; 60];
-        let moving: Vec<usize> = (0..60).map(|i| i.min(49)).collect();
-        assert_eq!(watch(&text, &moving, 50), None);
-        // No new sound, but not more than could be said in half a minute.
-        assert_eq!(watch(&[9; 240], &[0; 240], 375), None);
+        // 25 a second for four seconds, but always with new sound.
+        let moving: Vec<usize> = (0..100).map(|i| i.min(49)).collect();
+        assert_eq!(watch(&[9; 80], &moving, 50), None);
+        // No new sound, but not more than can be said.
+        assert_eq!(watch(&[9; 170], &[0; 170], 125), None);
+        assert_eq!(watch(&[9; 301], &[0; 301], 437), None);
     }
 
     #[test]
@@ -112,8 +129,8 @@ mod tests {
         // Two seconds, and new sound only for the first four tokens.
         let text: Vec<u32> = (0..400).map(|i| i * i % 397).collect();
         let places: Vec<usize> = (0..400).map(|i| i.min(3)).collect();
-        assert_eq!(watch(&text, &places, 25), Some((4 + 32, 4..4)));
+        assert_eq!(watch(&text, &places, 25), Some((4 + 43, 4..4)));
         // In half a minute it could be speech.
-        assert_eq!(watch(&text[..240], &places[..240], 375), None);
+        assert_eq!(watch(&text[..300], &places[..300], 375), None);
     }
 }
