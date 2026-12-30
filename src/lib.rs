@@ -28,7 +28,7 @@ use encoder::{Input, Past};
 use guess::Guesses;
 use kernels::{Disk, Format};
 use pack::{ModelFile, Recorder};
-use runaway::Watch;
+use runaway::{Runaway, Watch};
 use shelf::Shelf;
 use std::fs::File;
 use std::ops::Range;
@@ -162,8 +162,9 @@ const LESS: usize = 2 << 20;
 const USUAL: usize = 128;
 /// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.
 const GUESSES: usize = 7;
-/// Tokens in a long word.
+/// Tokens in a long word, and in a long phrase.
 const WORD: usize = 8;
+const ROUND: usize = 16;
 
 /// The working memory for one clip at a time. Keep it for the next clip.
 pub struct Session<'a> {
@@ -279,8 +280,8 @@ impl Piece {
         }
         let places = self.cache.accept(right, self.frames);
         for (i, place) in places.into_iter().enumerate() {
-            if let Some(phrase) = self.watch.see(&self.tokens[..=known + i], place, self.frames) {
-                self.turn_back(phrase, tokenizer, end);
+            if let Some(runaway) = self.watch.see(&self.tokens[..=known + i], place, self.frames) {
+                self.turn_back(runaway, tokenizer, end);
                 return i + 1;
             }
         }
@@ -290,12 +291,12 @@ impl Piece {
         right + 1
     }
 
-    /// Out of a runaway: the phrase stays once, and the text goes on with the next best token after it. If it runs away again, or
-    /// if there is no phrase, the sound can not be understood, and the text ends where the first runaway began.
-    fn turn_back(&mut self, phrase: Range<usize>, tokenizer: &Tokenizer, end: u32) {
-        let lost = self.not.is_some() || phrase.is_empty();
+    /// Out of a runaway: one round stays, and the text goes on with the next best token after it. If it runs away again, or if there
+    /// are no rounds, the sound can not be understood, and the text ends where the first runaway began.
+    fn turn_back(&mut self, runaway: Runaway, tokenizer: &Tokenizer, end: u32) {
+        let lost = self.not.is_some() || matches!(runaway, Runaway::Lost(_));
         let (stay, _) = *self.not.get_or_insert_with(|| {
-            let stay = between_words(&self.tokens, self.watch.first(), phrase, tokenizer);
+            let stay = between_words(&self.tokens, self.watch.first(), runaway, tokenizer);
             (stay, self.tokens[stay])
         });
         self.tokens.truncate(stay);
@@ -309,20 +310,23 @@ impl Piece {
     }
 }
 
-/// How many tokens to keep if `phrase` is the first round of a runaway. Where a round is seen to begin depends on capitals and the
-/// like, so it may be in the middle of a phrase or of a word. The best place is after a comma or a full stop, the next best one
-/// between two words. An empty phrase stands for a text that goes round without repeating itself, and is good up to there. The
+/// How many tokens stay after a runaway, so that the text ends neither in the middle of a word nor, if possible, of a phrase. The
 /// tokens before `first` stay in any case.
-fn between_words(tokens: &[u32], first: usize, phrase: Range<usize>, tokenizer: &Tokenizer) -> usize {
+fn between_words(tokens: &[u32], first: usize, runaway: Runaway, tokenizer: &Tokenizer) -> usize {
     let after_sign = |&at: &usize| tokenizer.ends_phrase(tokens[at - 1]);
     let between = |at: &usize| tokenizer.starts_word(tokens[*at]) || after_sign(at);
-    if phrase.is_empty() {
-        let near = phrase.end.saturating_sub(WORD).max(first).max(1)..=phrase.end;
-        return near.rev().find(between).unwrap_or(phrase.end);
+    match runaway {
+        // The last new token often is the first word of the second round, only without its capital. So a comma right before it counts.
+        Runaway::Round(at) => {
+            let end = (at + ROUND).min(tokens.len());
+            let sign = ((at - 1).max(first + 1)..end).find(after_sign);
+            sign.or_else(|| (at..end).find(between)).unwrap_or(at)
+        }
+        Runaway::Lost(at) => {
+            let near = at.saturating_sub(WORD).max(first).max(1)..=at;
+            near.rev().find(between).unwrap_or(at)
+        }
     }
-    let round = || (phrase.start + 1..=phrase.end).rev();
-    let found = round().find(after_sign).or_else(|| round().find(between));
-    found.unwrap_or(phrase.end)
 }
 
 impl<'a> Session<'a> {
@@ -819,18 +823,21 @@ mod tests {
     fn a_runaway_is_cut_between_phrases() {
         let pieces = ["<s>", "▁Do", "▁not", ",", "▁do", "▁sat", "isf", "y", "好"];
         let tokenizer = Tokenizer::new(pieces.into_iter(), 1);
-        let cut = |tokens: &[u32], phrase| between_words(tokens, 1, phrase, &tokenizer);
-        // Do not, do not, do not,
-        assert_eq!(cut(&[0, 1, 2, 3, 4, 2, 3, 4, 2, 3], 2..5), 4);
+        let cut = |tokens: &[u32], runaway| between_words(tokens, 1, runaway, &tokenizer);
+        // Do not, do not, do not: the last new token is "do".
+        assert_eq!(cut(&[0, 1, 2, 3, 4, 2, 3, 4, 2, 3], Runaway::Round(5)), 4);
+        // not, do satisfy, do satisfy,
+        assert_eq!(cut(&[0, 2, 3, 4, 5, 6, 7, 3, 4, 5, 6, 7, 3], Runaway::Round(7)), 8);
         // not satisfy satisfy satisfy
-        assert_eq!(cut(&[0, 2, 5, 6, 7, 5, 6, 7, 5, 6, 7], 2..5), 5);
-        // So does a round that is seen to begin inside the word.
-        assert_eq!(cut(&[0, 2, 5, 6, 7, 5, 6, 7, 5, 6, 7], 3..6), 5);
-        // Nothing to go by: the whole round stays.
-        assert_eq!(cut(&[0, 8, 8, 8, 8], 1..2), 2);
-        // No phrase: back to the last word that is whole.
-        assert_eq!(cut(&[0, 1, 5, 6, 7, 6, 6], 4..4), 2);
-        assert_eq!(between_words(&[0, 1, 5, 6, 7, 6, 6], 3, 4..4, &tokenizer), 4);
+        assert_eq!(cut(&[0, 2, 5, 6, 7, 5, 6, 7, 5, 6, 7], Runaway::Round(5)), 5);
+        // Nothing to go by: one round stays.
+        assert_eq!(cut(&[0, 8, 8, 8, 8], Runaway::Round(2)), 2);
+        // No rounds: back to the last word that is whole, but not behind what was there before.
+        assert_eq!(cut(&[0, 1, 5, 6, 7, 6, 6], Runaway::Lost(4)), 2);
+        assert_eq!(
+            between_words(&[0, 1, 5, 6, 7, 6, 6], 3, Runaway::Lost(4), &tokenizer),
+            4
+        );
     }
 
     #[test]

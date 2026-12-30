@@ -3,13 +3,10 @@
 //! On rare sounds the model writes one word or phrase again and again until the text may not get any longer. People repeat
 //! themselves too, so a repeat alone means nothing. It is a runaway only if nobody could have said that much in the whole
 //! recording, and if the decoder has long stopped looking at sound that it had not looked at before.
-use std::ops::Range;
 
-/// The longest phrase that is looked for, in tokens.
-const PHRASE: usize = 16;
-/// Repeated tokens that nobody can say: so many in a second of sound, and so many on top. A short phrase has up to seven tokens in
-/// some languages. Played again and again, a third faster than it was spoken, such phrases gave up to 13 tokens a second that were
-/// written down rightly.
+/// Tokens in which nothing new comes, and that nobody can say: so many in a second of sound, and so many on top. A short phrase
+/// has up to seven tokens in some languages. Played again and again, a third faster than it was spoken, such phrases gave up to
+/// 13 tokens a second that were written down rightly.
 const SPEED: usize = 16;
 const MORE: usize = 10;
 /// More than this is too much however long the recording is, because much of it may be silence. In 144 hours of meetings nobody
@@ -25,16 +22,24 @@ const STILL: usize = 32;
 /// Follows one text while it is written.
 #[derive(Default)]
 pub struct Watch {
-    /// For every length of a phrase: so many of the last tokens are the same as the ones that long before them.
-    same: [usize; PHRASE],
     /// Where the first token that was watched stands in the text.
     first: usize,
-    /// Tokens so far, and how many there were after the last look at new sound.
+    /// Tokens so far, how many there were after the last look at new sound, and after the last token that was not there before.
     seen: usize,
     heard: usize,
+    new: usize,
     /// The frames that were looked at, one bit for each.
     frames: Vec<u64>,
     again: bool,
+}
+
+/// What a text did that has run away.
+#[derive(Debug, PartialEq)]
+pub enum Runaway {
+    /// It goes round. From this token on nothing new came, so before it stands about one round.
+    Round(usize),
+    /// It goes on and on with new words, but from this token on without new sound.
+    Lost(usize),
 }
 
 impl Watch {
@@ -45,16 +50,15 @@ impl Watch {
 
     /// For a new text, or for the same one `again` after a runaway.
     pub fn clear(&mut self, again: bool) {
-        (self.same, self.seen, self.heard, self.again) = ([0; PHRASE], 0, 0, again);
+        (self.seen, self.heard, self.new, self.again) = (0, 0, 0, again);
         self.frames.clear();
     }
 
-    /// Takes the last one of `tokens`, which was written while the decoder looked most at frame `place` of `frames`. If the text
-    /// has run away, returns where the phrase stands for the first time. Some go round without repeating themselves exactly. For
-    /// those it is an empty range after the last token with a look at new sound.
-    pub fn see(&mut self, tokens: &[u32], place: usize, frames: usize) -> Option<Range<usize>> {
+    /// Takes the last one of `tokens`, which was written while the decoder looked most at frame `place` of `frames`.
+    pub fn see(&mut self, tokens: &[u32], place: usize, frames: usize) -> Option<Runaway> {
+        let n = tokens.len();
         if self.seen == 0 {
-            self.first = tokens.len() - 1;
+            self.first = n - 1;
         }
         self.seen += 1;
         let (word, bit) = (place / 64, 1 << (place % 64));
@@ -65,27 +69,20 @@ impl Watch {
             self.frames[word] |= bit;
             self.heard = self.seen;
         }
-        let n = tokens.len();
-        for (phrase, same) in (1..).zip(&mut self.same) {
-            // Only what was written while watching.
-            let again = self.seen > phrase && tokens[n - 1] == tokens[n - 1 - phrase];
-            *same = if again { *same + 1 } else { 0 };
+        if !tokens[self.first..n - 1].contains(&tokens[n - 1]) {
+            self.new = self.seen;
         }
-        let still = self.seen - self.heard;
+        let (still, old) = (self.seen - self.heard, self.seen - self.new);
         if still < STILL {
             return None;
         }
         let most = if self.again { AGAIN } else { MOST };
         let limit = (MORE + 2 * SPEED * frames / FRAMES).clamp(STILL - 1, most);
-        let long = |tokens: usize| tokens > limit;
-        // Without new sound a phrase needs one round to be known as one. By then the tokens may already be too many.
-        let phrase = |&same: &usize| long(same) || long(still) && 2 * same >= still;
-        match self.same.iter().position(phrase) {
-            Some(i) => {
-                let start = n - self.same[i] - (i + 1);
-                Some(start..start + i + 1)
-            }
-            None => long(still).then_some(n - still..n - still),
+        // The first round is new. Without new sound from its start the tokens may already be too many before all of them are old.
+        if old > limit || still > limit && 2 * old >= still {
+            Some(Runaway::Round(n - old))
+        } else {
+            (still > limit).then_some(Runaway::Lost(n - still))
         }
     }
 }
@@ -95,7 +92,7 @@ mod tests {
     use super::*;
 
     /// Feeds a text and the frames looked at. Returns after which token it has run away.
-    fn watch(text: &[u32], places: &[usize], frames: usize) -> Option<(usize, Range<usize>)> {
+    fn watch(text: &[u32], places: &[usize], frames: usize) -> Option<(usize, Runaway)> {
         let mut watch = Watch::default();
         (0..text.len()).find_map(|i| Some((i + 1, watch.see(&text[..=i], places[i], frames)?)))
     }
@@ -105,10 +102,19 @@ mod tests {
         // Five seconds. Three words, then "a b" three times with the sound, and on and on without it.
         let text: Vec<u32> = [1, 2, 3].into_iter().chain([7, 8].repeat(200)).collect();
         let places: Vec<usize> = (0..text.len()).map(|i| if i < 8 { 5 * i } else { 0 }).collect();
-        // More than 10 + 16 * 4.96 repeated tokens, after the first "a b".
-        assert_eq!(watch(&text, &places, 62), Some((3 + 2 + 90, 3..5)));
+        // More than 10 + 16 * 4.96 old tokens, after the first "a b".
+        assert_eq!(watch(&text, &places, 62), Some((5 + 90, Runaway::Round(5))));
         // In half a minute the fixed limit counts.
-        assert_eq!(watch(&text, &places, 400), Some((3 + 2 + 301, 3..5)));
+        assert_eq!(watch(&text, &places, 400), Some((5 + 301, Runaway::Round(5))));
+    }
+
+    #[test]
+    fn a_phrase_that_falls_apart_is_one_runaway() {
+        // "a b c" 20 times, then "b c" 20 times, then only "c". Two seconds, then eight.
+        let text = [[1, 2, 3].repeat(20), [2, 3].repeat(20), vec![3; 100]].concat();
+        let places: Vec<usize> = (0..200).map(|i| i.min(2)).collect();
+        assert_eq!(watch(&text, &places, 25), Some((3 + 43, Runaway::Round(3))));
+        assert_eq!(watch(&text, &places, 100), Some((3 + 139, Runaway::Round(3))));
     }
 
     #[test]
@@ -122,29 +128,29 @@ mod tests {
     }
 
     #[test]
-    fn a_long_phrase_at_one_place_is_still_a_phrase() {
+    fn a_long_phrase_at_one_place_still_goes_round() {
         // One second, sixteen different tokens again and again, and only the first one with new sound.
         let text = (0..16).collect::<Vec<u32>>().repeat(20);
-        assert_eq!(watch(&text, &[0; 320], 12), Some((1 + 32, 0..16)));
-        assert_eq!(watch(&[7; 320], &[0; 320], 12), Some((1 + 32, 0..1)));
+        assert_eq!(watch(&text, &[0; 320], 12), Some((1 + 32, Runaway::Round(16))));
+        assert_eq!(watch(&[7; 320], &[0; 320], 12), Some((1 + 32, Runaway::Round(1))));
     }
 
     #[test]
     fn what_people_say_is_left_alone() {
-        // 25 a second for four seconds, but always with new sound.
+        // 20 a second for four seconds, but always with new sound.
         let moving: Vec<usize> = (0..100).map(|i| i.min(49)).collect();
         assert_eq!(watch(&[9; 80], &moving, 50), None);
         // No new sound, but not more than can be said.
-        assert_eq!(watch(&[9; 170], &[0; 170], 125), None);
+        assert_eq!(watch(&[9; 171], &[0; 171], 125), None);
         assert_eq!(watch(&[9; 301], &[0; 301], 437), None);
     }
 
     #[test]
-    fn going_round_without_an_exact_repeat_is_found_too() {
+    fn new_words_without_new_sound_are_found_too() {
         // Two seconds, and new sound only for the first four tokens.
-        let text: Vec<u32> = (0..400).map(|i| i * i % 397).collect();
+        let text: Vec<u32> = (0..400).collect();
         let places: Vec<usize> = (0..400).map(|i| i.min(3)).collect();
-        assert_eq!(watch(&text, &places, 25), Some((4 + 43, 4..4)));
+        assert_eq!(watch(&text, &places, 25), Some((4 + 43, Runaway::Lost(4))));
         // In half a minute it could be speech.
         assert_eq!(watch(&text[..300], &places[..300], 375), None);
     }
