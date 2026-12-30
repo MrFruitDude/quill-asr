@@ -28,6 +28,7 @@ use guess::Guesses;
 use kernels::{Disk, Format};
 use pack::{ModelFile, Recorder};
 use shelf::Shelf;
+use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -44,7 +45,7 @@ pub struct Model {
     decoder: decoder::Decoder,
     tokenizer: tokenizer::Tokenizer,
     /// The file, if its weights are used in place.
-    disk: Option<Arc<Disk>>,
+    file: Option<File>,
 }
 
 impl Model {
@@ -54,7 +55,7 @@ impl Model {
         if ModelFile::is_one(path) {
             let file = ModelFile::open(path)?;
             let mut model = Model::load(&file)?;
-            model.disk = file.disk();
+            model.file = file.into_file();
             Ok(model)
         } else {
             Model::load(&Checkpoint::open(path, format)?)
@@ -85,7 +86,7 @@ impl Model {
             encoder: encoder::Encoder::load(source)?,
             decoder: decoder::Decoder::load(source)?,
             tokenizer: source.tokenizer()?,
-            disk: None,
+            file: None,
             config,
         })
     }
@@ -276,14 +277,18 @@ impl<'a> Session<'a> {
     /// About 32 MiB is the least for the Nano model: two layers of the encoder are always in memory, later the attention matrices of the
     /// decoder. With less it takes what it needs.
     pub fn limit_memory(&mut self, bytes: usize) -> Result<()> {
-        let disk = self.model.disk.clone();
-        let disk = disk.ok_or("a limit for the memory needs a file made with --pack")?;
+        let file = self.model.file.as_ref();
+        let file = file.ok_or("a limit for the memory needs a file made with --pack")?;
+        self.read_from(Disk::new(file)?, bytes);
+        Ok(())
+    }
+
+    fn read_from(&mut self, disk: Disk, bytes: usize) {
         self.limit = Some(Limit {
             bytes,
-            shelf: Shelf::new(disk),
+            shelf: Shelf::new(Arc::new(disk)),
             used: None,
         });
-        Ok(())
     }
 
     /// How many pieces of a long recording can be written at the same time, with the whole decoder in memory if possible.
@@ -605,12 +610,10 @@ mod tests {
             let recorder = Recorder::new(&source, &path).unwrap();
             Model::load(&recorder).unwrap();
             recorder.finish().unwrap();
-            let mut model = Model::open(&path, format).unwrap();
+            let model = Model::open(&path, format).unwrap();
             std::fs::remove_file(&path).unwrap();
             let decoder = model.decoder.weights();
             for in_place in [true, false] {
-                let disk = model.disk.as_mut().and_then(Arc::get_mut);
-                disk.expect("nobody else has it").in_place = in_place;
                 for threads in [1, 3] {
                     let mut plain = Session::new(&model, threads);
                     let mut small = Session::new(&model, threads);
@@ -618,7 +621,9 @@ mod tests {
                     let some = (0..8).map(|i| OWN + i * decoder / 4);
                     let limits = some.chain([0, usize::MAX]);
                     for limit in limits {
-                        small.limit_memory(limit).unwrap();
+                        let mut disk = Disk::new(model.file.as_ref().unwrap()).unwrap();
+                        disk.in_place = in_place;
+                        small.read_from(disk, limit);
                         for clip in 0..3 {
                             let count = 100 + 90 * clip;
                             let mels = Random::numbers(&format!("mel {clip}"), count * 16);
@@ -643,10 +648,6 @@ mod tests {
                             }
                         }
                     }
-                }
-                // The thread that reads ends with its session, and holds the file until then.
-                while model.disk.as_ref().is_some_and(|d| Arc::strong_count(d) > 1) {
-                    std::thread::yield_now();
                 }
             }
         }

@@ -149,7 +149,12 @@ impl Disk {
         }
         match self.fill(part.place(), &mut buffer) {
             Ok(start) => (Bytes::from_pages(buffer, start..start + part.len()), None),
-            Err(_) => (part.clone(), Some(buffer)),
+            Err(e) => {
+                // Said once: the map may still have the answer, but if the disk is broken the system ends the program without a word.
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| eprintln!("{e}. Using the mapped file, which can take more memory"));
+                (part.clone(), Some(buffer))
+            }
         }
     }
 }

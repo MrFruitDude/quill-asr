@@ -93,7 +93,14 @@ fn options() -> Result<Options> {
                 }
             }
             "--share" => o.share = Some(value()?.parse()?),
-            "--memory" => o.memory = Some(value()?.parse()?),
+            "--memory" => {
+                let bytes = value()?.parse::<usize>()?.checked_mul(1 << 20);
+                o.memory = Some(
+                    bytes
+                        .filter(|&b| b >= 32 << 20)
+                        .ok_or("--memory: at least 32, in MiB")?,
+                );
+            }
             "--json" => o.json = true,
             "--live" => o.live = true,
             "--wait" => o.wait = true,
@@ -169,7 +176,7 @@ fn run() -> Result<()> {
     }
     session.share = o.share;
     if let Some(memory) = o.memory {
-        session.limit_memory(memory << 20)?;
+        session.limit_memory(memory)?;
     }
     session.guesses = o.guesses.unwrap_or(session.guesses);
     if o.live && o.clips.is_empty() {
