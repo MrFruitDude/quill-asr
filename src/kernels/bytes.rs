@@ -57,8 +57,32 @@ fn pages_as_bytes_mut(pages: &mut [Page]) -> &mut [u8] {
 /// never enter the system's cache, where they would count as memory of this process and push out what is still needed.
 pub struct Disk {
     file: File,
-    /// Take what is in memory already from there. Only a test wants something else.
+    /// Take what is in memory already from there, see [`may_ask`]. A test can want something else.
     pub in_place: bool,
+}
+
+/// Whether the system tells this process which parts of the file are in memory. To protect others it says "all of them" about a file
+/// that the process neither owns nor may write, such as one that was installed by root. Believing that would bring the whole file
+/// into this process's memory. A file of our own that is write-protected counts as unknown too, which only costs reading it.
+fn may_ask(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn faccessat(folder: i32, path: *const std::ffi::c_char, mode: i32, flags: i32) -> i32;
+        }
+        const AT_FDCWD: i32 = -100;
+        const W_OK: i32 = 2;
+        const AT_EACCESS: i32 = 0x200;
+        let path = std::ffi::CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        // SAFETY: the function's signature in unistd.h, and a path that ends with a zero and lives during the call.
+        path.is_ok_and(|path| unsafe { faccessat(AT_FDCWD, path.as_ptr(), W_OK, AT_EACCESS) } == 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        false
+    }
 }
 
 impl Disk {
@@ -74,13 +98,13 @@ impl Disk {
             if let Ok(direct) = direct {
                 return Ok(Disk {
                     file: direct,
-                    in_place: true,
+                    in_place: may_ask(file),
                 });
             }
         }
         Ok(Disk {
             file: file.try_clone()?,
-            in_place: true,
+            in_place: may_ask(file),
         })
     }
 
@@ -180,7 +204,7 @@ impl Bytes {
     }
 
     /// Whether all of them are in memory right now, so that using them in place reads nothing from the disk. False if the
-    /// system does not say.
+    /// system does not say, but see [`may_ask`].
     pub fn cached(&self) -> bool {
         match &self.owner {
             Owner::Memory(_) => true,

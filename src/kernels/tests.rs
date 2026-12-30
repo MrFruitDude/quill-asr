@@ -521,6 +521,30 @@ fn parts_of_a_file_come_as_they_are() {
     assert!(disk.fill(70_000..70_002, &mut buffer).is_err(), "behind the end");
 }
 
+/// The system calls every page of a file cached that we may not write. Such a file has to be read, not used in place.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_protected_file_is_not_believed_to_be_in_memory() {
+    let path = std::env::temp_dir().join(format!("quill-test-{}-protected", std::process::id()));
+    std::fs::write(&path, [7; 10_000]).unwrap();
+    let open = || {
+        let file = std::fs::File::open(&path).unwrap();
+        (Bytes::map(&file).unwrap(), Disk::new(&file).unwrap())
+    };
+    let (map, disk) = open();
+    assert!(disk.in_place && disk.bring(&map, Vec::new()).1.is_some());
+    let mut rights = std::fs::metadata(&path).unwrap().permissions();
+    rights.set_readonly(true);
+    std::fs::set_permissions(&path, rights).unwrap();
+    let (map, disk) = open();
+    // Root may write everything.
+    if std::fs::File::options().write(true).open(&path).is_err() {
+        let (copy, left) = disk.bring(&map, Vec::new());
+        assert!(!disk.in_place && left.is_none() && copy.as_slice() == [7; 10_000]);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn gemm_matches_scalar_bit_for_bit() {
     let mut rng = Rng(7);
