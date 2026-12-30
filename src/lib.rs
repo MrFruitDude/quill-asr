@@ -241,7 +241,7 @@ impl Piece {
         let piece = &mut pieces[i];
         (piece.seen, piece.done, piece.limit) = (0, true, model.config.max_tokens);
         (piece.guesses, piece.guessed, piece.not) = (Guesses::default(), 0, None);
-        piece.watch.clear();
+        piece.watch.clear(false);
         piece.cache.clear();
         piece
     }
@@ -305,7 +305,7 @@ impl Piece {
         // The last token that stays is read again, for what may follow it.
         (self.seen, self.guessed, self.guesses, self.done) = (stay - 1, 0, Guesses::default(), lost);
         self.cache.turn_back(stay - 1);
-        self.watch.clear();
+        self.watch.clear(true);
     }
 }
 

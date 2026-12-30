@@ -15,6 +15,8 @@ const MORE: usize = 10;
 /// More than this is too much however long the recording is, because much of it may be silence. In 144 hours of meetings nobody
 /// said anything more than ten times in a row.
 const MOST: usize = 300;
+/// The same after a first runaway in the same piece. Otherwise the text could be full before the second one is noticed.
+const AGAIN: usize = 100;
 /// Encoder frames in two seconds.
 const FRAMES: usize = 25;
 /// So many tokens without a look at new sound. In ordinary texts it is hardly ever more than eight.
@@ -32,6 +34,7 @@ pub struct Watch {
     heard: usize,
     /// The frames that were looked at, one bit for each.
     frames: Vec<u64>,
+    again: bool,
 }
 
 impl Watch {
@@ -40,8 +43,9 @@ impl Watch {
         self.first
     }
 
-    pub fn clear(&mut self) {
-        (self.same, self.seen, self.heard) = ([0; PHRASE], 0, 0);
+    /// For a new text, or for the same one `again` after a runaway.
+    pub fn clear(&mut self, again: bool) {
+        (self.same, self.seen, self.heard, self.again) = ([0; PHRASE], 0, 0, again);
         self.frames.clear();
     }
 
@@ -71,7 +75,8 @@ impl Watch {
         if still < STILL {
             return None;
         }
-        let limit = (MORE + 2 * SPEED * frames / FRAMES).clamp(STILL - 1, MOST);
+        let most = if self.again { AGAIN } else { MOST };
+        let limit = (MORE + 2 * SPEED * frames / FRAMES).clamp(STILL - 1, most);
         let long = |tokens: usize| tokens > limit;
         // Without new sound a phrase needs one round to be known as one. By then the tokens may already be too many.
         let phrase = |&same: &usize| long(same) || long(still) && 2 * same >= still;
@@ -104,6 +109,16 @@ mod tests {
         assert_eq!(watch(&text, &places, 62), Some((3 + 2 + 90, 3..5)));
         // In half a minute the fixed limit counts.
         assert_eq!(watch(&text, &places, 400), Some((3 + 2 + 301, 3..5)));
+    }
+
+    #[test]
+    fn the_second_runaway_is_noticed_sooner() {
+        let mut watch = Watch::default();
+        for (again, most) in [(false, 300), (true, 100), (false, 300)] {
+            watch.clear(again);
+            let at = (1..400).find(|&n| watch.see(&[9; 400][..n], 0, 437).is_some());
+            assert_eq!(at, Some(1 + most + 1));
+        }
     }
 
     #[test]
