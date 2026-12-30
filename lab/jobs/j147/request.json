@@ -1,0 +1,25 @@
+{
+ "arch": [
+  "x86"
+ ],
+ "steps": [
+  "tokens",
+  "speed"
+ ],
+ "copies": 5,
+ "versions": [
+  {
+   "name": "base",
+   "env": {
+    "QUILL_KERNELS": "avx-vnni"
+   }
+  },
+  {
+   "name": "v1",
+   "env": {
+    "QUILL_KERNELS": "avx-vnni"
+   },
+   "patch": "p1.patch"
+  }
+ ]
+}

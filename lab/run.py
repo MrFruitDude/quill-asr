@@ -458,7 +458,7 @@ for number, v in enumerate(versions):
 ready.sort(key=lambda v: v["name"] != base_name)
 if not request.get("build", True):
     pass
-elif unable and len(unable) == len(versions) - 1:
+elif base_name in unable or (unable and len(unable) == len(versions) - 1):
     say("this CPU can run none of the versions asked for: nothing to compare, stopping here")
 elif not ready or ready[0]["name"] != base_name:
     fail(2, "the base is not there, nothing to compare with")
