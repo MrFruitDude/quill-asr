@@ -130,6 +130,8 @@ Run `quill --help` for all of them.
 - **The packed file** is mapped into memory and used in place. Nothing is converted at the start. [FORMAT.md](FORMAT.md) describes it.
 - **Live calls.** The model was trained on whole recordings. The lower half of its encoder runs while somebody speaks, in steps of about two seconds. When the speaker pauses, the upper half and the decoder run over the whole turn and write the final text. No training was needed. Every text is close to the one before it, so the decoder checks several tokens of that one in a single step. The words are exactly those it would write one by one.
 
+- **Runaway repeats.** Rarely, the model stops listening and writes the same words until its limit. The decoder's attention shows that: it stays at sound it has already heard. When that goes on for longer than anybody could speak, Quill keeps the phrase once and goes on behind it. Real repeats stay as they are. On 3,068 test clips nothing changes.
+
 ## Tests
 
 ```sh
