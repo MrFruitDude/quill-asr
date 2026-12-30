@@ -115,9 +115,11 @@ fn matmul_matches_scalar_bit_for_bit() {
                     7 => (17, 4096),
                     8 => (56, 1280),
                     9 => (32, 3840),
+                    // More inputs than any backend takes at once.
+                    10 => (33, 5000),
                     _ => (1 + rng.below(80), 1 + rng.below(700)),
                 };
-                let n = if case < 10 { 9 } else { rng.below(45) };
+                let n = if case < 11 { 9 } else { rng.below(45) };
                 let w = rng.normals(rows * cols, 0.02);
                 let q = Packed::from_f32_with(b, &w, rows, cols, format);
                 let r = Packed::from_f32_with(&scalar::BACKEND, &w, rows, cols, format);

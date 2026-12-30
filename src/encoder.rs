@@ -19,9 +19,9 @@ use crate::worker::{Part, Worker, blocks, room, share};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Frames that go through the matrices together. On x86-64, 4-bit weights are unpacked once per block, so 64 frames cost 2 to 3%
-/// less than 32 for the whole program, also with a second-level cache of 256 KB. On ARM it makes no difference.
-const BLOCK: usize = if cfg!(target_arch = "x86_64") { 64 } else { 32 };
+/// Frames that go through the matrices together. The weights are read once per block, so 64 frames cost less than 32 for the whole
+/// program: on x86-64 with AVX2 2 to 3%, on ARM servers 1 to 2% and with the larger model 2 to 5%. On an Apple M1 it is the same.
+const BLOCK: usize = 64;
 
 pub struct Encoder {
     pub size: Stack,
