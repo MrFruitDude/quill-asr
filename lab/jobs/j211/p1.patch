@@ -1,0 +1,343 @@
+diff --git a/README.md b/README.md
+index 3b1f009..6d5a6ab 100644
+--- a/README.md
++++ b/README.md
+@@ -43,6 +43,26 @@ A weights file is packed for one kind of instructions. If it was packed for anot
+ 
+ So 4 bits cost little in all, and probably a little more in meetings. The current version was not run on these clips. It wrote the same words as the tested ones on all other recordings we compared.
+ 
++**Scorecard.** The original model and four open programs that run it on a CPU, all measured by us at the end of December 2026 with one thread. Quill uses 4-bit weights, the other four 8-bit ones, the original full precision in Python. Word error is over both tests above, speed is times real time, bold is the best program of a row (the original is the yardstick). An empty cell means that it was not measured or does not run there.
++
++| | Quill | ct2n | CrispASR | transcribe.cpp | sherpa-onnx | Original |
++|---|---:|---:|---:|---:|---:|---:|
++| Word error, all 2,572 clips, % | 5.98 | 5.93 | 5.94 | **5.92** | | 5.94 |
++| Meetings | 8.16 | 7.95 | 7.99 | **7.93** | | 7.98 |
++| Company calls | **8.11** | 8.25 | 8.26 | 8.24 | | 8.27 |
++| Read speech and talks | 2.83 | 2.81 | **2.79** | 2.81 | | 2.81 |
++| French and Spanish | 4.72 | 4.67 | **4.61** | 4.63 | | 4.63 |
++| Speed on the i5-8400, 1 s | **14.4** | | 4.9 | 3.2 | 3.9 | 2.4 |
++| 25 s | **19.5** | | 7.0 | 4.7 | 6.4 | 5.7 |
++| 5 minutes | **21.2** | | 7.6 | 4.6 | 2.5 | 5.8 |
++| Speed on the M1, 1 s | **23.1** | 18.7 | 12.4 | 8.0 | | |
++| 25 s | **27.1** | 24.1 | 14.7 | 9.2 | | |
++| 5 minutes | **27.3** | 24.0 | 15.0 | 9.1 | | |
++| Peak memory on the i5-8400, 25 s, MB | **249** | | 756 | 694 | 1,559 | 3,347 |
++| On the M1 | **244** | 1,734 | 939 | 725 | | |
++
++In accuracy all five are about level: the differences over all clips are within chance. The other programs do things that Quill does not, such as more models and systems.
++
+ **Live calls.** On the same clips with a short pause around each one, the final texts have 6.56% word error, the original 6.46% on the same sound (+0.10, -0.05 to +0.25). Pauses make the original worse too. While somebody speaks, a call takes 15.6% of an i5-8400 core with early words and 8.0% without. On servers a call with early words takes about 7% of a core on Granite Rapids, 11% on Emerald Rapids and 12% on Zen 4. A word first appears after about 1.2 s in the middle.
+ 
+ ## Try it
+diff --git a/src/decoder.rs b/src/decoder.rs
+index 2483b9f..adb7627 100644
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -79,13 +79,14 @@ impl Cache {
+     }
+ 
+     /// Ends a step: only the first `right` of its guesses were right. What is remembered of the others lies behind the end, and
+-    /// the next tokens write over it.
+-    pub fn accept(&mut self, right: usize, frames: usize) {
++    /// the next tokens write over it. Returns the frame that each certain token looked at most.
++    pub fn accept(&mut self, right: usize, frames: usize) -> Vec<usize> {
+         self.length += right;
+-        for look in self.look.chunks_exact(frames.max(1)).take(1 + right) {
+-            self.farthest = self.farthest.max(largest(look));
+-        }
++        let looks = self.look.chunks_exact(frames.max(1)).take(1 + right);
++        let places: Vec<usize> = looks.map(largest).collect();
++        self.farthest = places.iter().fold(self.farthest, |a, &b| a.max(b));
+         self.look.clear();
++        places
+     }
+ 
+     fn reserve(&mut self, tokens: usize, size: &Stack) {
+diff --git a/src/lib.rs b/src/lib.rs
+index 47356f1..cca3bc8 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,6 +12,7 @@ pub mod kernels;
+ pub mod live;
+ mod mel;
+ mod pack;
++mod runaway;
+ mod tokenizer;
+ pub mod weights;
+ mod worker;
+@@ -26,6 +27,7 @@ use encoder::{Input, Past};
+ use guess::Guesses;
+ use kernels::Format;
+ use pack::{ModelFile, Recorder};
++use runaway::Watch;
+ use std::ops::Range;
+ use std::path::Path;
+ use std::sync::atomic::{AtomicBool, Ordering};
+@@ -183,6 +185,9 @@ struct Piece {
+     /// Tokens the decoder has seen.
+     seen: usize,
+     done: bool,
++    watch: Watch,
++    /// After a runaway: how much of the text stayed, and the token that may not follow there.
++    not: Option<(usize, u32)>,
+     /// It stops at this many tokens at the latest.
+     limit: usize,
+ }
+@@ -201,12 +206,15 @@ impl Piece {
+                 guesses: Guesses::default(),
+                 seen: 0,
+                 done: true,
++                watch: Watch::default(),
++                not: None,
+                 limit: 0,
+             });
+         }
+         let piece = &mut pieces[i];
+         (piece.seen, piece.done, piece.limit) = (0, true, model.config.max_tokens);
+-        (piece.guesses, piece.guessed) = (Guesses::default(), 0);
++        (piece.guesses, piece.guessed, piece.not) = (Guesses::default(), 0, None);
++        piece.watch.clear();
+         piece.cache.clear();
+         piece
+     }
+@@ -225,7 +233,15 @@ impl Piece {
+         let known = self.tokens.len() - self.guessed;
+         let mut right = 0;
+         for scores in scores.chunks_exact(vocab) {
+-            let (next, at) = (largest(scores) as u32, known + right);
++            let at = known + right;
++            let next = match self.not {
++                Some((place, token)) if place == at => {
++                    let mut others = scores.to_vec();
++                    others[token as usize] = f32::NEG_INFINITY;
++                    largest(&others) as u32
++                }
++                _ => largest(scores) as u32,
++            };
+             self.done = next == end || at + 1 >= self.limit;
+             if self.done || self.tokens.get(at) != Some(&next) {
+                 self.tokens.truncate(at);
+@@ -234,12 +250,33 @@ impl Piece {
+             }
+             right += 1;
+         }
+-        self.cache.accept(right, self.frames);
++        let places = self.cache.accept(right, self.frames);
++        for (i, place) in places.into_iter().enumerate() {
++            if let Some(phrase) = self.watch.see(&self.tokens[..=known + i], place, self.frames) {
++                self.turn_back(phrase, end);
++                return i + 1;
++            }
++        }
+         self.guesses.learn(self.guessed, right);
+         self.guesses.see(&self.tokens[known..]);
+         (self.seen, self.guessed) = (known + right, 0);
+         right + 1
+     }
++
++    /// Out of a runaway: the phrase stays once, and the text goes on with the next best token after it. If it runs away again, or
++    /// if there is no phrase, the sound can not be understood, and the text ends where the first runaway began.
++    fn turn_back(&mut self, phrase: Range<usize>, end: u32) {
++        let lost = self.not.is_some() || phrase.is_empty();
++        let (stay, _) = *self.not.get_or_insert((phrase.end, self.tokens[phrase.start]));
++        self.tokens.truncate(stay);
++        if lost {
++            self.tokens.push(end);
++        }
++        // What stays is read again in one step.
++        (self.seen, self.guessed, self.guesses, self.done) = (0, 0, Guesses::default(), lost);
++        self.cache.clear();
++        self.watch.clear();
++    }
+ }
+ 
+ impl<'a> Session<'a> {
+@@ -521,19 +558,21 @@ mod tests {
+                     let mut answer = |guesses| {
+                         session.workers[0].steps = [0; 2];
+                         let answer = session.answer(encoded.clone(), PROMPT.to_vec(), guesses, most, &NEVER);
+-                        (answer.unwrap(), session.workers[0].steps)
++                        // What a runaway wrote is counted, but not in the text.
++                        let whole = session.pieces[0].not.is_none();
++                        (answer.unwrap(), session.workers[0].steps, whole)
+                     };
+-                    let (want, [steps, written]) = answer(Guesses::default());
++                    let (want, [steps, written], whole) = answer(Guesses::default());
+                     let text = &want.0[PROMPT.len()..];
+-                    assert!(steps == written && written == text.len());
++                    assert!(!whole || steps == written && written == text.len());
+                     lengths.push(text.len());
+                     for (i, likely) in likely(text).into_iter().enumerate() {
+                         for ahead in [0, 1, 3, 7, 60] {
+-                            let (got, [steps, written]) = answer(Guesses::new([likely.clone()], ahead));
++                            let (got, [steps, written], _) = answer(Guesses::new([likely.clone()], ahead));
+                             let what = format!("{format:?}, clip {clip}, at most {most}, guess {i}, {ahead} ahead");
+                             assert_eq!(got, want, "{what}");
+-                            assert_eq!(written, text.len(), "{what}");
+-                            if i == 0 && ahead == 7 {
++                            assert!(!whole || written == text.len(), "{what}");
++                            if whole && i == 0 && ahead == 7 {
+                                 assert_eq!(steps, text.len().div_ceil(8), "{what}");
+                             }
+                         }
+@@ -547,6 +586,35 @@ mod tests {
+         assert!(lengths.contains(&longest) && lengths.iter().any(|&n| n > 9 && n < longest));
+     }
+ 
++    #[test]
++    fn a_text_that_runs_away_ends_the_same_with_guesses() {
++        let mut runaways = 0;
++        for format in [Format::F32, Format::Q4] {
++            let mut model = model(format);
++            model.config.max_tokens = 400;
++            let mut session = Session::new(&model, 1);
++            for clip in 0..12 {
++                let mut answer = |guesses| {
++                    let answer = session.answer(frames(clip), PROMPT.to_vec(), guesses, usize::MAX, &NEVER);
++                    (answer.unwrap(), session.pieces[0].not)
++                };
++                let want = answer(Guesses::default());
++                runaways += usize::from(want.1.is_some());
++                let text = &want.0.0[PROMPT.len()..];
++                // A guess that itself never ends.
++                let endless = [&text[..text.len() / 2], &[text[text.len() / 2]; 300]].concat();
++                for likely in likely(text).into_iter().chain([endless]) {
++                    for ahead in [1, 3, 7, 60] {
++                        let got = answer(Guesses::new([likely.clone()], ahead));
++                        assert_eq!(got, want, "{format:?}, clip {clip}, {ahead} ahead");
++                    }
++                }
++            }
++        }
++        println!("{runaways} of 24 texts ran away");
++        assert!(runaways > 0);
++    }
++
+     #[test]
+     fn pieces_with_and_without_guesses_go_together() {
+         let model = model(Format::Q4);
+diff --git a/src/runaway.rs b/src/runaway.rs
+new file mode 100644
+index 0000000..10c4f60
+--- /dev/null
++++ b/src/runaway.rs
+@@ -0,0 +1,119 @@
++//! Notices when the decoder repeats itself without end.
++//!
++//! On rare sounds the model writes one word or phrase again and again until the text may not get any longer. People repeat
++//! themselves too, so a repeat alone means nothing. It is a runaway only if nobody could have said that much in the whole
++//! recording, and if the decoder has long stopped looking at sound that it had not looked at before.
++use std::ops::Range;
++
++/// The longest phrase that is looked for, in tokens.
++const PHRASE: usize = 16;
++/// Repeated tokens that nobody can say: so many in a second of sound, and so many on top. In 144 hours of meetings nobody
++/// repeated more than 6.4 words in a second, or anything more than ten times.
++const SPEED: usize = 8;
++const MORE: usize = 10;
++/// Encoder frames in two seconds.
++const FRAMES: usize = 25;
++/// So many tokens without a look at new sound. In ordinary texts it is hardly ever more than eight.
++const STILL: usize = 32;
++
++/// Follows one text while it is written.
++#[derive(Default)]
++pub struct Watch {
++    /// For every length of a phrase: so many of the last tokens are the same as the ones that long before them.
++    same: [usize; PHRASE],
++    /// Tokens so far, and how many there were after the last look at new sound.
++    seen: usize,
++    heard: usize,
++    /// The frames that were looked at, one bit for each.
++    frames: Vec<u64>,
++}
++
++impl Watch {
++    pub fn clear(&mut self) {
++        (self.same, self.seen, self.heard) = ([0; PHRASE], 0, 0);
++        self.frames.clear();
++    }
++
++    /// Takes the last one of `tokens`, which was written while the decoder looked most at frame `place` of `frames`. If the text
++    /// has run away, returns where the phrase stands for the first time. Some go round without repeating themselves exactly. For
++    /// those it is an empty range after the last token with a look at new sound.
++    pub fn see(&mut self, tokens: &[u32], place: usize, frames: usize) -> Option<Range<usize>> {
++        self.seen += 1;
++        let (word, bit) = (place / 64, 1 << (place % 64));
++        if self.frames.len() <= word {
++            self.frames.resize(word + 1, 0);
++        }
++        if self.frames[word] & bit == 0 {
++            self.frames[word] |= bit;
++            self.heard = self.seen;
++        }
++        let n = tokens.len();
++        for (phrase, same) in (1..).zip(&mut self.same) {
++            // Only what was written while watching.
++            let again = self.seen > phrase && tokens[n - 1] == tokens[n - 1 - phrase];
++            *same = if again { *same + 1 } else { 0 };
++        }
++        let still = self.seen - self.heard;
++        if still < STILL {
++            return None;
++        }
++        let long = |tokens: usize| tokens >= STILL && tokens.saturating_sub(MORE) * FRAMES > 2 * SPEED * frames;
++        // Without new sound a phrase needs one round to be known as one. By then the tokens may already be too many.
++        let phrase = |&same: &usize| long(same) || long(still) && 2 * same >= still;
++        match self.same.iter().position(phrase) {
++            Some(i) => {
++                let start = n - self.same[i] - (i + 1);
++                Some(start..start + i + 1)
++            }
++            None => long(still).then_some(n - still..n - still),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Feeds a text and the frames looked at. Returns after which token it has run away.
++    fn watch(text: &[u32], places: &[usize], frames: usize) -> Option<(usize, Range<usize>)> {
++        let mut watch = Watch::default();
++        (0..text.len()).find_map(|i| Some((i + 1, watch.see(&text[..=i], places[i], frames)?)))
++    }
++
++    #[test]
++    fn a_phrase_without_end_is_found() {
++        // Five seconds. Three words, then "a b" three times with the sound, and on and on without it.
++        let text: Vec<u32> = [1, 2, 3].into_iter().chain([7, 8].repeat(200)).collect();
++        let places: Vec<usize> = (0..text.len()).map(|i| if i < 8 { 5 * i } else { 0 }).collect();
++        // More than 10 + 8 * 4.96 repeated tokens, after the first "a b".
++        assert_eq!(watch(&text, &places, 62), Some((3 + 2 + 50, 3..5)));
++    }
++
++    #[test]
++    fn a_long_phrase_at_one_place_is_still_a_phrase() {
++        // One second, sixteen different tokens again and again, and only the first one with new sound.
++        let text = (0..16).collect::<Vec<u32>>().repeat(20);
++        assert_eq!(watch(&text, &[0; 320], 12), Some((1 + 32, 0..16)));
++        assert_eq!(watch(&[7; 320], &[0; 320], 12), Some((1 + 32, 0..1)));
++    }
++
++    #[test]
++    fn what_people_say_is_left_alone() {
++        // Nine a second for four seconds, but always with new sound.
++        let text = vec![9; 60];
++        let moving: Vec<usize> = (0..60).map(|i| i.min(49)).collect();
++        assert_eq!(watch(&text, &moving, 50), None);
++        // No new sound, but not more than could be said in half a minute.
++        assert_eq!(watch(&[9; 240], &[0; 240], 375), None);
++    }
++
++    #[test]
++    fn going_round_without_an_exact_repeat_is_found_too() {
++        // Two seconds, and new sound only for the first four tokens.
++        let text: Vec<u32> = (0..400).map(|i| i * i % 397).collect();
++        let places: Vec<usize> = (0..400).map(|i| i.min(3)).collect();
++        assert_eq!(watch(&text, &places, 25), Some((4 + 32, 4..4)));
++        // In half a minute it could be speech.
++        assert_eq!(watch(&text[..240], &places[..240], 375), None);
++    }
++}
