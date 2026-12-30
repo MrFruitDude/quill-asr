@@ -4,7 +4,9 @@ Speech to text on a plain CPU, written in Rust. Quill runs the open model [Coher
 
 No GPU, Python, BLAS or ONNX Runtime is needed to run it. The inner loops are Rust and a little assembly for AVX2, AVX-512 with VNNI and AMX (Intel, AMD) and NEON (ARM, Apple). The program takes the fastest set that was measured on the CPU it finds.
 
-**Early work.** Finished recordings and live calls work. It is tested on Linux (x86-64 and ARM) and on macOS with Apple silicon, not on Windows. There is no release and no ready-made 4-bit weights file. Options and file formats can still change.
+**4-bit weights on Hugging Face** · [Nano (456M, 229 MB)](https://huggingface.co/simonroetzer/quill-nano-4bit) · [Large (2B, 1.11 GB)](https://huggingface.co/simonroetzer/quill-large-4bit) · [Try it](#try-it)
+
+**Early work.** Quill has been tested on Linux (x86-64 and ARM) and macOS with Apple silicon. Windows is untested. Build from source for now. Options and file formats can still change.
 
 Quill is an independent project. It is not made or endorsed by Cohere.
 
@@ -87,17 +89,28 @@ Word error in % on the five English sets of the [Open ASR Leaderboard](https://h
 | Quill, Nano in 4 bits | 7.81 | 5.07 | 9.03 | 2.93 | 1.57 | **5.28** |
 | Its original in Python | 7.91 | 5.02 | 8.78 | 2.87 | 1.60 | 5.24 |
 
-So 4 bits cost about 0.05 points. The leaderboard's mean over all its sets is another number and cannot be compared with this one. The 4-bit weights were fitted, and are not published yet; `--bits 4` rounds plainly.
+So 4 bits cost about 0.05 points. The leaderboard's mean over all its sets is another number and cannot be compared with this one. The benchmarks use [fitted 4-bit weights](tools/quantize/README.md). Running `--bits 4` on the original model uses plain rounding.
 
 ## Try it
 
-You need Rust 1.98 or newer and about 1.5 GB of disk space for the model and the packed file.
+You need Rust 1.98 or newer, Git, curl and FFmpeg. Choose `nano` for speed or `large` for higher accuracy. Pack the weights once per machine.
 
 ```sh
 git clone https://github.com/MrFruitDude/quill-asr && cd quill-asr
 cargo build --release
 
-# The model, 0.9 GB, from Cohere's page on Hugging Face (Apache 2.0)
+model=nano  # or large
+curl -fL "https://huggingface.co/simonroetzer/quill-${model}-4bit/resolve/main/${model}-q4.quill" -o "${model}-q4.quill"
+./target/release/quill --model "${model}-q4.quill" --pack "${model}-local.quill"
+
+ffmpeg -v error -i recording.mp3 -ar 16000 -ac 1 recording.wav
+./target/release/quill --model "${model}-local.quill" --language en recording.wav
+```
+
+<details>
+<summary>Build 8-bit Nano weights from Cohere's original model</summary>
+
+```sh
 mkdir -p model
 for f in config.json processor_config.json tokenizer.json model.safetensors; do
   curl -L --fail -o model/$f https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/main/$f
@@ -111,7 +124,7 @@ ffmpeg -v error -i recording.mp3 -ar 16000 -ac 1 recording.wav
 ./target/release/quill --model nano-8bit.quill --language en recording.wav
 ```
 
-`--bits 4` makes a smaller file, but by plain rounding. The numbers above come from 4-bit weights that were [fitted](tools/quantize/README.md), which takes a few extra steps for now.
+</details>
 
 Useful options:
 
