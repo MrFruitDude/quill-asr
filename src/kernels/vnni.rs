@@ -386,9 +386,10 @@ unsafe fn interleave(from: *const i32, rows: usize, steps: usize, to: *mut i32, 
 
 /// Most rows of Q4 in one call of the kernel.
 const ROWS: usize = 12;
-/// Blocks of inputs that stay in the first-level cache while all outputs pass by, from 8 rows on: 6 blocks of 32 rows are
-/// 24 KB. The sums of the outputs wait in `y` until the next blocks.
-const BLOCKS: usize = 6;
+/// Blocks of inputs that all outputs see before the next ones come, from 8 rows on. The sums of the outputs wait in `y` until then.
+/// That is dear: 6 blocks of 64 rows would stay in the first-level cache, but taking all 30 of the larger model's widest matrix at
+/// once makes that model 2 to 3% faster, and 10% with AMX.
+pub(super) const BLOCKS: usize = 32;
 /// Weights of one panel for the blocks in use, and what belongs to them.
 #[derive(Clone, Copy)]
 struct Weights {
