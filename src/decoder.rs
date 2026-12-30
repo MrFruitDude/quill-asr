@@ -3,6 +3,7 @@ use crate::Result;
 use crate::config::Stack;
 use crate::encoder::{FeedForward, Rotary};
 use crate::kernels::{self, Bytes, Packed};
+use crate::shelf::{Shelf, product};
 use crate::weights::Source;
 use crate::worker::{Part, Worker, blocks, room, share};
 
@@ -71,6 +72,16 @@ impl Cache {
 
     pub fn farthest(&self) -> usize {
         self.farthest
+    }
+
+    /// Bytes for the keys and values of that many tokens.
+    pub fn bytes(tokens: usize, size: &Stack) -> usize {
+        4 * 2 * size.layers * size.kv_heads * size.head * tokens
+    }
+
+    /// Bytes for the tokens so far, and for some more.
+    pub fn memory(&self) -> usize {
+        4 * (self.keys.len() + self.values.len())
     }
 
     /// Forgets the text.
@@ -143,6 +154,32 @@ impl Decoder {
         self.layers.len() * self.size.heads * kernels::kept_len(t, self.size.head)
     }
 
+    /// What a step reads from memory: everything but the matrices that [`Decoder::begin`] needs.
+    pub fn weights(&self) -> usize {
+        let of = |l: &Layer| {
+            let small = [&l.self_in, &l.self_out, &l.cross_q, &l.cross_out];
+            let all = small.into_iter().chain(l.ffn.weights());
+            all.map(|w| w.bytes().len()).sum::<usize>()
+        };
+        self.layers.iter().map(of).sum::<usize>() + self.output.bytes().len()
+    }
+
+    /// Leaves as much on the disk that a step needs at most `room` bytes for weights, if that is possible.
+    pub fn fit(&self, room: usize, shelf: &mut Shelf) {
+        for layer in &self.layers {
+            layer.memory.bytes().release();
+        }
+        let missing = self.weights().saturating_sub(room);
+        let by_use: Vec<&Packed> = self
+            .layers
+            .iter()
+            .flat_map(|l| l.ffn.weights())
+            .chain([&self.output])
+            .collect();
+        let first: Vec<&Packed> = by_use.iter().rev().copied().collect();
+        shelf.leave(&first, &by_use, missing);
+    }
+
     /// Starts a clip: prepares the keys and values of its encoder frames once for all tokens. `memory` gets them for every
     /// layer and head.
     pub fn begin(&self, encoded: &[f32], memory: &mut [f32], workers: &mut [Worker]) {
@@ -189,13 +226,16 @@ impl Decoder {
     ///
     /// A step is limited by reading the weights from memory. Several sequences in one step read them once, and as no row of a
     /// product depends on the other rows, each gets the same scores as alone.
-    pub fn step(&self, sequences: &mut [Sequence], logits: &mut [f32], w: &mut Worker) {
+    pub fn step(&self, sequences: &mut [Sequence], logits: &mut [f32], w: &mut Worker, mut shelf: Option<&mut Shelf>) {
         let (size, n) = (&self.size, sequences.iter().map(|s| s.tokens.len()).sum::<usize>());
         let width = size.width;
         let mut x = vec![0.; n * width];
         let tokens = sequences.iter().flat_map(|s| s.tokens);
         for (&token, x) in tokens.zip(x.chunks_exact_mut(width)) {
-            self.output.row(token as usize, x);
+            match &mut shelf {
+                Some(shelf) => shelf.row(&self.output, token as usize, x),
+                None => self.output.row(token as usize, x),
+            }
         }
         for s in sequences.iter_mut() {
             s.cache.reserve(s.cache.length + s.tokens.len(), size);
@@ -206,7 +246,8 @@ impl Decoder {
             w.lap(Part::DecoderSelf);
             self.listen(layer, i, &mut x, sequences, w);
             w.lap(Part::DecoderCross);
-            layer.ffn.add(&mut x, self.eps, &mut w.space, &mut w.scratch);
+            let from = shelf.as_deref_mut();
+            layer.ffn.add(&mut x, self.eps, &mut w.space, &mut w.scratch, from);
             w.lap(Part::DecoderFeedForward);
             if let Some(trace) = &mut w.trace {
                 trace.put(&format!("dec.layer{i}.out"), width, sequences[0].cache.length, &x);
@@ -225,7 +266,7 @@ impl Decoder {
             s.cache.length += s.tokens.len() - s.guesses;
         }
         kernels::rms_norm(last, self.norm.as_f32(), self.eps, h);
-        kernels::matmul(&self.output, h, count, None, logits, &mut w.scratch);
+        product(&self.output, h, count, None, logits, &mut w.scratch, shelf);
         w.lap(Part::DecoderOutput);
         if let Some(trace) = &mut w.trace {
             trace.put("dec.logits", self.vocab, sequences[0].cache.length - 1, logits);

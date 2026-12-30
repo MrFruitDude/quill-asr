@@ -96,8 +96,7 @@ Useful options:
 | `--language en` | one of `ar de el en es fr it ja ko nl pl pt vi zh`, or `auto` |
 | `--clean` | leaves out hesitations and repetitions |
 | `--threads 4` | faster, at the price of more processor time in total |
-| `--small` | Linux: a quarter of the resident memory. Weights that have done their part of a recording leave the process. The system can take them away under pressure anyway |
-| `--together 1` | long recordings: less memory, more processor time |
+| `--memory 64` | runs in about 64 MiB, weights included, with the same words. They are read from the disk again for every recording, about 230 MB however short it is, so many short clips take much longer, and the file leaves the system's cache. Below about 55 (long recordings: 90) a part is read again for every word, and the disk decides how long it takes; on btrfs and squashfs that is slow. At least 32, or 44 with several threads. Not for live calls |
 | `--json`, `--profile` | details per recording, processor time per part |
 | `--live` | plays recordings as live calls. Without recordings it serves calls over standard input and output, see [src/serve.rs](src/serve.rs) |
 

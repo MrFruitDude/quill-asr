@@ -23,6 +23,7 @@ pub struct ModelFile {
     portable: bool,
     index: Value,
     data: Bytes,
+    file: File,
 }
 
 impl ModelFile {
@@ -33,7 +34,8 @@ impl ModelFile {
     }
 
     pub fn open(path: &Path) -> Result<ModelFile> {
-        let data = Bytes::map(&File::open(path)?)?;
+        let file = File::open(path)?;
+        let data = Bytes::map(&file)?;
         let bytes = data.as_slice();
         if bytes.get(..8) != Some(MAGIC) {
             return Err("not a quill file".into());
@@ -56,7 +58,13 @@ impl ModelFile {
             portable,
             index,
             data,
+            file,
         })
+    }
+
+    /// The file itself, if its parts can be used as they are.
+    pub fn into_file(self) -> Option<File> {
+        (!self.portable).then_some(self.file)
     }
 
     fn bytes(&self, name: &str, kind: &str) -> Result<(Bytes, &Value)> {
