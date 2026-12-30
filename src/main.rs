@@ -19,7 +19,7 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --bits 32         32, 8 or 4 bits per weight, for a folder
   --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
   --memory 64       run in about so many MiB, weights included: they are read from the disk when they are needed, and what fits
-                    stays. At least 32, and 3 for every further thread. The same texts. Below about 55 (long recordings: 90) it
+                    stays. At least 32, or 44 with several threads. The same texts. Below about 55 (long recordings: 90) it
                     takes more time. Needs a file from --pack (not live)
   --json            one line of JSON per clip
   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
@@ -139,7 +139,7 @@ fn options() -> Result<Options> {
     if o.model.as_os_str().is_empty() || (o.clips.is_empty() && o.pack.is_none() && !o.live) {
         return Err(USAGE.into());
     }
-    let least = o.threads.saturating_sub(1).saturating_mul(3).saturating_add(32);
+    let least = if o.threads > 1 { 44 } else { 32 };
     if o.live && o.memory.is_some() {
         return Err("--memory is only for finished clips: a live call needs all weights every two seconds".into());
     }

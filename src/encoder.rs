@@ -455,9 +455,12 @@ impl Encoder {
         self.layers[0].whole().len()
     }
 
-    /// Bytes that every thread works in: the largest block of frames in the middle of a feed-forward.
-    pub fn working(&self) -> usize {
-        4 * (BLOCK + BLOCK / 4) * (self.size.width + 3 * self.size.inner)
+    /// Bytes that so many threads work in for `t` frames: each has one block of them in the middle of a feed-forward, and all
+    /// together have never more than there are.
+    pub fn working(&self, threads: usize, t: usize) -> usize {
+        let rows = threads.max(1) * (BLOCK + BLOCK / 4).min(t.div_ceil(threads.max(1)));
+        // And for each its stack, rounded inputs and small buffers: 0.2 to 0.3 MB, measured with 8 to 16 threads.
+        4 * rows * (self.size.width + 3 * self.size.inner) + threads * (320 << 10)
     }
 
     /// Where in that space the features have to be. Once the first layer has begun nobody needs them, and their place is used

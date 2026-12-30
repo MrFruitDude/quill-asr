@@ -149,6 +149,8 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 const TOGETHER: usize = 4;
 /// What a process takes besides weights, sound and text: its code, small buffers and what the system keeps about it.
 const OWN: usize = 4 << 20;
+/// What has to be left over before a third layer of the encoder is read ahead.
+const SPARE: usize = 3 << 20;
 /// More pages than this from the disk in one step are a sign that too much was to stay.
 const SOME_READS: u64 = 8;
 /// So many bytes fewer stay then.
@@ -180,6 +182,8 @@ struct Limit {
     shelf: Shelf,
     /// Bytes that turned out to be missing: the system had taken away weights that were to stay.
     missing: usize,
+    /// None of that was found out during this text.
+    calm: bool,
     /// See [`shelf::page_reads`], and whether the next step may read, because the weights that stay have to come in first.
     reads: u64,
     loading: bool,
@@ -286,7 +290,7 @@ impl<'a> Session<'a> {
     /// For finished clips. What a live [`live::Call`] keeps is not counted, and it would read all weights again every two seconds.
     ///
     /// About 32 MiB is the least for the Nano model: two layers of the encoder are always in memory, later the attention matrices of the
-    /// decoder. Every further thread takes 3 more. With less it takes what it needs.
+    /// decoder. Several threads take up to 12 more, however many they are. With less it takes what it needs.
     pub fn limit_memory(&mut self, bytes: usize) -> Result<()> {
         let file = self.model.file.as_ref();
         let file = file.ok_or("a limit for the memory needs a file made with --pack")?;
@@ -294,6 +298,7 @@ impl<'a> Session<'a> {
             bytes,
             shelf: Shelf::new(Arc::new(Disk::new(file)?)),
             missing: 0,
+            calm: true,
             reads: 0,
             loading: true,
             used: None,
@@ -310,17 +315,18 @@ impl<'a> Session<'a> {
         (left / piece).clamp(1, TOGETHER)
     }
 
-    /// Before the encoder writes piece `i` into `space` values: gives back what this piece and those after it took for the last
+    /// Before the encoder writes piece `i`, `t` frames, into `space` values: gives back what this piece and those after it took for the last
     /// text, and decides whether there is room to read ahead.
-    fn clear_room(&mut self, i: usize, space: usize) {
+    fn clear_room(&mut self, i: usize, t: usize, space: usize) {
         let Some(limit) = &mut self.limit else { return };
         for piece in self.pieces.iter_mut().skip(i) {
             (piece.arena, piece.cache) = (Vec::new(), Cache::new(&self.model.config.decoder));
         }
         self.logits = Vec::new();
         let others = self.pieces.iter().map(|p| 4 * p.arena.len() + p.cache.memory());
-        let used = OWN + self.workers.len() * self.model.encoder.working() + 4 * space + others.sum::<usize>();
-        let three = used + 3 * self.model.encoder.layer() <= limit.bytes;
+        let used = OWN + self.model.encoder.working(self.workers.len(), t) + 4 * space + others.sum::<usize>();
+        // The third one only saves waiting for the disk, so it has to fit well.
+        let three = used + 3 * self.model.encoder.layer() + SPARE <= limit.bytes;
         limit.shelf.layers = if three { 3 } else { 2 };
     }
 
@@ -337,7 +343,8 @@ impl<'a> Session<'a> {
     }
 
     /// After a step of the decoder. Weights that stay are read once. If pages come from the disk again after that, the system needs
-    /// more memory than was thought, and one page pushes out the next in every step. Then a little less stays from now on.
+    /// more memory than was thought, and one page pushes out the next in every step. Then a little less stays, at least for this
+    /// text and the next.
     fn learn_room(&mut self) {
         let Some(limit) = &mut self.limit else { return };
         let reads = shelf::page_reads();
@@ -345,7 +352,7 @@ impl<'a> Session<'a> {
         (limit.reads, limit.loading) = (reads, false);
         if again && limit.missing < self.model.decoder.weights() {
             limit.missing += LESS;
-            limit.used = None;
+            (limit.used, limit.calm) = (None, false);
         }
     }
 
@@ -388,7 +395,7 @@ impl<'a> Session<'a> {
         let longest = mel::frames(taken);
         let t = encoder::frames(longest);
         let mut size = model.encoder.space(t, longest).max(taken);
-        self.clear_room(i, size);
+        self.clear_room(i, t, size);
         // One block for both, unless every page counts.
         if self.limit.is_none() {
             size = size.max(model.decoder.space(t));
@@ -456,7 +463,7 @@ impl<'a> Session<'a> {
         let model = self.model;
         let skip = past.as_ref().map_or(0, |(p, _)| p.frames() - p.first());
         let new = encoder::frames(count) - skip;
-        self.clear_room(0, model.encoder.space(new, count));
+        self.clear_room(0, new, model.encoder.space(new, count));
         let workers = &mut self.workers;
         let piece = Piece::fresh(&mut self.pieces, 0, model);
         let arena = fresh(&mut piece.arena, model.encoder.space(new, count));
@@ -485,7 +492,7 @@ impl<'a> Session<'a> {
     ) -> Option<&[f32]> {
         let model = self.model;
         let t = x.len() / model.config.encoder.width;
-        self.clear_room(0, model.encoder.space(t, 0));
+        self.clear_room(0, t, model.encoder.space(t, 0));
         let piece = Piece::fresh(&mut self.pieces, 0, model);
         let arena = fresh(&mut piece.arena, model.encoder.space(t, 0));
         arena[..x.len()].copy_from_slice(x);
@@ -532,7 +539,11 @@ impl<'a> Session<'a> {
         self.workers[0].start();
         // The encoder has planned something else since the last text.
         if let Some(limit) = &mut self.limit {
-            limit.used = None;
+            // Perhaps somebody else needed the memory for a while. After a text without trouble a little more stays again.
+            if limit.calm {
+                limit.missing = limit.missing.saturating_sub(LESS);
+            }
+            (limit.used, limit.calm) = (None, true);
         }
         let mut first = true;
         loop {
