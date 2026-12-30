@@ -30,12 +30,12 @@ use kernels::{Disk, Format};
 use pack::{ModelFile, Recorder};
 use runaway::Watch;
 use shelf::Shelf;
-use tokenizer::Tokenizer;
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokenizer::Tokenizer;
 use weights::{Checkpoint, Source};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -656,7 +656,12 @@ impl<'a> Session<'a> {
             self.workers[0].steps[0] += 1;
             for p in pieces.iter_mut().filter(|p| !p.done) {
                 let scores = logits.split_off_mut(..(1 + p.guessed) * vocab);
-                let written = p.check(scores.expect("rows for each"), vocab, &self.model.tokenizer, config.end_token);
+                let written = p.check(
+                    scores.expect("rows for each"),
+                    vocab,
+                    &self.model.tokenizer,
+                    config.end_token,
+                );
                 self.workers[0].steps[1] += written;
             }
         }

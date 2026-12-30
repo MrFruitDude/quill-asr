@@ -103,7 +103,9 @@ impl Tokenizer {
 
     /// After this token a new phrase may begin.
     pub fn ends_phrase(&self, id: u32) -> bool {
-        self.piece(id).ends_with(['.', ',', '!', '?', ';', ':', '…', '。', '、', '，', '！', '？', '؟', '،', '؛', '·'])
+        self.piece(id).ends_with([
+            '.', ',', '!', '?', ';', ':', '…', '。', '、', '，', '！', '？', '؟', '،', '؛', '·',
+        ])
     }
 
     pub fn find(&self, piece: &str) -> Option<u32> {
