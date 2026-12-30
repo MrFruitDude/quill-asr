@@ -18,6 +18,8 @@ const AGAIN: usize = 100;
 const FRAMES: usize = 25;
 /// So many tokens without a look at new sound. In ordinary texts it is hardly ever more than eight.
 const STILL: usize = 32;
+/// A new token this far behind the one before it does not end the rounds.
+const ALONE: usize = 16;
 
 /// Follows one text while it is written.
 #[derive(Default)]
@@ -78,12 +80,28 @@ impl Watch {
         }
         let most = if self.again { AGAIN } else { MOST };
         let limit = (MORE + 2 * SPEED * frames / FRAMES).clamp(STILL - 1, most);
-        // The first round is new. Without new sound from its start the tokens may already be too many before all of them are old.
-        if old > limit || still > limit && 2 * old >= still {
-            Some(Runaway::Round(n - old))
-        } else {
-            (still > limit).then_some(Runaway::Lost(n - still))
+        if old.max(still) <= limit {
+            return None;
         }
+        // The first round is new. Without new sound from its start the tokens may already be too many before all of them are old.
+        let at = self.begin(tokens, n - old);
+        if old > limit || 2 * (n - at) >= still {
+            Some(Runaway::Round(at))
+        } else {
+            Some(Runaway::Lost(n - still))
+        }
+    }
+
+    /// Nothing new came from token `at` on. But a single new token may stand in the middle of the rounds. Goes back over such ones, to
+    /// where new tokens come close together, as they do in speech.
+    fn begin(&self, tokens: &[u32], mut at: usize) -> usize {
+        let new = |&i: &usize| !tokens[self.first..i].contains(&tokens[i]);
+        while let Some(before) = (self.first..at - 1).rev().find(new)
+            && at - 1 - before > ALONE
+        {
+            at = before + 1;
+        }
+        at
     }
 }
 
@@ -115,6 +133,17 @@ mod tests {
         let places: Vec<usize> = (0..200).map(|i| i.min(2)).collect();
         assert_eq!(watch(&text, &places, 25), Some((3 + 43, Runaway::Round(3))));
         assert_eq!(watch(&text, &places, 100), Some((3 + 139, Runaway::Round(3))));
+    }
+
+    #[test]
+    fn one_odd_token_does_not_begin_anew() {
+        // Two words, "a b" 15 times, "c", and "a b" again without end.
+        let text = [vec![1, 2], [7, 8].repeat(15), vec![9], [7, 8].repeat(100)].concat();
+        let places: Vec<usize> = (0..text.len()).map(|i| i.min(3)).collect();
+        assert_eq!(watch(&text, &places, 25), Some((4 + 43, Runaway::Round(4))));
+        // A new word after a few old ones is speech.
+        let text = [vec![1, 2, 1, 2, 1, 3], [1, 3].repeat(100)].concat();
+        assert_eq!(watch(&text, &places[..206], 25), Some((4 + 43, Runaway::Round(6))));
     }
 
     #[test]
