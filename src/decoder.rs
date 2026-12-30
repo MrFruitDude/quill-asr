@@ -90,13 +90,19 @@ impl Cache {
     }
 
     /// Ends a step: only the first `right` of its guesses were right. What is remembered of the others lies behind the end, and
-    /// the next tokens write over it.
-    pub fn accept(&mut self, right: usize, frames: usize) {
+    /// the next tokens write over it. Returns the frame that each certain token looked at most.
+    pub fn accept(&mut self, right: usize, frames: usize) -> Vec<usize> {
         self.length += right;
-        for look in self.look.chunks_exact(frames.max(1)).take(1 + right) {
-            self.farthest = self.farthest.max(largest(look));
-        }
+        let looks = self.look.chunks_exact(frames.max(1)).take(1 + right);
+        let places: Vec<usize> = looks.map(largest).collect();
+        self.farthest = places.iter().fold(self.farthest, |a, &b| a.max(b));
         self.look.clear();
+        places
+    }
+
+    /// Forgets all but the first `tokens`, and where they looked.
+    pub fn turn_back(&mut self, tokens: usize) {
+        (self.length, self.farthest) = (self.length.min(tokens), 0);
     }
 
     fn reserve(&mut self, tokens: usize, size: &Stack) {

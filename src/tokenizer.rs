@@ -101,6 +101,13 @@ impl Tokenizer {
         self.piece(id).starts_with(SPACE)
     }
 
+    /// After this token a new phrase may begin.
+    pub fn ends_phrase(&self, id: u32) -> bool {
+        self.piece(id).ends_with([
+            '.', ',', '!', '?', ';', ':', '…', '。', '、', '，', '！', '？', '؟', '،', '؛', '·',
+        ])
+    }
+
     pub fn find(&self, piece: &str) -> Option<u32> {
         (0..self.len() as u32).find(|&id| self.bytes(id) == piece.as_bytes())
     }
