@@ -1,6 +1,10 @@
 # The small network for sounds
 
-**On trial, made for meetings.** `quill --sounds FILE` reads a second network of 1.1 MB. It looks at what the encoder has computed after layers 3 and 6, and marks laughs and coughs. This folder holds the step that writes the file: `export.py RUN.pt RULES.json OUT.safetensors`. No trained file is published yet.
+**On trial, made for meetings.** `quill --sounds FILE` reads a second network of 1.1 MB. It looks at what the encoder has computed after layers 3 and 6, and marks laughs and coughs. This folder holds the step that writes the file: `export.py RUN.pt RULES.json OUT.safetensors`. The trained file is `sounds.safetensors`, for Nano:
+
+```sh
+quill --model nano-local.quill --language en --sounds tools/sounds/sounds.safetensors recording.wav
+```
 
 ## What it can do
 
@@ -25,4 +29,4 @@ So it can be trusted in recordings like those it knows, and not yet in others. N
 - **Speech with marks:** [AMI](https://groups.inf.ed.ac.uk/ami/corpus/) and [ICSI](https://groups.inf.ed.ac.uk/ami/icsi/) meetings, both CC BY 4.0, 122 hours, and 23 hours of AMI again with a microphone on the table. Marks without a length, and marks of which only the place in a sentence is known, say that there is a sound somewhere in a stretch of time.
 - **Single sounds** mixed into speech of 14 languages from [FLEURS](https://huggingface.co/datasets/google/fleurs) (CC BY 4.0): clips of [FSD50K](https://zenodo.org/records/4060432) that are CC0 or CC BY, and coughs of [COUGHVID](https://zenodo.org/records/7024894) (CC BY 4.0).
 
-Whoever publishes a trained file has to name these sources, and the makers of the CC BY clips.
+`sounds.safetensors` is under the Apache License 2.0 like the rest. It was trained on the sources above; [CREDITS.md](CREDITS.md) names the makers of the CC BY clips. None of their sound is in it. If you train your own, name them too.

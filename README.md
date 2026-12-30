@@ -88,6 +88,10 @@ Word error in % on the five English sets of the [Open ASR Leaderboard](https://h
 | Its original in Python | 6.54 | 4.24 | 6.70 | 2.75 | 1.32 | 4.31 |
 | Quill, Nano in 4 bits | 7.81 | 5.07 | 9.03 | 2.93 | 1.57 | **5.28** |
 | Its original in Python | 7.91 | 5.02 | 8.78 | 2.87 | 1.60 | 5.24 |
+| *Published:* ElevenLabs Scribe v2, measured by the leaderboard | 8.20 | 4.80 | 9.20 | 3.32 | 1.41 | 5.39 |
+| *Published:* ElevenLabs Scribe v3, measured by [Cohere](https://huggingface.co/CohereLabs/cohere-transcribe-2.0), a competitor | 9.29 | 4.30 | 9.18 | 3.25 | 1.28 | 5.46 |
+
+On these five sets the larger model in 4 bits makes fewer errors on average than both published results. When our clips are drawn again, 95% of its means lie between 3.98 and 4.77. Nano (4.85 to 5.71) is level with them. This does not hold for every set: Scribe v3 is ahead on VoxPopuli and level on Earnings-22. It does not hold for everything else either. On long, uncut recordings the leaderboard has Scribe v2 ahead of the original of our larger model (8.45 against 9.00), and we have measured neither those nor other languages there. The two published rows were read on 30 December 2026. They are other people's measurements, not ours.
 
 So 4 bits cost about 0.05 points. The leaderboard's mean over all its sets is another number and cannot be compared with this one. The benchmarks use [fitted 4-bit weights](tools/quantize/README.md). Running `--bits 4` on the original model uses plain rounding.
 
@@ -144,7 +148,7 @@ Run `quill --help` for all of them.
 
 For finished recordings Quill can also say what else is to be heard. Both are off unless asked for, and the words are the same with and without them.
 
-- **`--sounds FILE`** (on trial, made for meetings) puts the tags `[laughs]` and `[coughs]` between the words, where they were heard. It needs a small second network, which [tools/sounds](tools/sounds/README.md) describes with its results: good for laughs in meetings like those it was trained on, not reliable elsewhere yet. No trained file is published.
+- **`--sounds FILE`** (on trial, made for meetings) puts the tags `[laughs]` and `[coughs]` between the words, where they were heard. It needs a small second network, which [tools/sounds](tools/sounds/README.md) describes with its results: good for laughs in meetings like those it was trained on, not reliable elsewhere yet. The file is in that folder: `--sounds tools/sounds/sounds.safetensors`. It works with Nano, not with the larger model.
 - **`--delivery`** measures how something was said, by rules and without training: loudness, pitch, speed, pauses and hesitations of every phrase, each against what was usual in the recording so far. Clear cases get a tag, such as `[louder]`, `[quietly]` or `[slower]`. There is no tag for a raised voice: rules that rarely err found only one in seven. This needs one voice per recording. With several people on one microphone the next speaker may simply have another voice. Whispering among other voices is not recognised.
 
 With `--json` a recording also gets `tagged` (the text with tags), `sounds` (kind, start, end, confidence), `words` (with start and end) and `phrases` (all measured values). On a server with AVX2 the first costs 0.3% and the second 0.5% more processor time. The times of words, and with them the places of tags, are least sure in clips of a few seconds: against words timed by hand in short clips from meetings, up to 4% of the first words were more than 1 s off.

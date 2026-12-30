@@ -13,6 +13,14 @@ hold its weights in changed form: rounded to fewer bits, scaled and reordered.
 "Cohere" is a name of its owner. This project is not affiliated with or endorsed
 by Cohere.
 
+The small network for sounds
+----------------------------
+tools/sounds/sounds.safetensors was trained on the AMI Meeting Corpus and the ICSI Meeting Corpus
+(https://groups.inf.ed.ac.uk/ami/), FLEURS (https://huggingface.co/datasets/google/fleurs), COUGHVID
+(https://zenodo.org/records/7024894), all CC BY 4.0, and on clips of FSD50K
+(https://zenodo.org/records/4060432) that are CC0 or CC BY 3.0. Their makers are named in
+tools/sounds/CREDITS.md. No sound is included.
+
 Code
 ----
 The computation follows the implementation of the model in Hugging Face
