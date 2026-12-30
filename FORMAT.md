@@ -66,3 +66,17 @@ into `enc.N.conv.depth`, and the columns of `sub.out` are in (frequency, channel
 `dec.output` is also the token embedding. The file holds it once: the embedding of token `t` is row `t` of `dec.output`, times its scales.
 
 `sub.conv` (9 inputs) is `F32`. All vectors are `f32`.
+
+## The file for sounds
+
+`--sounds` reads a safetensors file of its own. All tensors are `F32`. `__metadata__.sounds` is JSON in a string:
+
+```json
+{"layers": [3, 6], "inputs": 768, "width": 96,
+ "convolutions": [{"taps": 5, "dilation": 1}],
+ "kinds": [{"name": "laugh", "tag": "laughs", "on": 0.93, "off": 0.837, "least": 5, "gap": 6}]}
+```
+
+- `layers`: the network reads what comes out after so many encoder layers, in rising order, each with `inputs` values per frame of 80 ms.
+- `first` has `layers * inputs` rows of `width` values, `conv.N` has `taps * width` rows of `width`, the oldest frame first, and `last` has `width` rows with one value per kind. Each has a `.bias`.
+- A sound begins once a kind reaches `on`, reaches back and lasts as long as it stays above `off`, goes on over pauses of up to `gap` frames, and counts from `least` frames on.

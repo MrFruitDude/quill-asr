@@ -55,6 +55,8 @@ pub struct Cache {
     look: Vec<f32>,
     /// The latest encoder frame that a token looked at most.
     farthest: usize,
+    /// The encoder frame that every written token looked at most.
+    frames: Vec<u32>,
 }
 
 impl Cache {
@@ -67,11 +69,17 @@ impl Cache {
             rotary: Rotary::new(size),
             look: Vec::new(),
             farthest: 0,
+            frames: Vec::new(),
         }
     }
 
     pub fn farthest(&self) -> usize {
         self.farthest
+    }
+
+    /// Where every token after the prompt was heard.
+    pub fn frames(&self) -> &[u32] {
+        &self.frames
     }
 
     /// Bytes for the keys and values of that many tokens.
@@ -87,6 +95,7 @@ impl Cache {
     /// Forgets the text.
     pub fn clear(&mut self) {
         (self.length, self.farthest) = (0, 0);
+        self.frames.clear();
     }
 
     /// Ends a step: only the first `right` of its guesses were right. What is remembered of the others lies behind the end, and
@@ -96,13 +105,17 @@ impl Cache {
         let looks = self.look.chunks_exact(frames.max(1)).take(1 + right);
         let places: Vec<usize> = looks.map(largest).collect();
         self.farthest = places.iter().fold(self.farthest, |a, &b| a.max(b));
+        self.frames.extend(places.iter().map(|&f| f as u32));
         self.look.clear();
         places
     }
 
     /// Forgets all but the first `tokens`, and where they looked.
     pub fn turn_back(&mut self, tokens: usize) {
-        (self.length, self.farthest) = (self.length.min(tokens), 0);
+        // One frame is noted for every token that is remembered, so as many go.
+        let gone = self.length.saturating_sub(tokens);
+        self.frames.truncate(self.frames.len().saturating_sub(gone));
+        (self.length, self.farthest) = (self.length - gone, 0);
     }
 
     fn reserve(&mut self, tokens: usize, size: &Stack) {

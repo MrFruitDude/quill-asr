@@ -5,6 +5,7 @@ pub mod audio;
 mod chunk;
 pub mod config;
 mod decoder;
+pub mod delivery;
 mod encoder;
 mod guess;
 #[allow(unsafe_code)]
@@ -14,6 +15,7 @@ mod mel;
 mod pack;
 mod runaway;
 mod shelf;
+pub mod sounds;
 mod tokenizer;
 pub mod weights;
 mod worker;
@@ -24,12 +26,14 @@ use worker::{fresh, room};
 use audio::Wav;
 use config::Config;
 use decoder::{Cache, Sequence, largest};
+use delivery::{Phrase, Signal};
 use encoder::{Input, Past};
 use guess::Guesses;
 use kernels::{Disk, Format};
 use pack::{ModelFile, Recorder};
 use runaway::{Runaway, Watch};
 use shelf::Shelf;
+use sounds::{FRAME, Sound};
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
@@ -94,6 +98,12 @@ impl Model {
         })
     }
 
+    /// Whether a network for sounds was made for this encoder.
+    pub fn fits(&self, reader: &sounds::Reader) -> bool {
+        let size = &self.config.encoder;
+        reader.inputs() == size.width && reader.layers.iter().all(|l| (1..=size.layers).contains(l))
+    }
+
     /// The tokens every text starts with.
     fn prompt(&self, request: &Request) -> Result<Vec<u32>> {
         let mode = if request.clean { "<|clean|>" } else { "<|verbatim|>" };
@@ -142,6 +152,25 @@ pub struct Transcript {
     pub seconds: f64,
     /// Live: how often a text had to be made again because it had missed something.
     pub alarms: live::Alarms,
+    /// The text with tags, and what was heard when. Only if [`Session::sounds`] or [`Session::delivery`] is set.
+    pub heard: Option<Heard>,
+}
+
+/// What a recording holds besides its words.
+#[derive(Default)]
+pub struct Heard {
+    /// The same text, with a tag such as `[laughs]` where a sound was.
+    pub text: String,
+    pub words: Vec<Word>,
+    pub sounds: Vec<Sound>,
+    pub phrases: Vec<Phrase>,
+}
+
+/// A word and when it was heard, in seconds, to about a tenth. In Chinese and Japanese it is a token.
+pub struct Word {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
 }
 
 /// For work that nobody will stop.
@@ -166,6 +195,9 @@ const GUESSES: usize = 7;
 const WORD: usize = 8;
 const ROUND: usize = 16;
 
+/// Takes what [`Session::states`] finds: the start of a piece in seconds, the layer, and its rows.
+pub type Rows<'a> = dyn FnMut(f64, usize, &[f32]) -> Result<()> + 'a;
+
 /// The working memory for one clip at a time. Keep it for the next clip.
 pub struct Session<'a> {
     model: &'a Model,
@@ -175,6 +207,11 @@ pub struct Session<'a> {
     /// Where something close to the text is known, at most this many tokens of it are checked in one step. 0 for one token after
     /// the other. The texts are the same with any number.
     pub guesses: usize,
+    /// Finished clips: a second network that hears laughs and other sounds. The texts are the same with and without it.
+    pub sounds: Option<&'a sounds::Reader>,
+    /// Finished clips: also measure how everything was said. The texts are the same with and without it.
+    pub delivery: bool,
+    signal: Signal,
     rotary: encoder::Rotary,
     /// One for a short clip, up to [`TOGETHER`] for a long one.
     pieces: Vec<Piece>,
@@ -218,6 +255,7 @@ struct Piece {
     not: Option<(usize, u32)>,
     /// It stops at this many tokens at the latest.
     limit: usize,
+    sounds: Vec<Sound>,
 }
 
 impl Piece {
@@ -237,9 +275,11 @@ impl Piece {
                 watch: Watch::default(),
                 not: None,
                 limit: 0,
+                sounds: Vec::new(),
             });
         }
         let piece = &mut pieces[i];
+        piece.sounds.clear();
         (piece.seen, piece.done, piece.limit) = (0, true, model.config.max_tokens);
         (piece.guesses, piece.guessed, piece.not) = (Guesses::default(), 0, None);
         piece.watch.clear(false);
@@ -310,6 +350,30 @@ impl Piece {
     }
 }
 
+/// Words are said one after the other, but for a few tokens, often the first of a text, the decoder looks somewhere else, such as at the
+/// end of the sound. The longest row of starts that never falls stays. Every other word gets the start of the next one that stays, or
+/// of the last one.
+fn mend(starts: &mut [f64]) {
+    // For every length of a row the place of its last word, which is as early as possible, and for every word the one before it.
+    let (mut ends, mut before) = (Vec::<usize>::new(), vec![None; starts.len()]);
+    for i in 0..starts.len() {
+        let length = ends.partition_point(|&e| starts[e] <= starts[i]);
+        before[i] = length.checked_sub(1).map(|l| ends[l]);
+        match ends.get_mut(length) {
+            Some(end) => *end = i,
+            None => ends.push(i),
+        }
+    }
+    let Some(&last) = ends.last() else { return };
+    let (mut stays, mut next) = (Some(last), starts[last]);
+    for i in (0..starts.len()).rev() {
+        if stays == Some(i) {
+            (stays, next) = (before[i], starts[i]);
+        }
+        starts[i] = next;
+    }
+}
+
 /// How many tokens stay after a runaway, so that the text ends neither in the middle of a word nor, if possible, of a phrase. The
 /// tokens before `first` stay in any case.
 fn between_words(tokens: &[u32], first: usize, runaway: Runaway, tokenizer: &Tokenizer) -> usize {
@@ -336,6 +400,9 @@ impl<'a> Session<'a> {
             workers: (0..threads.max(1)).map(|_| Worker::default()).collect(),
             share: None,
             guesses: GUESSES,
+            sounds: None,
+            delivery: false,
+            signal: Signal::default(),
             rotary: encoder::Rotary::new(&model.config.encoder),
             pieces: Vec::new(),
             logits: Vec::new(),
@@ -446,26 +513,128 @@ impl<'a> Session<'a> {
     pub fn transcribe_like(&mut self, wav: &mut Wav, request: &Request, likely: &[Vec<u32>]) -> Result<Transcript> {
         let prompt = self.model.prompt(request)?;
         let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
+        let (mut starts, mut tagged, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+        let mut heard = (self.sounds.is_some() || self.delivery).then(Heard::default);
+        self.signal = Signal::default();
         while at < wav.len {
             let mut count = 0;
+            starts.clear();
             while at < wav.len && count < self.together() {
+                starts.push(at as f64 / audio::RATE as f64);
                 at += self.listen(count, wav, at, &prompt)?;
                 let likely = likely.get(tokens.len() + count).cloned();
                 self.pieces[count].guesses = Guesses::new(likely, self.guesses);
                 count += 1;
             }
             self.write(count, &NEVER);
-            for piece in &mut self.pieces[..count] {
+            for (piece, start) in self.pieces[..count].iter_mut().zip(&starts) {
                 texts.push(self.model.tokenizer.decode(&piece.tokens));
+                if let (Some(heard), Some(text)) = (&mut heard, texts.last()) {
+                    let written = &piece.tokens[prompt.len().min(piece.tokens.len())..];
+                    let words = self.model.tokenizer.words(text, written, request.spaced());
+                    let end = start + piece.frames as f64 * FRAME;
+                    let time = |token: usize| {
+                        let frame = piece.cache.frames().get(token);
+                        // The decoder looks a frame into the word.
+                        frame.map_or(end, |&f| start + f64::from(f.saturating_sub(1)) * FRAME)
+                    };
+                    let mut begin: Vec<f64> = words.iter().map(|w| time(w.1)).collect();
+                    mend(&mut begin);
+                    tagged.push(words.iter().zip(&begin).map(|(w, &s)| (w.0, s)).collect::<Vec<_>>());
+                    heard.words.extend((0..words.len()).map(|i| {
+                        let (at, first) = words[i];
+                        let (next, after) = words.get(i + 1).copied().unwrap_or((text.len(), written.len()));
+                        // The last token of a word is heard near its end.
+                        let last = time((after.max(first + 1) - 1).min(written.len().saturating_sub(1)));
+                        let (start, following) = (begin[i], begin.get(i + 1).copied().unwrap_or(end));
+                        Word {
+                            text: text[at..next].trim().to_owned(),
+                            start,
+                            end: last.min(following).max(start) + FRAME,
+                        }
+                    }));
+                    ends.push((heard.sounds.len(), end));
+                    heard.sounds.append(&mut piece.sounds);
+                }
                 tokens.push(std::mem::take(&mut piece.tokens));
             }
         }
+        if let Some(heard) = &mut heard {
+            if self.delivery {
+                let english = request.language.as_deref() == Some("en");
+                heard.phrases = delivery::phrases(&mut heard.words, &self.signal, english);
+            }
+            let mut last = 0.;
+            let tagged: Vec<String> = (0..texts.len())
+                .map(|i| {
+                    let (first, end) = ends[i];
+                    let next = ends.get(i + 1).map_or(heard.sounds.len(), |e| e.0);
+                    let mut tags: Vec<(f64, &str)> = heard.sounds[first..next]
+                        .iter()
+                        .map(|s| (s.start, s.tag.as_str()))
+                        .collect();
+                    let range = std::mem::replace(&mut last, end)..end;
+                    for phrase in heard.phrases.iter().filter(|p| range.contains(&p.start)) {
+                        tags.extend(phrase.manner.iter().map(|m| (phrase.start, *m)));
+                    }
+                    tags.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    sounds::with_tags(&texts[i], &tagged[i], &tags)
+                })
+                .collect();
+            heard.text = request.join(&tagged);
+        }
         Ok(Transcript {
+            heard,
             text: request.join(&texts),
             tokens,
             seconds: wav.len as f64 / audio::RATE as f64,
             alarms: live::Alarms::default(),
         })
+    }
+
+    /// Values in one row of the encoder.
+    pub fn width(&self) -> usize {
+        self.model.config.encoder.width
+    }
+
+    /// What the encoder has after some layers (in rising order, from 1 on), for every piece of a recording: its start in seconds, the
+    /// layer, and one row for every frame. Nothing after the last of these layers is computed. This is what a network for sounds is
+    /// trained on.
+    pub fn states(&mut self, wav: &mut Wav, layers: &[usize], out: &mut Rows<'_>) -> Result<()> {
+        let model = self.model;
+        let (mels, width) = (model.config.mels, model.config.encoder.width);
+        let known = |l: &usize| (1..=model.encoder.size.layers).contains(l);
+        if layers.is_empty() || !layers.is_sorted_by(|a, b| a < b) || !layers.iter().all(known) {
+            return Err("the layers are not in order, or not in this model".into());
+        }
+        let mut at = 0;
+        while at < wav.len {
+            let mut taken = (wav.len - at).min(chunk::LONGEST);
+            let longest = mel::frames(taken);
+            let size = model.encoder.space(encoder::frames(longest), longest).max(taken);
+            let arena = fresh(&mut Piece::fresh(&mut self.pieces, 0, model).arena, size);
+            wav.read(at, &mut arena[..taken])?;
+            if wav.len - at > taken {
+                taken = chunk::cut(&arena[..taken]);
+            }
+            let frames = mel::frames(taken);
+            if frames >= 2 {
+                let t = encoder::frames(frames);
+                let (samples, features) = arena.split_at_mut(model.encoder.features(t));
+                model.mel.run(&mut samples[..taken], &mut features[..frames * mels]);
+                let (mut input, mut below) = (Input::Mel(frames), 0);
+                for &layer in layers {
+                    let (rotary, workers) = (&mut self.rotary, &mut self.workers);
+                    model
+                        .encoder
+                        .run(input, below..layer, None, None, rotary, arena, workers, None, &NEVER);
+                    (input, below) = (Input::Ready(t), layer);
+                    out(at as f64 / audio::RATE as f64, layer, &arena[..t * width])?;
+                }
+            }
+            at += taken;
+        }
+        Ok(())
     }
 
     /// Encodes at most 35 s from sample `at` on, as piece `i`. Returns how many samples that were.
@@ -494,10 +663,14 @@ impl<'a> Session<'a> {
         let frames = mel::frames(taken);
         // The deviation of a single frame does not exist.
         if frames < 2 {
+            piece.frames = 0;
             return Ok(taken);
         }
         // The samples lie where the first layer will write its results. Nobody needs them by then.
         let t = encoder::frames(frames);
+        if self.delivery {
+            self.signal.add(&arena[..taken]);
+        }
         let (samples, features) = arena.split_at_mut(model.encoder.features(t));
         let features = &mut features[..frames * mels];
         model.mel.run(&mut samples[..taken], features);
@@ -505,12 +678,35 @@ impl<'a> Session<'a> {
         if let Some(trace) = &mut workers[0].trace {
             trace.put("mel", mels, 0, features);
         }
-        let (input, layers) = (Input::Mel(frames), 0..model.encoder.size.layers);
+        let (mut input, mut layers) = (Input::Mel(frames), 0..model.encoder.size.layers);
         let rotary = &mut self.rotary;
-        let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
-        model
-            .encoder
-            .run(input, layers, self.share, None, rotary, arena, workers, shelf, &NEVER);
+        let seconds = at as f64 / audio::RATE as f64;
+        // The sounds are read between layers. The encoder goes on from the same rows, as in a live call.
+        let mut sum = Vec::new();
+        for (i, &layer) in self.sounds.iter().flat_map(|r| r.layers.iter().enumerate()) {
+            let below = layers.start..layer;
+            let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
+            model
+                .encoder
+                .run(input, below, self.share, None, rotary, arena, workers, shelf, &NEVER);
+            (input, layers) = (Input::Ready(t), layer..layers.end);
+            if let Some(reader) = self.sounds {
+                workers[0].start();
+                reader.take(i, &arena[..t * width], &mut sum, &mut workers[0].scratch);
+                workers[0].lap(Part::Sounds);
+            }
+        }
+        if !layers.is_empty() {
+            let shelf = self.limit.as_mut().map(|l| &mut l.shelf);
+            model
+                .encoder
+                .run(input, layers, self.share, None, rotary, arena, workers, shelf, &NEVER);
+        }
+        if let Some(reader) = self.sounds {
+            workers[0].start();
+            piece.sounds = reader.hear(sum, seconds, &mut workers[0].scratch);
+            workers[0].lap(Part::Sounds);
+        }
 
         // A copy for a moment is a tenth of the decoder's memory. Without it every piece would keep its frames to the end.
         let encoded = arena[..t * width].to_vec();
@@ -867,6 +1063,82 @@ mod tests {
         }
         println!("{runaways} of 24 texts ran away");
         assert!(runaways > 0);
+    }
+
+    #[test]
+    fn words_with_impossible_times_get_those_of_their_neighbours() {
+        let mended = |starts: &[f64]| {
+            let mut starts = starts.to_vec();
+            mend(&mut starts);
+            starts
+        };
+        assert_eq!(mended(&[5.68, 0.56, 0.8, 0.96]), [0.56, 0.56, 0.8, 0.96]);
+        assert_eq!(mended(&[1., 2., 9., 3., 3., 4.]), [1., 2., 3., 3., 3., 4.]);
+        assert_eq!(mended(&[1., 2., 3., 0.]), [1., 2., 3., 3.]);
+        assert_eq!(mended(&[1., 1., 2.]), [1., 1., 2.]);
+        assert_eq!(mended(&[7.]), [7.]);
+        assert!(mended(&[]).is_empty());
+        // A laugh in the middle stays there, although the first word seems to come last.
+        let (text, places) = ("But that was not all.", [0, 4, 9, 13, 17]);
+        let starts = mended(&[5.68, 0.56, 0.8, 0.96, 1.2]);
+        let words: Vec<(usize, f64)> = places.into_iter().zip(starts).collect();
+        let tagged = sounds::with_tags(text, &words, &[(0.9, "laughs")]);
+        assert_eq!(tagged, "But that was [laughs] not all.");
+        // Every other way to choose the words that stay keeps no more of them.
+        let mut seed = 5_u32;
+        for _ in 0..200 {
+            let starts: Vec<f64> = (0..9)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    f64::from(seed >> 29)
+                })
+                .collect();
+            let rises = |v: &[f64]| v.is_sorted();
+            let chosen = |set: u32| -> Vec<f64> { (0..9).filter(|i| set >> i & 1 == 1).map(|i| starts[i]).collect() };
+            let most = (0..1 << 9).map(chosen).filter(|v| rises(v)).map(|v| v.len()).max();
+            let after = mended(&starts);
+            let same = after.iter().zip(&starts).filter(|(a, b)| a == b).count();
+            assert!(rises(&after) && Some(same) >= most, "{starts:?} {after:?}");
+            assert!(after.iter().all(|a| starts.contains(a)));
+        }
+    }
+
+    /// Every token has the frame that the decoder looks at when it is asked for exactly this place in the text again, also after a
+    /// runaway, when a part of the text was taken back.
+    #[test]
+    fn words_keep_their_times_after_a_runaway() {
+        let (mut after, mut wrong) = (0, 0);
+        for format in [Format::F32, Format::Q4] {
+            let model = model(format);
+            let (mut session, mut again) = (Session::new(&model, 1), Session::new(&model, 1));
+            for clip in 0..12 {
+                // The text of a random model rarely goes on after a runaway, so an ordinary one is told that it ran away.
+                let text = session.answer(frames(clip), PROMPT.to_vec(), Guesses::default(), 30, &NEVER);
+                let text = text.unwrap().0;
+                let written = text.len() - PROMPT.len();
+                if written < 9 {
+                    continue;
+                }
+                let piece = &mut session.pieces[0];
+                (piece.tokens, piece.limit) = (text, PROMPT.len() + 40);
+                let round = Runaway::Round(PROMPT.len() + written / 3);
+                piece.turn_back(round, &model.tokenizer, model.config.end_token);
+                let (stay, _) = piece.not.unwrap();
+                assert!(session.write(1, &NEVER));
+                let (text, noted) = (&session.pieces[0].tokens, session.pieces[0].cache.frames());
+                assert_eq!(noted.len(), text.len() - PROMPT.len(), "{format:?}, clip {clip}");
+                for (at, &noted) in (PROMPT.len()..).zip(noted) {
+                    let before = text[..at].to_vec();
+                    again
+                        .answer(frames(clip), before, Guesses::default(), 1, &NEVER)
+                        .unwrap();
+                    after += usize::from(at >= stay);
+                    wrong += usize::from(again.pieces[0].cache.frames()[0] != noted);
+                }
+            }
+        }
+        println!("{after} tokens after a runaway, {wrong} with a wrong frame");
+        assert!(after > 50 && wrong == 0, "{after} {wrong}");
     }
 
     #[test]

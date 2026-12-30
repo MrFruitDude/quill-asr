@@ -20,9 +20,10 @@ pub enum Part {
     DecoderCross,
     DecoderFeedForward,
     DecoderOutput,
+    Sounds,
 }
 
-pub const PARTS: [Part; 12] = [
+pub const PARTS: [Part; 13] = [
     Part::Mel,
     Part::Subsampling,
     Part::FeedForward,
@@ -35,6 +36,7 @@ pub const PARTS: [Part; 12] = [
     Part::DecoderCross,
     Part::DecoderFeedForward,
     Part::DecoderOutput,
+    Part::Sounds,
 ];
 
 #[derive(Default)]

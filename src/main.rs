@@ -3,6 +3,7 @@ mod serve;
 use quill::audio::{RATE, Wav};
 use quill::kernels::Format;
 use quill::live::{Call, Steps};
+use quill::sounds::Reader;
 use quill::{Model, PARTS, Profile, Request, Result, Session, Trace, Transcript};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -22,6 +23,12 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
                     stays. The same texts. Needs a file from --pack (not live). The Nano model needs at least 32, or 44 with
                     several threads, and takes more time below about 55 (long recordings: 90)
   --json            one line of JSON per clip
+  --sounds FILE     finished clips, on trial, made for meetings: also hear laughs and coughs, and put [laughs] and [coughs] between
+                    the words. FILE holds the small network for it. With --json: the sounds and the words with their times. The
+                    words do not change
+  --delivery        finished clips: also measure how it was said, and put tags such as [whispers], [louder] or [slower] before a
+                    phrase. With --json: loudness, pitch, speed and pauses of every phrase
+  --states 3,6:DIR  write what the encoder has after these layers to DIR, a file per clip, instead of a text (tools/sounds)
   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
                     Without clips: serve calls over standard input and output (src/serve.rs)
   --wait            live: begin the final text only when the clip is over, not in every pause
@@ -51,6 +58,9 @@ struct Options {
     profile: bool,
     trace: Option<PathBuf>,
     pack: Option<PathBuf>,
+    sounds: Option<PathBuf>,
+    delivery: bool,
+    states: Option<(Vec<usize>, PathBuf)>,
     clips: Vec<(PathBuf, Request)>,
     /// The last one given, for calls that are served.
     request: Request,
@@ -72,6 +82,9 @@ fn options() -> Result<Options> {
         profile: false,
         trace: None,
         pack: None,
+        sounds: None,
+        delivery: false,
+        states: None,
         clips: Vec::new(),
         request: Request::default(),
     };
@@ -96,6 +109,16 @@ fn options() -> Result<Options> {
             "--share" => o.share = Some(value()?.parse()?),
             "--memory" => o.memory = Some(value()?.parse()?),
             "--json" => o.json = true,
+            "--sounds" => o.sounds = Some(value()?.into()),
+            "--delivery" => o.delivery = true,
+            "--states" => {
+                let text = value()?;
+                let (layers, folder) = text
+                    .split_once(':')
+                    .ok_or("--states needs layers and a folder, such as 3,6:DIR")?;
+                let layers: std::result::Result<_, _> = layers.split(',').map(str::parse).collect();
+                o.states = Some((layers?, folder.into()));
+            }
             "--live" => o.live = true,
             "--wait" => o.wait = true,
             "--steady" => o.steady = true,
@@ -142,6 +165,21 @@ fn options() -> Result<Options> {
     if o.live && o.memory.is_some() {
         return Err("--memory is only for finished clips: a live call needs all weights every two seconds".into());
     }
+    if let Some((_, folder)) = &o.states {
+        if o.memory.is_some() {
+            return Err("--states does not keep to --memory: use it without".into());
+        }
+        let mut files = std::collections::BTreeSet::new();
+        for (clip, _) in &o.clips {
+            if !files.insert(states_file(clip, folder)?) {
+                return Err(format!(
+                    "{}: --states would write the file of another clip again",
+                    clip.display()
+                )
+                .into());
+            }
+        }
+    }
     if let Some(memory) = o.memory
         && memory > usize::MAX >> 20
     {
@@ -162,6 +200,10 @@ fn run() -> Result<()> {
     }
     let start = Instant::now();
     let model = Model::open(&o.model, o.format)?;
+    let sounds = o.sounds.as_deref().map(Reader::open).transpose()?;
+    if sounds.as_ref().is_some_and(|r| !model.fits(r)) {
+        return Err("the file for sounds was made for another model".into());
+    }
     let loaded = start.elapsed().as_secs_f64();
     let mut session = Session::new(&model, if o.trace.is_some() { 1 } else { o.threads });
     if o.profile {
@@ -176,6 +218,10 @@ fn run() -> Result<()> {
     if o.live && o.share.is_some() {
         return Err("--share is only for finished clips".into());
     }
+    if o.live && (o.sounds.is_some() || o.delivery) {
+        return Err("--sounds and --delivery are only for finished clips so far".into());
+    }
+    (session.sounds, session.delivery) = (sounds.as_ref(), o.delivery);
     session.share = o.share;
     if let Some(memory) = o.memory {
         let least = session.least_memory().map_or(0, |bytes| (bytes + (1 << 19)) >> 20);
@@ -190,6 +236,12 @@ fn run() -> Result<()> {
         serve::serve(&model, &mut session, &o.request, o.steps, o.steady)?;
     }
     let (mut seconds, mut failed) = (0., false);
+    if let Some((layers, folder)) = &o.states {
+        for (path, _) in &o.clips {
+            states(&mut session, path, layers, folder).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        return Ok(());
+    }
     for (path, request) in &o.clips {
         let clip = Wav::open(path).and_then(|mut wav| match o.live {
             true => live(&o, &model, &mut session, path, &mut wav, request),
@@ -205,13 +257,38 @@ fn run() -> Result<()> {
         };
         seconds += clip.seconds;
         if o.json {
-            let line = serde_json::json!({
+            let mut line = serde_json::json!({
                 "file": path, "text": clip.text, "seconds": clip.seconds, "tokens": clip.tokens, "alarms": clip.alarms.all(),
                 "unheard": clip.alarms.unheard, "too_much": clip.alarms.too_much, "empty": clip.alarms.empty,
             });
+            if let Some(heard) = &clip.heard {
+                let round = |x: f64| (x * 100.).round() / 100.;
+                let sounds = heard.sounds.iter().map(|s| {
+                    let sure = round(s.confidence.into());
+                    serde_json::json!({"kind": s.kind, "start": round(s.start), "end": round(s.end), "confidence": sure})
+                });
+                let words = heard
+                    .words
+                    .iter()
+                    .map(|w| serde_json::json!({"text": w.text, "start": round(w.start), "end": round(w.end)}));
+                line["tagged"] = heard.text.as_str().into();
+                line["sounds"] = sounds.collect();
+                line["words"] = words.collect();
+                let phrases = heard.phrases.iter().map(|p| {
+                    serde_json::json!({
+                        "start": round(p.start), "end": round(p.end), "words": [p.words.start, p.words.end], "manner": p.manner,
+                        "level": round(p.level), "louder": round(p.louder), "pitch": round(p.pitch), "higher": round(p.higher),
+                        "lively": round(p.lively), "brighter": round(p.brighter), "speed": round(p.speed), "faster": round(p.faster), "voiced": round(p.voiced),
+                        "paused": round(p.paused), "before": round(p.before), "hesitations": p.hesitations,
+                    })
+                });
+                if o.delivery {
+                    line["phrases"] = phrases.collect();
+                }
+            }
             println!("{line}");
         } else {
-            println!("{}", clip.text);
+            println!("{}", clip.heard.as_ref().map_or(&clip.text, |h| &h.text));
         }
         if let (Some(file), Some(trace)) = (&o.trace, session.workers[0].trace.take()) {
             std::fs::write(file, trace.to_safetensors())?;
@@ -246,6 +323,40 @@ fn run() -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn states_file(clip: &Path, folder: &Path) -> Result<PathBuf> {
+    let name = clip.file_stem().ok_or("a clip without a name")?;
+    Ok(folder.join(name).with_extension("states"))
+}
+
+/// Writes one file for a clip, `NAME.states`: for every piece and layer all rows one after the other, in half precision. The line on
+/// standard output says how many frames each piece has and when it starts.
+fn states(session: &mut Session, path: &Path, layers: &[usize], folder: &Path) -> Result<()> {
+    let mut wav = Wav::open(path)?;
+    let mut file = std::io::BufWriter::new(std::fs::File::create(states_file(path, folder)?)?);
+    let (mut pieces, mut half) = (Vec::new(), Vec::new());
+    session.states(&mut wav, layers, &mut |start, layer, rows| {
+        half.resize(rows.len(), 0);
+        quill::kernels::f32_to_f16(rows, &mut half);
+        let bytes: Vec<u8> = half.iter().flat_map(|h: &u16| h.to_le_bytes()).collect();
+        std::io::Write::write_all(&mut file, &bytes)?;
+        if layer == layers[0] {
+            pieces.push((start, rows.len()));
+        }
+        Ok(())
+    })?;
+    std::io::Write::flush(&mut file)?;
+    let size = session.width();
+    let pieces: Vec<_> = pieces
+        .iter()
+        .map(|&(start, n)| serde_json::json!([start, n / size]))
+        .collect();
+    let line = serde_json::json!({
+        "file": path, "seconds": wav.len as f64 / RATE as f64, "layers": layers, "width": size, "pieces": pieces,
+    });
+    println!("{line}");
+    Ok(())
 }
 
 /// Plays a clip as if somebody were speaking right now, but as fast as the computer can.
@@ -294,6 +405,7 @@ fn live(
         tokens: Vec::new(),
         seconds: wav.len as f64 / RATE as f64,
         alarms: call.alarms,
+        heard: None,
     })
 }
 

@@ -129,6 +129,31 @@ impl Tokenizer {
         text.push_str(&String::from_utf8_lossy(&bytes));
         text.trim().to_owned()
     }
+
+    /// Where the words of `text` begin, which is what [`Tokenizer::decode`] makes of `tokens`: the byte, and the number of the
+    /// token. Without spaces between words (`spaced` as in [`join`]) every token that is whole characters counts as one.
+    pub fn words(&self, text: &str, tokens: &[u32], spaced: Option<bool>) -> Vec<(usize, usize)> {
+        let every = !spaced.unwrap_or_else(|| is_spaced(&[text]));
+        let (mut words, mut length) = (Vec::new(), 0);
+        for (i, &token) in tokens.iter().enumerate().filter(|t| *t.1 >= self.special) {
+            let piece = self.piece(token);
+            let letters = piece.strip_prefix(SPACE).unwrap_or(piece);
+            // Characters that came as single bytes make the lengths uncertain, so the word is looked up from here on.
+            if byte(piece).is_some() || letters.is_empty() {
+                continue;
+            }
+            let letters = letters.replace(SPACE, " ");
+            let Some(at) = text[length..].find(&letters).map(|at| at + length) else {
+                continue;
+            };
+            let first = words.is_empty() || text[..at].ends_with(char::is_whitespace);
+            if first || (every && letters.starts_with(char::is_alphanumeric)) {
+                words.push((if words.is_empty() { 0 } else { at }, i));
+            }
+            length = at + letters.len();
+        }
+        words
+    }
 }
 
 /// The value of a piece like `<0xE2>`.
@@ -140,11 +165,14 @@ fn byte(piece: &str) -> Option<u8> {
 /// Joins the texts of the pieces of a long recording. `None` for `spaced` decides by the script.
 pub fn join(parts: &[String], spaced: Option<bool>) -> String {
     let parts: Vec<&str> = parts.iter().map(String::as_str).filter(|p| !p.is_empty()).collect();
-    let spaced = spaced.unwrap_or_else(|| {
-        let letters = || parts.iter().flat_map(|p| p.chars()).filter(|c| c.is_alphabetic());
-        2 * letters().filter(|&c| is_chinese_or_japanese(c)).count() <= letters().count()
-    });
+    let spaced = spaced.unwrap_or_else(|| is_spaced(&parts));
     parts.join(if spaced { " " } else { "" })
+}
+
+/// Whether the script has spaces between words.
+fn is_spaced(parts: &[&str]) -> bool {
+    let letters = || parts.iter().flat_map(|p| p.chars()).filter(|c| c.is_alphabetic());
+    2 * letters().filter(|&c| is_chinese_or_japanese(c)).count() <= letters().count()
 }
 
 fn is_chinese_or_japanese(c: char) -> bool {
@@ -163,6 +191,20 @@ mod tests {
         assert_eq!(t.decode(&[0, 1, 5, 2, 3, 4]), "So 5€");
         assert_eq!(t.decode(&[2, 1]), "\u{fffd} So");
         assert_eq!(t.find("▁5"), Some(5));
+    }
+
+    #[test]
+    fn words_are_found_in_the_text() {
+        let pieces = [
+            "<|en|>", "▁So", "me", "▁", "5", "<0xE2>", "<0x82>", "<0xAC>", ".", "▁So", "東京", "は",
+        ];
+        let t = Tokenizer::new(pieces.into_iter(), 1);
+        let words = |tokens: &[u32], spaced| t.words(&t.decode(tokens), tokens, spaced);
+        assert_eq!(t.decode(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), "Some 5€. So");
+        assert_eq!(words(&[1, 2, 3, 4, 5, 6, 7, 8, 9], None), [(0, 0), (5, 3), (11, 8)]);
+        assert_eq!(words(&[0, 1, 9, 9], None), [(0, 1), (3, 2), (6, 3)]);
+        assert_eq!(words(&[10, 11, 8, 10], None), [(0, 0), (6, 1), (10, 3)]);
+        assert!(words(&[], None).is_empty() && words(&[0], None).is_empty());
     }
 
     #[test]

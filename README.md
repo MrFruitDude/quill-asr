@@ -134,10 +134,22 @@ Useful options:
 | `--clean` | leaves out hesitations and repetitions |
 | `--threads 4` | faster, at the price of more processor time in total |
 | `--memory 64` | runs in about 64 MiB, weights included, with the same words. They are read from the disk again for every recording, about 230 MB however short it is, so many short clips take much longer, and the file leaves the system's cache. Below about 55 (long recordings: 90) a part is read again for every word, and the disk decides how long it takes; on btrfs and squashfs that is slow. The Nano model needs at least 32, or 44 with several threads. Not for live calls |
+| `--sounds FILE`, `--delivery` | laughs, coughs and the way something was said, see below |
 | `--json`, `--profile` | details per recording, processor time per part |
 | `--live` | plays recordings as live calls. Without recordings it serves calls over standard input and output, see [src/serve.rs](src/serve.rs) |
 
 Run `quill --help` for all of them.
+
+## More than words
+
+For finished recordings Quill can also say what else is to be heard. Both are off unless asked for, and the words are the same with and without them.
+
+- **`--sounds FILE`** (on trial, made for meetings) puts the tags `[laughs]` and `[coughs]` between the words, where they were heard. It needs a small second network, which [tools/sounds](tools/sounds/README.md) describes with its results: good for laughs in meetings like those it was trained on, not reliable elsewhere yet. No trained file is published.
+- **`--delivery`** measures how something was said, by rules and without training: loudness, pitch, speed, pauses and hesitations of every phrase, each against what was usual in the recording so far. Clear cases get a tag, such as `[louder]`, `[quietly]` or `[slower]`. There is no tag for a raised voice: rules that rarely err found only one in seven. This needs one voice per recording. With several people on one microphone the next speaker may simply have another voice. Whispering among other voices is not recognised.
+
+With `--json` a recording also gets `tagged` (the text with tags), `sounds` (kind, start, end, confidence), `words` (with start and end) and `phrases` (all measured values). On a server with AVX2 the first costs 0.3% and the second 0.5% more processor time. The times of words, and with them the places of tags, are least sure in clips of a few seconds: against words timed by hand in short clips from meetings, up to 4% of the first words were more than 1 s off.
+
+**Quill does not guess emotions so far.** A laugh or a louder voice can be heard and checked. For feelings we found no recordings of real, unacted speech with labels that may be used freely, and people often disagree about them. Before you infer them from these values, look at the law: in the European Union that is forbidden for people at work or in education, except for medical or safety reasons (AI Act, article 5(1)(f)). This is not legal advice.
 
 ## How it works
 
