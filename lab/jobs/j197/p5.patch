@@ -1,0 +1,13 @@
+diff --git a/src/kernels/avx2_blocks.rs b/src/kernels/avx2_blocks.rs
+index 6b9b9d4..79eedb0 100644
+--- a/src/kernels/avx2_blocks.rs
++++ b/src/kernels/avx2_blocks.rs
+@@ -202,7 +202,7 @@ unsafe fn block_4x24(x: *const u8, block: &Block, xs: *const f32, chunks: usize,
+             "vmovdqa ymm9, ymm0",
+             "vmovdqa ymm10, ymm1",
+             "vmovdqa ymm11, ymm2",
+-            ".p2align 5",
++            ".p2align 6",
+             "2:",
+             step!("0"),
+             step!("1"),
