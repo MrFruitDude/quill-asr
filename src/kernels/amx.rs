@@ -13,7 +13,7 @@
 
 use super::avx2::CHUNK;
 use super::avx512::quantize_row;
-use super::vnni::{BASE_BYTES, NR, SCALE_BYTES, block_bytes, panel_bytes};
+use super::vnni::{BASE_BYTES, BLOCKS, NR, SCALE_BYTES, block_bytes, panel_bytes};
 use super::*;
 use std::arch::asm;
 use std::arch::x86_64::*;
@@ -24,8 +24,6 @@ const TILE: usize = 16;
 const TILE_BYTES: usize = 1024;
 /// Fewer rows than this are not worth a tile.
 pub(super) const LEAST_ROWS: usize = 4;
-/// Blocks of inputs that stay in the first-level cache while all outputs pass by.
-const BLOCKS: usize = 6;
 
 pub(super) fn supported() -> bool {
     static FOUND: OnceLock<bool> = OnceLock::new();

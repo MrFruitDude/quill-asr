@@ -28,7 +28,7 @@
 mod bytes;
 pub mod scalar;
 
-pub use bytes::{Bytes, return_large_blocks};
+pub use bytes::{Bytes, Disk, Page, return_large_blocks};
 
 #[cfg(target_arch = "x86_64")]
 mod amx;
@@ -58,6 +58,8 @@ use std::sync::OnceLock;
 pub const X_BLOCK: usize = 128;
 /// Keys and values can be prepared in parts of whole multiples of this many frames.
 pub const PACK_FRAMES: usize = 16;
+/// Every backend but `scalar` stores this many rows of a matrix together, or a whole fraction of them, so a matrix can be cut there.
+pub const CUT_ROWS: usize = 96;
 /// Largest `|sw|` for each quantized format.
 pub const Q4_SW_MAX: i32 = 16384;
 pub const Q8_SW_MAX: i32 = 2048;
@@ -426,7 +428,7 @@ pub struct Packed {
     backend: &'static Backend,
     /// What AVX2 found out about each block of Q4 weights (24 outputs x 128 inputs) when it first used it.
     #[cfg(target_arch = "x86_64")]
-    marks: Vec<std::sync::atomic::AtomicU8>,
+    marks: std::sync::Arc<[std::sync::atomic::AtomicU8]>,
 }
 
 impl Packed {
@@ -442,7 +444,7 @@ impl Packed {
                 Format::Q4 => (0..rows.div_ceil(avx2::NR) * cols.div_ceil(X_BLOCK))
                     .map(|_| Default::default())
                     .collect(),
-                _ => Vec::new(),
+                _ => Default::default(),
             },
         }
     }
@@ -509,6 +511,11 @@ impl Packed {
         Packed::new(backend, rows, cols, format, data)
     }
 
+    /// A matrix with nothing in it, for somebody who only writes the weights down.
+    pub fn none() -> Packed {
+        Packed::new(best(), 0, 0, Format::F32, Bytes::from_slice(&[]))
+    }
+
     /// Weights that were packed earlier with the same [`Packed::layout`], used in place from a memory-mapped file.
     /// They must start on a 64-byte boundary.
     pub fn from_bytes(data: Bytes, rows: usize, cols: usize, format: Format) -> Result<Packed, String> {
@@ -539,6 +546,28 @@ impl Packed {
     /// The same bytes with their owner.
     pub fn bytes(&self) -> &Bytes {
         &self.data
+    }
+
+    /// The same matrix in `copy`, which holds what `from` holds, see [`Bytes::over`].
+    pub fn over(&self, from: &Bytes, copy: &Bytes) -> Packed {
+        Packed {
+            data: self.data.over(from, copy),
+            #[cfg(target_arch = "x86_64")]
+            marks: self.marks.clone(),
+            ..*self
+        }
+    }
+
+    /// Some of the rows as a matrix of their own, in the same place. They start at a multiple of [`CUT_ROWS`] and end at one or
+    /// with the matrix. `None` if this backend stores the rows in another way.
+    pub fn cut(&self, rows: Range<usize>) -> Option<Packed> {
+        let ends = rows.end == self.rows || rows.end.is_multiple_of(CUT_ROWS);
+        if self.backend.name == scalar::BACKEND.name || !rows.start.is_multiple_of(CUT_ROWS) || !ends {
+            return None;
+        }
+        let place = |rows| (self.backend.byte_len)(rows, self.cols, self.format);
+        let data = self.data.part(place(rows.start)..place(rows.end))?;
+        Some(Packed::new(self.backend, rows.len(), self.cols, self.format, data))
     }
 
     /// The real weights of one output, for a token embedding that shares its matrix with the output layer.

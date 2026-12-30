@@ -114,12 +114,13 @@ def main():
     class Raw(qsim.Model):
         def __init__(self):
             self.w = qsim.Weights(f"{model_dir}/model.safetensors")
+            self.size = qsim.Sizes(f"{model_dir}/model.safetensors")
 
     m = Raw()
     tmp = out + ".part"
     f = open(tmp, "wb+")
     # The header's place comes first, so that offsets are known while writing. It is filled in at the end.
-    room = 1 << 17
+    room = (enc + dec + 4) * 4096
     f.write(b"\0" * room)
     tensors = {}
 

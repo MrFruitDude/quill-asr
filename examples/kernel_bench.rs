@@ -80,12 +80,17 @@ fn weights(n: usize, seed: u64) -> Vec<f32> {
 
 fn products(b: &Bench, backend: &'static Backend) {
     // The matrices as the engine stacks them. It works on 32 frames at a time in the encoder and one token in the decoder.
-    let encoder: [(usize, usize, &[usize]); 5] = [
+    let encoder: [(usize, usize, &[usize]); 9] = [
         (768, 4608, &[6, 12, 16, 25, 32, 40, 128]),
         (2304, 768, &[6, 12, 16, 25, 32, 40, 128]),
         (768, 2304, &[32]),
         (768, 768, &[32]),
         (4096, 768, &[32]),
+        // The larger model.
+        (1280, 7680, &[16, 32, 48, 64]),
+        (3840, 1280, &[16, 32, 48, 64]),
+        (1280, 3840, &[32]),
+        (1280, 1280, &[32]),
     ];
     let decoder: [(usize, usize, &[usize]); 4] = [
         (1024, 6144, &[1, 2, 3, 4, 6]),
@@ -142,8 +147,7 @@ fn mapped(b: &Bench) {
 }
 
 /// A whole feed-forward step of the encoder: its three parts one after the other, and in one pass where there is such a way.
-fn feed_forward(b: &Bench) {
-    let (width, inner) = (768, 2304);
+fn feed_forward(b: &Bench, width: usize, inner: usize) {
     let name = |n: usize, how: &str| format!("Q4 feed-forward {width} n={n} {how}");
     let ns = [12, 16, 32, 48, 64];
     if !ns
@@ -204,6 +208,7 @@ fn helpers(b: &Bench, be: &'static Backend) {
         (32, 125, 96),
         (32, 312, 96),
         (32, 438, 96),
+        (32, 300, 160),
         (1, 125, 128),
         (1, 312, 128),
         (1, 438, 128),
@@ -299,6 +304,7 @@ fn main() {
     memory(&b);
     products(&b, backend);
     mapped(&b);
-    feed_forward(&b);
+    feed_forward(&b, 768, 2304);
+    feed_forward(&b, 1280, 3840);
     helpers(&b, backend);
 }

@@ -23,6 +23,7 @@ pub struct ModelFile {
     portable: bool,
     index: Value,
     data: Bytes,
+    file: File,
 }
 
 impl ModelFile {
@@ -33,7 +34,8 @@ impl ModelFile {
     }
 
     pub fn open(path: &Path) -> Result<ModelFile> {
-        let data = Bytes::map(&File::open(path)?)?;
+        let file = File::open(path)?;
+        let data = Bytes::map(&file)?;
         let bytes = data.as_slice();
         if bytes.get(..8) != Some(MAGIC) {
             return Err("not a quill file".into());
@@ -56,7 +58,13 @@ impl ModelFile {
             portable,
             index,
             data,
+            file,
         })
+    }
+
+    /// The file itself, if its parts can be used as they are.
+    pub fn into_file(self) -> Option<File> {
+        (!self.portable).then_some(self.file)
     }
 
     fn bytes(&self, name: &str, kind: &str) -> Result<(Bytes, &Value)> {
@@ -168,7 +176,8 @@ impl Source for ModelFile {
     }
 }
 
-/// A source that writes down everything that is asked of it. Loading a model through it makes the file.
+/// A source that writes down everything that is asked of it. Loading a model through it makes the file. The matrices of that model
+/// are empty, so that never more than one of them is in memory: all together would be as large as the file.
 pub struct Recorder<'a, S> {
     source: &'a S,
     file: RefCell<BufWriter<File>>,
@@ -242,7 +251,7 @@ impl<S: Source> Source for Recorder<'_, S> {
         let w = self.source.matrix(name, rows, cols)?;
         let kind = format!("{:?}", w.format());
         self.put(name, w.as_bytes(), json!({"type": kind, "rows": rows, "cols": cols}))?;
-        Ok(w)
+        Ok(Packed::none())
     }
 
     fn vector(&self, name: &str, len: usize) -> Result<Bytes> {
