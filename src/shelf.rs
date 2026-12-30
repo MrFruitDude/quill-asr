@@ -171,6 +171,18 @@ impl Shelf {
     }
 }
 
+/// How often this process had to wait for a page that was not in memory. Always 0 where the system does not say.
+pub fn page_reads() -> u64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // The name of the program comes in brackets and can hold anything. The tenth number after it is the one.
+    let numbers = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+    numbers
+        .split_whitespace()
+        .nth(9)
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
 /// [`kernels::matmul`] with a matrix that may have been left on the disk.
 pub fn product(
     w: &Packed,
@@ -236,4 +248,18 @@ fn cut(weight: &Packed, size: usize) -> Vec<Piece> {
             read: false,
         }]
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn page_reads_are_the_number_that_the_system_calls_so() {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let after = stat.split(')').next_back().unwrap();
+        let fields: Vec<&str> = after.split_whitespace().collect();
+        // One letter for the state and then many numbers. All faults stand two places before those that had to read.
+        assert!(fields.len() > 40 && fields[0].len() == 1);
+        let all: u64 = fields[7].parse().unwrap();
+        assert!(all > 0 && super::page_reads() <= all);
+    }
 }

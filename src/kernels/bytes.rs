@@ -2,6 +2,7 @@
 //! A mapped file is read in place: every process that uses it shares one copy.
 //! [`Disk`] reads parts of the same file past the system's cache, for a process that must not hold all of it.
 use std::fs::File;
+use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -55,35 +56,10 @@ fn pages_as_bytes_mut(pages: &mut [Page]) -> &mut [u8] {
 
 /// A file that is mapped too, opened a second time to be read piece by piece. On Linux the pieces come straight from the disk and
 /// never enter the system's cache, where they would count as memory of this process and push out what is still needed.
-pub struct Disk {
-    file: File,
-    /// Take what is in memory already from there, see [`may_ask`]. A test can want something else.
-    pub in_place: bool,
-}
-
-/// Whether the system tells this process which parts of the file are in memory. To protect others it says "all of them" about a file
-/// that the process neither owns nor may write, such as one that was installed by root. Believing that would bring the whole file
-/// into this process's memory. A file of our own that is write-protected counts as unknown too, which only costs reading it.
-fn may_ask(file: &File) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        unsafe extern "C" {
-            fn faccessat(folder: i32, path: *const std::ffi::c_char, mode: i32, flags: i32) -> i32;
-        }
-        const AT_FDCWD: i32 = -100;
-        const W_OK: i32 = 2;
-        const AT_EACCESS: i32 = 0x200;
-        let path = std::ffi::CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
-        // SAFETY: the function's signature in unistd.h, and a path that ends with a zero and lives during the call.
-        path.is_ok_and(|path| unsafe { faccessat(AT_FDCWD, path.as_ptr(), W_OK, AT_EACCESS) } == 0)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = file;
-        false
-    }
-}
+///
+/// It never asks whether a part is in memory already. The answer cannot tell what others hold from what this process brought in
+/// itself, and it can be wrong a moment later.
+pub struct Disk(File);
 
 impl Disk {
     /// `file` once more, so it is the same one even if another has taken its name.
@@ -96,16 +72,10 @@ impl Disk {
             let direct = File::options().read(true).custom_flags(O_DIRECT).open(path);
             // Not every file system can do it.
             if let Ok(direct) = direct {
-                return Ok(Disk {
-                    file: direct,
-                    in_place: may_ask(file),
-                });
+                return Ok(Disk(direct));
             }
         }
-        Ok(Disk {
-            file: file.try_clone()?,
-            in_place: may_ask(file),
-        })
+        Ok(Disk(file.try_clone()?))
     }
 
     /// Puts the bytes `place` of the file into `buffer`, which is used again and again. Returns where in it they start.
@@ -126,14 +96,38 @@ impl Disk {
         let bytes = &mut pages_as_bytes_mut(buffer)[..count * PAGE];
         let mut got = 0;
         while got < need {
-            match self.file.read_at(&mut bytes[got..], (from + got) as u64) {
-                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            match self.0.read_at(&mut bytes[got..], (from + got) as u64) {
+                Ok(0) => {
+                    let what = "the file with the weights is shorter than it was";
+                    return Err(Error::new(ErrorKind::UnexpectedEof, what));
+                }
                 Ok(n) => got += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(Error::new(e.kind(), format!("the weights cannot be read: {e}"))),
             }
         }
+        // Whole pages: the system leaves one alone of which only a part is named.
+        self.forget(from, count * PAGE);
         Ok(place.start - from)
+    }
+
+    /// Some file systems cannot read past the cache, or do it only for some files. What was read is in our buffer now, so its pages
+    /// have to go: they are read again for every token, look important for that, and would push out the weights that stay. The
+    /// system keeps pages that another process has mapped.
+    #[cfg(unix)]
+    fn forget(&self, from: usize, length: usize) {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe extern "C" {
+                fn posix_fadvise(file: i32, from: i64, length: i64, advice: i32) -> i32;
+            }
+            const DONTNEED: i32 = 4;
+            // SAFETY: the function's signature in fcntl.h with 64-bit offsets, and an open file. It is only advice.
+            let _ = unsafe { posix_fadvise(self.0.as_raw_fd(), from as i64, length as i64, DONTNEED) };
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let _ = (from, length);
     }
 
     #[cfg(not(unix))]
@@ -141,18 +135,20 @@ impl Disk {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 
-    /// `part` of the mapped file for use right now, and the buffer if it was not needed. What is in memory already, because another
-    /// process holds it, is used in place, and so is everything if reading fails.
+    /// A copy of `part` of the mapped file. If reading fails, the part itself, and the buffer back.
     pub fn bring(&self, part: &Bytes, mut buffer: Vec<Page>) -> (Bytes, Option<Vec<Page>>) {
-        if self.in_place && part.cached() {
-            return (part.clone(), Some(buffer));
-        }
         match self.fill(part.place(), &mut buffer) {
             Ok(start) => (Bytes::from_pages(buffer, start..start + part.len()), None),
             Err(e) => {
                 // Said once: the map may still have the answer, but if the disk is broken the system ends the program without a word.
                 static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| eprintln!("{e}. Using the mapped file, which can take more memory"));
+                SAID.call_once(|| {
+                    // Not `eprintln`, which ends the thread if nobody listens any more.
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "{e}. Using the mapped file, which can take more memory"
+                    );
+                });
                 (part.clone(), Some(buffer))
             }
         }
@@ -206,30 +202,6 @@ impl Bytes {
     /// Where they are in their file, or in their memory.
     pub fn place(&self) -> Range<usize> {
         self.range.clone()
-    }
-
-    /// Whether all of them are in memory right now, so that using them in place reads nothing from the disk. False if the
-    /// system does not say, but see [`may_ask`].
-    pub fn cached(&self) -> bool {
-        match &self.owner {
-            Owner::Memory(_) => true,
-            #[cfg(target_os = "linux")]
-            Owner::File(map) => {
-                unsafe extern "C" {
-                    fn mincore(start: *mut std::ffi::c_void, length: usize, pages: *mut u8) -> i32;
-                }
-                // Pages of the system can be larger than ours. Then too much is asked for, and the last answers stay 1.
-                let first = self.range.start / (64 << 10) * (64 << 10);
-                let length = self.range.end - first;
-                let mut pages = vec![1u8; length.div_ceil(PAGE)];
-                // SAFETY: the range lies inside the map, whose start is on a page and so is `first` with pages of up to 64 KB, and
-                // there is one byte for each page. Nothing but `pages` is written.
-                let failed = unsafe { mincore(map.as_ptr().add(first).cast_mut().cast(), length, pages.as_mut_ptr()) };
-                failed == 0 && pages.iter().all(|p| p & 1 == 1)
-            }
-            #[cfg(not(target_os = "linux"))]
-            Owner::File(_) => false,
-        }
     }
 
     pub fn from_f32(values: Vec<f32>) -> Bytes {

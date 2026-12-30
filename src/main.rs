@@ -18,8 +18,9 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --threads 1       threads for the encoder
   --bits 32         32, 8 or 4 bits per weight, for a folder
   --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
-  --memory 64       run in about so many MiB, at least 32, weights included: they are read from the disk when they are needed, and
-                    what fits stays. The same texts. Below about 55 (long recordings: 90) it takes more time. Needs a file from --pack
+  --memory 64       run in about so many MiB, weights included: they are read from the disk when they are needed, and what fits
+                    stays. At least 32, and 3 for every further thread. The same texts. Below about 55 (long recordings: 90) it
+                    takes more time. Needs a file from --pack (not live)
   --json            one line of JSON per clip
   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
                     Without clips: serve calls over standard input and output (src/serve.rs)
@@ -93,14 +94,7 @@ fn options() -> Result<Options> {
                 }
             }
             "--share" => o.share = Some(value()?.parse()?),
-            "--memory" => {
-                let bytes = value()?.parse::<usize>()?.checked_mul(1 << 20);
-                o.memory = Some(
-                    bytes
-                        .filter(|&b| b >= 32 << 20)
-                        .ok_or("--memory: at least 32, in MiB")?,
-                );
-            }
+            "--memory" => o.memory = Some(value()?.parse()?),
             "--json" => o.json = true,
             "--live" => o.live = true,
             "--wait" => o.wait = true,
@@ -145,6 +139,19 @@ fn options() -> Result<Options> {
     if o.model.as_os_str().is_empty() || (o.clips.is_empty() && o.pack.is_none() && !o.live) {
         return Err(USAGE.into());
     }
+    let least = o.threads.saturating_sub(1).saturating_mul(3).saturating_add(32);
+    if o.live && o.memory.is_some() {
+        return Err("--memory is only for finished clips: a live call needs all weights every two seconds".into());
+    }
+    if let Some(memory) = o.memory {
+        if memory < least {
+            let threads = o.threads.max(1);
+            return Err(format!("--memory {memory}: with {threads} threads it needs at least {least}").into());
+        }
+        if memory > usize::MAX >> 20 {
+            return Err(format!("--memory {memory} is too much: it counts in MiB").into());
+        }
+    }
     o.request = request;
     Ok(o)
 }
@@ -176,7 +183,7 @@ fn run() -> Result<()> {
     }
     session.share = o.share;
     if let Some(memory) = o.memory {
-        session.limit_memory(memory)?;
+        session.limit_memory(memory << 20)?;
     }
     session.guesses = o.guesses.unwrap_or(session.guesses);
     if o.live && o.clips.is_empty() {

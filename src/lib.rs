@@ -149,6 +149,10 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 const TOGETHER: usize = 4;
 /// What a process takes besides weights, sound and text: its code, small buffers and what the system keeps about it.
 const OWN: usize = 4 << 20;
+/// More pages than this from the disk in one step are a sign that too much was to stay.
+const SOME_READS: u64 = 8;
+/// So many bytes fewer stay then.
+const LESS: usize = 2 << 20;
 /// For 35 s of speech this many tokens are enough, nearly always.
 const USUAL: usize = 128;
 /// Tokens that are guessed and checked in one step, so that it has 8 rows. More rows are hardly cheaper, and a mistake wastes more.
@@ -174,6 +178,11 @@ pub struct Session<'a> {
 struct Limit {
     bytes: usize,
     shelf: Shelf,
+    /// Bytes that turned out to be missing: the system had taken away weights that were to stay.
+    missing: usize,
+    /// See [`shelf::page_reads`], and whether the next step may read, because the weights that stay have to come in first.
+    reads: u64,
+    loading: bool,
     /// What sound and text took when the shelf was last planned.
     used: Option<usize>,
 }
@@ -272,23 +281,24 @@ impl<'a> Session<'a> {
     ///
     /// Encoder layers are then read from the disk for every piece of sound, one ahead of the arithmetic, and forgotten again. If the
     /// decoder does not fit either, a part of it is read again for every token, so the time depends on the disk. The model has to be
-    /// a file made by [`Model::pack`]. What another process holds in the system's cache is used from there.
+    /// a file made by [`Model::pack`]. It is read even if another process holds it in the system's cache.
+    ///
+    /// For finished clips. What a live [`live::Call`] keeps is not counted, and it would read all weights again every two seconds.
     ///
     /// About 32 MiB is the least for the Nano model: two layers of the encoder are always in memory, later the attention matrices of the
-    /// decoder. With less it takes what it needs.
+    /// decoder. Every further thread takes 3 more. With less it takes what it needs.
     pub fn limit_memory(&mut self, bytes: usize) -> Result<()> {
         let file = self.model.file.as_ref();
         let file = file.ok_or("a limit for the memory needs a file made with --pack")?;
-        self.read_from(Disk::new(file)?, bytes);
-        Ok(())
-    }
-
-    fn read_from(&mut self, disk: Disk, bytes: usize) {
         self.limit = Some(Limit {
             bytes,
-            shelf: Shelf::new(Arc::new(disk)),
+            shelf: Shelf::new(Arc::new(Disk::new(file)?)),
+            missing: 0,
+            reads: 0,
+            loading: true,
             used: None,
         });
+        Ok(())
     }
 
     /// How many pieces of a long recording can be written at the same time, with the whole decoder in memory if possible.
@@ -320,9 +330,22 @@ impl<'a> Session<'a> {
         let pieces = self.pieces.iter().map(|p| 4 * p.arena.len() + p.cache.memory());
         let used = pieces.sum::<usize>() + 4 * self.logits.len();
         if limit.used != Some(used) {
-            let room = limit.bytes.saturating_sub(OWN + used);
+            let room = limit.bytes.saturating_sub(OWN + limit.missing + used);
             self.model.decoder.fit(room, &mut limit.shelf);
-            limit.used = Some(used);
+            (limit.used, limit.loading) = (Some(used), true);
+        }
+    }
+
+    /// After a step of the decoder. Weights that stay are read once. If pages come from the disk again after that, the system needs
+    /// more memory than was thought, and one page pushes out the next in every step. Then a little less stays from now on.
+    fn learn_room(&mut self) {
+        let Some(limit) = &mut self.limit else { return };
+        let reads = shelf::page_reads();
+        let again = !limit.loading && reads > limit.reads + SOME_READS;
+        (limit.reads, limit.loading) = (reads, false);
+        if again && limit.missing < self.model.decoder.weights() {
+            limit.missing += LESS;
+            limit.used = None;
         }
     }
 
@@ -411,6 +434,12 @@ impl<'a> Session<'a> {
         }
         let size = model.decoder.space(t);
         model.decoder.begin(&encoded, fresh(&mut piece.arena, size), workers);
+        // The text is written by one thread. What the others worked in is of no use to it.
+        if self.limit.is_some() {
+            for w in workers.iter_mut().skip(1) {
+                (w.space, w.scratch) = (Vec::new(), Default::default());
+            }
+        }
         (piece.memory, piece.frames, piece.done) = (size, t, false);
         Ok(taken)
     }
@@ -505,7 +534,11 @@ impl<'a> Session<'a> {
         if let Some(limit) = &mut self.limit {
             limit.used = None;
         }
+        let mut first = true;
         loop {
+            if !std::mem::take(&mut first) {
+                self.learn_room();
+            }
             self.make_room();
             let pieces = &mut self.pieces[..count];
             pieces.iter_mut().filter(|p| !p.done).for_each(Piece::guess);
@@ -613,39 +646,35 @@ mod tests {
             let model = Model::open(&path, format).unwrap();
             std::fs::remove_file(&path).unwrap();
             let decoder = model.decoder.weights();
-            for in_place in [true, false] {
-                for threads in [1, 3] {
-                    let mut plain = Session::new(&model, threads);
-                    let mut small = Session::new(&model, threads);
-                    // From nothing up to all of the decoder stays in memory.
-                    let some = (0..8).map(|i| OWN + i * decoder / 4);
-                    let limits = some.chain([0, usize::MAX]);
-                    for limit in limits {
-                        let mut disk = Disk::new(model.file.as_ref().unwrap()).unwrap();
-                        disk.in_place = in_place;
-                        small.read_from(disk, limit);
-                        for clip in 0..3 {
-                            let count = 100 + 90 * clip;
-                            let mels = Random::numbers(&format!("mel {clip}"), count * 16);
-                            let encode = |session: &mut Session| {
-                                let fill = |to: &mut [f32]| to.copy_from_slice(&mels);
-                                session.encode(count, fill, 0..3, None, &NEVER).unwrap().to_vec()
-                            };
-                            let (want, got) = (encode(&mut plain), encode(&mut small));
-                            assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()));
-                            let write = |session: &mut Session, ahead| {
-                                let guesses = Guesses::new([vec![5; 20]], ahead);
-                                session
-                                    .answer(want.clone(), PROMPT.to_vec(), guesses, 50, &NEVER)
-                                    .unwrap()
-                            };
-                            for ahead in [0, 7] {
-                                assert_eq!(
-                                    write(&mut plain, ahead),
-                                    write(&mut small, ahead),
-                                    "{format:?}, {limit}"
-                                );
-                            }
+            for threads in [1, 3] {
+                let mut plain = Session::new(&model, threads);
+                let mut small = Session::new(&model, threads);
+                // From nothing up to all of the decoder stays in memory.
+                let some = (0..8).map(|i| OWN + i * decoder / 4);
+                let limits = some.chain([0, usize::MAX]);
+                for limit in limits {
+                    small.limit_memory(limit).unwrap();
+                    for clip in 0..3 {
+                        let count = 100 + 90 * clip;
+                        let mels = Random::numbers(&format!("mel {clip}"), count * 16);
+                        let encode = |session: &mut Session| {
+                            let fill = |to: &mut [f32]| to.copy_from_slice(&mels);
+                            session.encode(count, fill, 0..3, None, &NEVER).unwrap().to_vec()
+                        };
+                        let (want, got) = (encode(&mut plain), encode(&mut small));
+                        assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()));
+                        let write = |session: &mut Session, ahead| {
+                            let guesses = Guesses::new([vec![5; 20]], ahead);
+                            session
+                                .answer(want.clone(), PROMPT.to_vec(), guesses, 50, &NEVER)
+                                .unwrap()
+                        };
+                        for ahead in [0, 7] {
+                            assert_eq!(
+                                write(&mut plain, ahead),
+                                write(&mut small, ahead),
+                                "{format:?}, {limit}"
+                            );
                         }
                     }
                 }
