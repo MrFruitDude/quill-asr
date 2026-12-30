@@ -1,0 +1,41 @@
+#!/bin/bash
+# Live calls that also listen for sounds: the same words, sounds that do not depend on who looks when, and what it costs.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+dir=$(awk 'NF == 2 {d = $2} END {print d}' <<< "$LAB_DIRS")
+quill=$dir/target/release/quill
+"$quill" --model "$LAB_MODEL" --bits 4 --pack four.packed
+clips=("$LAB_CLIPS"/*.wav)
+clips=("${clips[@]:0:40}")
+python3 "$here/made_up.py" sounds.safetensors 3,6 3
+run() { local out=$1; shift; "$quill" --model four.packed --live --json --threads 2 "$@" "${clips[@]}" > "$out"; }
+run plain.jsonl
+run heard.jsonl --sounds sounds.safetensors
+run late.jsonl --sounds sounds.safetensors --early off
+python3 "$here/live_same.py" plain.jsonl heard.jsonl late.jsonl
+echo "the last look only at the end, not in the pause before it"
+run plain-waits.jsonl --wait
+run waits.jsonl --sounds sounds.safetensors --wait
+run late-waits.jsonl --sounds sounds.safetensors --wait --early off
+python3 "$here/live_same.py" plain-waits.jsonl waits.jsonl late-waits.jsonl
+python3 "$here/live_ends.py" heard.jsonl waits.jsonl
+echo "layers up to the end of the lower half, and only the first"
+for layers in 12 1 5,11,12; do
+  python3 "$here/made_up.py" other.safetensors $layers 4
+  run other.jsonl --sounds other.safetensors
+  python3 "$here/live_same.py" plain.jsonl other.jsonl
+done
+python3 "$here/made_up.py" high.safetensors 3,13 4
+if run high.jsonl --sounds high.safetensors 2> high.txt; then echo "FAILED: layer 13 is not in the lower half"; exit 1; fi
+cat high.txt
+for more in "" "--sounds sounds.safetensors"; do
+  echo "two calls at once $more"
+  python3 "$dir/tests/serve.py" "$quill" four.packed en "${clips[0]}" "${clips[1]}" $more | grep -E 'early texts|agree'
+done
+echo "processor time, three times each, one thread"
+for i in 1 2 3; do
+  for more in "" "--sounds sounds.safetensors"; do
+    "$quill" --model four.packed --live --threads 1 --early off --profile $more "${clips[@]}" 2>&1 > /dev/null | grep -E 'times real time|Sounds' | tr '\n' ' '
+    echo "$more"
+  done
+done
