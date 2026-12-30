@@ -76,7 +76,16 @@ In accuracy all five are about level: the differences over all clips are within 
 | Intel Granite Rapids, AMD Zen 5 | 14 to 15 |
 | ARM Neoverse N2, V3 | 4.4 to 4.7 |
 
-It needs about 1.15 GB of memory, or 100 MiB with `--memory 100`, again with the same words. A live call takes 25 to 28% of a core on Granite Rapids and 73% on the i5-8400. Its word error with our 4-bit weights will follow.
+It needs about 1.15 GB of memory, or 100 MiB with `--memory 100`, again with the same words. A live call takes 25 to 28% of a core on Granite Rapids and 73% on the i5-8400.
+
+Word error in % on the five English sets of the [Open ASR Leaderboard](https://huggingface.co/spaces/hf-audio/open_asr_leaderboard) that anybody can load without an agreement with their owners, 11,876 clips, with the leaderboard's own scoring, measured by us:
+
+| | AMI | Earnings-22 | URGENT24 | Monsoon | VoxPopuli | Mean |
+|---|---:|---:|---:|---:|---:|---:|
+| Quill, the larger model in 4 bits | 6.59 | 4.23 | 6.90 | 2.71 | 1.38 | **4.36** |
+| The original in Python | 6.54 | 4.24 | 6.70 | 2.75 | 1.32 | 4.31 |
+
+So 4 bits cost about 0.05 points. The leaderboard's mean over all its sets is another number and cannot be compared with this one. The 4-bit weights were fitted, and are not published yet; `--bits 4` rounds plainly.
 
 ## Try it
 
