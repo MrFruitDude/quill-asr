@@ -1,0 +1,96 @@
+//! Notices when the decoder repeats itself without end.
+//!
+//! On rare sounds the model writes one word or phrase again and again until the text may not get any longer. People repeat
+//! themselves too, so a repeat alone means nothing. It is a runaway only if nobody could have said that much in the whole
+//! recording, and if the decoder has long stopped looking at sound that it had not looked at before.
+use std::ops::Range;
+
+/// The longest phrase that is looked for, in tokens.
+const PHRASE: usize = 16;
+/// Repeated tokens that nobody can say: so many in a second of sound, and so many on top. In 144 hours of meetings nobody
+/// repeated more than 6.4 words in a second, or anything more than ten times.
+const SPEED: usize = 8;
+const MORE: usize = 10;
+/// Encoder frames in two seconds.
+const FRAMES: usize = 25;
+/// So many tokens without a look at new sound. In ordinary texts it is hardly ever more than eight.
+const STILL: usize = 32;
+
+/// Follows one text while it is written.
+#[derive(Default)]
+pub struct Watch {
+    /// For every length of a phrase: so many of the last tokens are the same as the ones that long before them.
+    same: [usize; PHRASE],
+    /// Tokens so far, and how many there were after the last look at new sound.
+    seen: usize,
+    heard: usize,
+    /// The frames that were looked at, one bit for each.
+    frames: Vec<u64>,
+}
+
+impl Watch {
+    pub fn clear(&mut self) {
+        (self.same, self.seen, self.heard) = ([0; PHRASE], 0, 0);
+        self.frames.clear();
+    }
+
+    /// Takes the last one of `tokens`, which was written while the decoder looked most at frame `place` of `frames`. If the text
+    /// has run away, returns where the phrase stands for the first time.
+    pub fn see(&mut self, tokens: &[u32], place: usize, frames: usize) -> Option<Range<usize>> {
+        self.seen += 1;
+        let (word, bit) = (place / 64, 1 << (place % 64));
+        if self.frames.len() <= word {
+            self.frames.resize(word + 1, 0);
+        }
+        if self.frames[word] & bit == 0 {
+            self.frames[word] |= bit;
+            self.heard = self.seen;
+        }
+        let n = tokens.len();
+        for (phrase, same) in (1..).zip(&mut self.same) {
+            // Only what was written while watching.
+            let again = self.seen > phrase && tokens[n - 1] == tokens[n - 1 - phrase];
+            *same = if again { *same + 1 } else { 0 };
+        }
+        if self.seen - self.heard < STILL {
+            return None;
+        }
+        let long = |same: usize| same >= STILL && same.saturating_sub(MORE) * FRAMES > 2 * SPEED * frames;
+        let phrase = 1 + self.same.iter().position(|&same| long(same))?;
+        let start = n - self.same[phrase - 1] - phrase;
+        Some(start..start + phrase)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feeds a text and the frames looked at. Returns after which token it has run away.
+    fn watch(text: &[u32], places: &[usize], frames: usize) -> Option<(usize, Range<usize>)> {
+        let mut watch = Watch::default();
+        (0..text.len()).find_map(|i| Some((i + 1, watch.see(&text[..=i], places[i], frames)?)))
+    }
+
+    #[test]
+    fn a_phrase_without_end_is_found() {
+        // Five seconds. Three words, then "a b" three times with the sound, and on and on without it.
+        let text: Vec<u32> = [1, 2, 3].into_iter().chain([7, 8].repeat(200)).collect();
+        let places: Vec<usize> = (0..text.len()).map(|i| if i < 8 { 5 * i } else { 0 }).collect();
+        // More than 10 + 8 * 4.96 repeated tokens, after the first "a b".
+        assert_eq!(watch(&text, &places, 62), Some((3 + 2 + 50, 3..5)));
+    }
+
+    #[test]
+    fn what_people_say_is_left_alone() {
+        // Nine a second for four seconds, but always with new sound.
+        let text = vec![9; 60];
+        let moving: Vec<usize> = (0..60).map(|i| i.min(49)).collect();
+        assert_eq!(watch(&text, &moving, 50), None);
+        // No new sound, but not more than could be said in half a minute.
+        assert_eq!(watch(&[9; 240], &[0; 240], 375), None);
+        // Many tokens at one place, but not the same ones.
+        let text: Vec<u32> = (0..400).map(|i| i * i % 397).collect();
+        assert_eq!(watch(&text, &[0; 400], 25), None);
+    }
+}

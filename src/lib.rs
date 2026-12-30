@@ -12,6 +12,7 @@ pub mod kernels;
 pub mod live;
 mod mel;
 mod pack;
+mod runaway;
 mod tokenizer;
 pub mod weights;
 mod worker;
@@ -26,6 +27,7 @@ use encoder::{Input, Past};
 use guess::Guesses;
 use kernels::Format;
 use pack::{ModelFile, Recorder};
+use runaway::Watch;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -183,6 +185,9 @@ struct Piece {
     /// Tokens the decoder has seen.
     seen: usize,
     done: bool,
+    watch: Watch,
+    /// After a runaway: how much of the text stayed, and the token that may not follow there.
+    not: Option<(usize, u32)>,
     /// It stops at this many tokens at the latest.
     limit: usize,
 }
@@ -201,12 +206,15 @@ impl Piece {
                 guesses: Guesses::default(),
                 seen: 0,
                 done: true,
+                watch: Watch::default(),
+                not: None,
                 limit: 0,
             });
         }
         let piece = &mut pieces[i];
         (piece.seen, piece.done, piece.limit) = (0, true, model.config.max_tokens);
-        (piece.guesses, piece.guessed) = (Guesses::default(), 0);
+        (piece.guesses, piece.guessed, piece.not) = (Guesses::default(), 0, None);
+        piece.watch.clear();
         piece.cache.clear();
         piece
     }
@@ -225,7 +233,15 @@ impl Piece {
         let known = self.tokens.len() - self.guessed;
         let mut right = 0;
         for scores in scores.chunks_exact(vocab) {
-            let (next, at) = (largest(scores) as u32, known + right);
+            let at = known + right;
+            let next = match self.not {
+                Some((place, token)) if place == at => {
+                    let mut others = scores.to_vec();
+                    others[token as usize] = f32::NEG_INFINITY;
+                    largest(&others) as u32
+                }
+                _ => largest(scores) as u32,
+            };
             self.done = next == end || at + 1 >= self.limit;
             if self.done || self.tokens.get(at) != Some(&next) {
                 self.tokens.truncate(at);
@@ -234,11 +250,32 @@ impl Piece {
             }
             right += 1;
         }
-        self.cache.accept(right, self.frames);
+        let places = self.cache.accept(right, self.frames);
+        for (i, place) in places.into_iter().enumerate() {
+            if let Some(phrase) = self.watch.see(&self.tokens[..=known + i], place, self.frames) {
+                self.turn_back(phrase, end);
+                return i + 1;
+            }
+        }
         self.guesses.learn(self.guessed, right);
         self.guesses.see(&self.tokens[known..]);
         (self.seen, self.guessed) = (known + right, 0);
         right + 1
+    }
+
+    /// Out of a runaway: the phrase stays once, and the text goes on with the next best token after it. If it runs away again, the
+    /// sound can not be understood, and the text ends where the first one began.
+    fn turn_back(&mut self, phrase: Range<usize>, end: u32) {
+        let again = self.not.is_some();
+        let (stay, _) = *self.not.get_or_insert((phrase.end, self.tokens[phrase.start]));
+        self.tokens.truncate(stay);
+        if again {
+            self.tokens.push(end);
+        }
+        // What stays is read again in one step.
+        (self.seen, self.guessed, self.guesses, self.done) = (0, 0, Guesses::default(), again);
+        self.cache.clear();
+        self.watch.clear();
     }
 }
 
@@ -521,19 +558,21 @@ mod tests {
                     let mut answer = |guesses| {
                         session.workers[0].steps = [0; 2];
                         let answer = session.answer(encoded.clone(), PROMPT.to_vec(), guesses, most, &NEVER);
-                        (answer.unwrap(), session.workers[0].steps)
+                        // What a runaway wrote is counted, but not in the text.
+                        let whole = session.pieces[0].not.is_none();
+                        (answer.unwrap(), session.workers[0].steps, whole)
                     };
-                    let (want, [steps, written]) = answer(Guesses::default());
+                    let (want, [steps, written], whole) = answer(Guesses::default());
                     let text = &want.0[PROMPT.len()..];
-                    assert!(steps == written && written == text.len());
+                    assert!(!whole || steps == written && written == text.len());
                     lengths.push(text.len());
                     for (i, likely) in likely(text).into_iter().enumerate() {
                         for ahead in [0, 1, 3, 7, 60] {
-                            let (got, [steps, written]) = answer(Guesses::new([likely.clone()], ahead));
+                            let (got, [steps, written], _) = answer(Guesses::new([likely.clone()], ahead));
                             let what = format!("{format:?}, clip {clip}, at most {most}, guess {i}, {ahead} ahead");
                             assert_eq!(got, want, "{what}");
-                            assert_eq!(written, text.len(), "{what}");
-                            if i == 0 && ahead == 7 {
+                            assert!(!whole || written == text.len(), "{what}");
+                            if whole && i == 0 && ahead == 7 {
                                 assert_eq!(steps, text.len().div_ceil(8), "{what}");
                             }
                         }
@@ -545,6 +584,35 @@ mod tests {
         let longest = 48 - PROMPT.len();
         println!("lengths {lengths:?}");
         assert!(lengths.contains(&longest) && lengths.iter().any(|&n| n > 9 && n < longest));
+    }
+
+    #[test]
+    fn a_text_that_runs_away_ends_the_same_with_guesses() {
+        let mut runaways = 0;
+        for format in [Format::F32, Format::Q4] {
+            let mut model = model(format);
+            model.config.max_tokens = 400;
+            let mut session = Session::new(&model, 1);
+            for clip in 0..12 {
+                let mut answer = |guesses| {
+                    let answer = session.answer(frames(clip), PROMPT.to_vec(), guesses, usize::MAX, &NEVER);
+                    (answer.unwrap(), session.pieces[0].not)
+                };
+                let want = answer(Guesses::default());
+                runaways += usize::from(want.1.is_some());
+                let text = &want.0.0[PROMPT.len()..];
+                // A guess that itself never ends.
+                let endless = [&text[..text.len() / 2], &[text[text.len() / 2]; 300]].concat();
+                for likely in likely(text).into_iter().chain([endless]) {
+                    for ahead in [1, 3, 7, 60] {
+                        let got = answer(Guesses::new([likely.clone()], ahead));
+                        assert_eq!(got, want, "{format:?}, clip {clip}, {ahead} ahead");
+                    }
+                }
+            }
+        }
+        println!("{runaways} of 24 texts ran away");
+        assert!(runaways > 0);
     }
 
     #[test]
