@@ -83,7 +83,9 @@ Word error in % on the five English sets of the [Open ASR Leaderboard](https://h
 | | AMI | Earnings-22 | URGENT24 | Monsoon | VoxPopuli | Mean |
 |---|---:|---:|---:|---:|---:|---:|
 | Quill, the larger model in 4 bits | 6.59 | 4.23 | 6.90 | 2.71 | 1.38 | **4.36** |
-| The original in Python | 6.54 | 4.24 | 6.70 | 2.75 | 1.32 | 4.31 |
+| Its original in Python | 6.54 | 4.24 | 6.70 | 2.75 | 1.32 | 4.31 |
+| Quill, Nano in 4 bits | 7.81 | 5.07 | 9.03 | 2.93 | 1.57 | **5.28** |
+| Its original in Python | 7.91 | 5.02 | 8.78 | 2.87 | 1.60 | 5.24 |
 
 So 4 bits cost about 0.05 points. The leaderboard's mean over all its sets is another number and cannot be compared with this one. The 4-bit weights were fitted, and are not published yet; `--bits 4` rounds plainly.
 
