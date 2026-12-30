@@ -58,7 +58,9 @@ impl Watch {
             return None;
         }
         let long = |tokens: usize| tokens >= STILL && tokens.saturating_sub(MORE) * FRAMES > 2 * SPEED * frames;
-        match self.same.iter().position(|&same| long(same)) {
+        // Without new sound a phrase needs one round to be known as one. By then the tokens may already be too many.
+        let phrase = |&same: &usize| long(same) || long(still) && 2 * same >= still;
+        match self.same.iter().position(phrase) {
             Some(i) => {
                 let start = n - self.same[i] - (i + 1);
                 Some(start..start + i + 1)
@@ -85,6 +87,14 @@ mod tests {
         let places: Vec<usize> = (0..text.len()).map(|i| if i < 8 { 5 * i } else { 0 }).collect();
         // More than 10 + 8 * 4.96 repeated tokens, after the first "a b".
         assert_eq!(watch(&text, &places, 62), Some((3 + 2 + 50, 3..5)));
+    }
+
+    #[test]
+    fn a_long_phrase_at_one_place_is_still_a_phrase() {
+        // One second, sixteen different tokens again and again, and only the first one with new sound.
+        let text = (0..16).collect::<Vec<u32>>().repeat(20);
+        assert_eq!(watch(&text, &[0; 320], 12), Some((1 + 32, 0..16)));
+        assert_eq!(watch(&[7; 320], &[0; 320], 12), Some((1 + 32, 0..1)));
     }
 
     #[test]
