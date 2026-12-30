@@ -13,6 +13,9 @@ const PIECE: usize = if cfg!(test) { 8 << 10 } else { 1 << 20 };
 /// Buffers for such pieces: one is in use while the other is being filled.
 const BUFFERS: usize = 2;
 
+/// What they take.
+pub const READING: usize = BUFFERS * (PIECE + PIECE / 16);
+
 pub struct Shelf {
     disk: Arc<Disk>,
     ask: Sender<(Bytes, Vec<Page>)>,

@@ -202,7 +202,9 @@ unsafe fn block_4x24(x: *const u8, block: &Block, xs: *const f32, chunks: usize,
             "vmovdqa ymm9, ymm0",
             "vmovdqa ymm10, ymm1",
             "vmovdqa ymm11, ymm2",
-            ".p2align 5",
+            // The loop starts at the start of a cache line, or the rest of the program decides where it lies. In the middle of one it
+            // is about 1% slower for a whole clip on an i5-8400, and as much faster on Zen 3.
+            ".p2align 6",
             "2:",
             step!("0"),
             step!("1"),

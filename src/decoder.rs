@@ -164,6 +164,12 @@ impl Decoder {
         self.layers.iter().map(of).sum::<usize>() + self.output.bytes().len()
     }
 
+    /// What of that always stays in memory: the matrices around the attention. [`Decoder::fit`] can leave out all others.
+    pub fn attention(&self) -> usize {
+        let others = self.layers.iter().flat_map(|l| l.ffn.weights()).chain([&self.output]);
+        self.weights() - others.map(|w| w.bytes().len()).sum::<usize>()
+    }
+
     /// Leaves as much on the disk that a step needs at most `room` bytes for weights, if that is possible.
     pub fn fit(&self, room: usize, shelf: &mut Shelf) {
         for layer in &self.layers {

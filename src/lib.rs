@@ -289,8 +289,7 @@ impl<'a> Session<'a> {
     ///
     /// For finished clips. What a live [`live::Call`] keeps is not counted, and it would read all weights again every two seconds.
     ///
-    /// About 32 MiB is the least for the Nano model: two layers of the encoder are always in memory, later the attention matrices of the
-    /// decoder. Several threads take up to 12 more, however many they are. With less it takes what it needs.
+    /// With less than [`Session::least_memory`] it takes what it needs.
     pub fn limit_memory(&mut self, bytes: usize) -> Result<()> {
         let file = self.model.file.as_ref();
         let file = file.ok_or("a limit for the memory needs a file made with --pack")?;
@@ -304,6 +303,25 @@ impl<'a> Session<'a> {
             used: None,
         });
         Ok(())
+    }
+
+    /// The least that makes sense for [`Session::limit_memory`], for 35 s of sound: two layers of the encoder with all that its
+    /// threads work in, or later the part of the decoder that always stays. Nothing if the model is not a mapped file.
+    pub fn least_memory(&self) -> Option<usize> {
+        self.model.file.as_ref()?;
+        let (encoder, decoder) = (&self.model.encoder, &self.model.decoder);
+        let count = mel::frames(chunk::LONGEST);
+        let t = encoder::frames(count);
+        // Several threads are counted as 16, because more than one was only tried with room for all.
+        let threads = if self.workers.len() > 1 {
+            self.workers.len().max(16)
+        } else {
+            1
+        };
+        let hearing = 2 * encoder.layer() + 4 * encoder.space(t, count) + encoder.working(threads, t);
+        let writing = decoder.attention() + 4 * decoder.space(t) + Cache::bytes(96, &decoder.size) + shelf::READING;
+        // Smaller limits than this were never tried.
+        Some((OWN + hearing.max(writing)).max(32 << 20))
     }
 
     /// How many pieces of a long recording can be written at the same time, with the whole decoder in memory if possible.
