@@ -1,0 +1,1432 @@
+diff --git a/README.md b/README.md
+index 3b1f009..6d5a6ab 100644
+--- a/README.md
++++ b/README.md
+@@ -43,6 +43,26 @@ A weights file is packed for one kind of instructions. If it was packed for anot
+ 
+ So 4 bits cost little in all, and probably a little more in meetings. The current version was not run on these clips. It wrote the same words as the tested ones on all other recordings we compared.
+ 
++**Scorecard.** The original model and four open programs that run it on a CPU, all measured by us at the end of December 2026 with one thread. Quill uses 4-bit weights, the other four 8-bit ones, the original full precision in Python. Word error is over both tests above, speed is times real time, bold is the best program of a row (the original is the yardstick). An empty cell means that it was not measured or does not run there.
++
++| | Quill | ct2n | CrispASR | transcribe.cpp | sherpa-onnx | Original |
++|---|---:|---:|---:|---:|---:|---:|
++| Word error, all 2,572 clips, % | 5.98 | 5.93 | 5.94 | **5.92** | | 5.94 |
++| Meetings | 8.16 | 7.95 | 7.99 | **7.93** | | 7.98 |
++| Company calls | **8.11** | 8.25 | 8.26 | 8.24 | | 8.27 |
++| Read speech and talks | 2.83 | 2.81 | **2.79** | 2.81 | | 2.81 |
++| French and Spanish | 4.72 | 4.67 | **4.61** | 4.63 | | 4.63 |
++| Speed on the i5-8400, 1 s | **14.4** | | 4.9 | 3.2 | 3.9 | 2.4 |
++| 25 s | **19.5** | | 7.0 | 4.7 | 6.4 | 5.7 |
++| 5 minutes | **21.2** | | 7.6 | 4.6 | 2.5 | 5.8 |
++| Speed on the M1, 1 s | **23.1** | 18.7 | 12.4 | 8.0 | | |
++| 25 s | **27.1** | 24.1 | 14.7 | 9.2 | | |
++| 5 minutes | **27.3** | 24.0 | 15.0 | 9.1 | | |
++| Peak memory on the i5-8400, 25 s, MB | **249** | | 756 | 694 | 1,559 | 3,347 |
++| On the M1 | **244** | 1,734 | 939 | 725 | | |
++
++In accuracy all five are about level: the differences over all clips are within chance. The other programs do things that Quill does not, such as more models and systems.
++
+ **Live calls.** On the same clips with a short pause around each one, the final texts have 6.56% word error, the original 6.46% on the same sound (+0.10, -0.05 to +0.25). Pauses make the original worse too. While somebody speaks, a call takes 15.6% of an i5-8400 core with early words and 8.0% without. On servers a call with early words takes about 7% of a core on Granite Rapids, 11% on Emerald Rapids and 12% on Zen 4. A word first appears after about 1.2 s in the middle.
+ 
+ ## Try it
+diff --git a/src/decoder.rs b/src/decoder.rs
+index 2483b9f..5584811 100644
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -54,6 +54,8 @@ pub struct Cache {
+     look: Vec<f32>,
+     /// The latest encoder frame that a token looked at most.
+     farthest: usize,
++    /// The encoder frame that every written token looked at most.
++    frames: Vec<u32>,
+ }
+ 
+ impl Cache {
+@@ -66,6 +68,7 @@ impl Cache {
+             rotary: Rotary::new(size),
+             look: Vec::new(),
+             farthest: 0,
++            frames: Vec::new(),
+         }
+     }
+ 
+@@ -73,9 +76,15 @@ impl Cache {
+         self.farthest
+     }
+ 
++    /// Where every token after the prompt was heard.
++    pub fn frames(&self) -> &[u32] {
++        &self.frames
++    }
++
+     /// Forgets the text.
+     pub fn clear(&mut self) {
+         (self.length, self.farthest) = (0, 0);
++        self.frames.clear();
+     }
+ 
+     /// Ends a step: only the first `right` of its guesses were right. What is remembered of the others lies behind the end, and
+@@ -83,7 +92,9 @@ impl Cache {
+     pub fn accept(&mut self, right: usize, frames: usize) {
+         self.length += right;
+         for look in self.look.chunks_exact(frames.max(1)).take(1 + right) {
+-            self.farthest = self.farthest.max(largest(look));
++            let frame = largest(look);
++            self.farthest = self.farthest.max(frame);
++            self.frames.push(frame as u32);
+         }
+         self.look.clear();
+     }
+diff --git a/src/delivery.rs b/src/delivery.rs
+new file mode 100644
+index 0000000..aa0f3c3
+--- /dev/null
++++ b/src/delivery.rs
+@@ -0,0 +1,455 @@
++//! How something was said: loudness, pitch, speed, pauses, whispering. Measured from the samples and the times of the words, with
++//! rules and no training. Loud, high and fast are always meant against what was usual in the same recording so far, because
++//! microphones, voices and languages differ. With several people on one microphone that is the usual of all of them.
++use crate::Word;
++use crate::audio::RATE;
++
++/// Seconds between two measurements.
++const HOP: f64 = 0.02;
++const STEP: usize = RATE / 50;
++/// The pitch is looked for in 40 ms, between 62 and 400 Hz: first at a quarter of the rate, then around the best place at half of it.
++const WINDOW: usize = 160;
++const LAGS: std::ops::RangeInclusive<usize> = 10..=64;
++/// From this similarity of neighbouring periods on, 0 to 1, a voice is vibrating.
++const VOICED: f32 = 0.55;
++/// So many seconds of quiet between two words end a phrase, and so many end a word.
++const BREAK: f64 = 0.6;
++const GAP: f64 = 0.16;
++/// No word lasts longer than this. What comes after it is something else, such as a laugh.
++const LONGEST: f64 = 2.;
++/// The usual is that of the last phrases with at most so many seconds of speech.
++const MEMORY: f64 = 60.;
++/// Semitones higher and dB brighter than usual, added: from here on a voice is raised. Chosen on four people who read sentences
++/// against noise of 70 dB, where it finds half of them and none in quiet. On four others it finds three quarters and none.
++const EFFORT: f64 = 3.;
++/// Before so many seconds of speech nothing is called unusual.
++const ENOUGH: f64 = 6.;
++
++/// One value per [`HOP`].
++#[derive(Default)]
++pub struct Signal {
++    /// Loudness in dB, 0 for the loudest sine a file can hold.
++    level: Vec<f32>,
++    /// Hz, or 0 where no voice vibrates.
++    pitch: Vec<f32>,
++    /// How much of the sound lies high, in dB. Who speaks with more effort sounds brighter, however far the microphone is.
++    bright: Vec<f32>,
++}
++
++/// A stretch of words without a long pause.
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct Phrase {
++    pub start: f64,
++    pub end: f64,
++    /// The words of it, as places in the list of all words.
++    pub words: std::ops::Range<usize>,
++    /// Loudness in dB, and how much louder than usual.
++    pub level: f64,
++    pub louder: f64,
++    /// Pitch in Hz, how many semitones higher than usual, and how many semitones the middle 80% span. 0 without a voice.
++    pub pitch: f64,
++    pub higher: f64,
++    pub lively: f64,
++    /// How many dB brighter than usual the voice is, whatever the loudness.
++    pub brighter: f64,
++    bright: f64,
++    /// Syllables per second without the pauses, and how many times the usual.
++    pub speed: f64,
++    pub faster: f64,
++    /// The share of the speech in which the voice vibrates.
++    pub voiced: f64,
++    /// Seconds without speech inside, and before it.
++    pub paused: f64,
++    pub before: f64,
++    /// Words such as "um", and words that were broken off.
++    pub hesitations: usize,
++    /// What is worth a tag.
++    pub manner: Vec<&'static str>,
++}
++
++impl Signal {
++    /// Appends the measurements of more samples. Every call starts a new row of windows.
++    pub fn add(&mut self, samples: &[f32]) {
++        // Every pair of samples becomes one, which also takes out most of what lies above 4 kHz.
++        let half: Vec<f32> = samples.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) / 2.).collect();
++        let quarter: Vec<f32> = half.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) / 2.).collect();
++        // The last four samples are for the search around the best place.
++        let reach = 2 * (WINDOW + LAGS.end()) + 4;
++        for at in (0..samples.len() / STEP).map(|i| i * STEP) {
++            let here = &samples[at..(at + 2 * STEP).min(samples.len())];
++            let power = here.iter().map(|x| x * x).sum::<f32>() / here.len() as f32;
++            self.level.push(10. * (2. * power + 1e-10).log10());
++            let from = (at / 2).min(half.len().saturating_sub(reach));
++            self.pitch.push(match half.get(from..from + reach) {
++                Some(x) if power > 1e-7 => pitch(&quarter[from / 2..][..WINDOW + LAGS.end()], x),
++                _ => 0.,
++            });
++            let here = &half[at / 2..(at / 2 + STEP).min(half.len())];
++            let steps: f32 = here.windows(2).map(|w| (w[1] - w[0]) * (w[1] - w[0])).sum();
++            let all: f32 = here.iter().map(|x| x * x).sum();
++            self.bright.push(10. * ((steps + 1e-9) / (all + 1e-9)).log10());
++        }
++    }
++
++    fn range(&self, start: f64, end: f64) -> std::ops::Range<usize> {
++        let at = |s: f64| ((s / HOP).max(0.) as usize).min(self.level.len());
++        at(start)..at(end).max(at(start))
++    }
++}
++
++/// How similar the start of `x` is to what comes `lag` samples later, -1 to 1.
++fn alike(x: &[f32], window: usize, lag: usize) -> f32 {
++    let dot = |a: &[f32], b: &[f32]| -> f32 {
++        let (a, b) = (a.as_chunks::<8>().0, b.as_chunks::<8>().0);
++        let mut sums = [0.; 8];
++        for (a, b) in a.iter().zip(b) {
++            for i in 0..8 {
++                sums[i] += a[i] * b[i];
++            }
++        }
++        sums.iter().sum()
++    };
++    let (first, other) = (&x[..window], &x[lag..lag + window]);
++    dot(first, other) / (dot(first, first) * dot(other, other)).sqrt().max(1e-9)
++}
++
++/// The pitch in Hz, or 0: the shortest shift after which the sound is nearly as similar to itself as after the best one. The same
++/// sound comes at a quarter and at half of the rate.
++fn pitch(quarter: &[f32], half: &[f32]) -> f32 {
++    let centred = |x: &[f32]| -> Vec<f32> {
++        let mean = x.iter().sum::<f32>() / x.len() as f32;
++        x.iter().map(|x| x - mean).collect()
++    };
++    let x = centred(quarter);
++    let found: Vec<f32> = LAGS.map(|lag| alike(&x, WINDOW, lag)).collect();
++    let best = found.iter().copied().fold(0., f32::max);
++    if best < VOICED {
++        return 0.;
++    }
++    let peak = |&i: &usize| {
++        let left = i.checked_sub(1).map_or(-1., |i| found[i]);
++        let right = found.get(i + 1).copied().unwrap_or(-1.);
++        found[i] >= 0.88 * best && found[i] >= left && found[i] >= right
++    };
++    let lag = 2 * (LAGS.start() + (0..found.len()).find(peak).unwrap_or(0));
++    let x = centred(half);
++    let near: [f32; 7] = std::array::from_fn(|i| alike(&x, 2 * WINDOW, lag + i - 3));
++    let i = (1..6).fold(1, |best, i| if near[i] > near[best] { i } else { best });
++    // Between the shifts: the top of the parabola through three points.
++    let (a, b, c) = (near[i - 1], near[i], near[i + 1]);
++    let bend = a - 2. * b + c;
++    let more = if bend < 0. {
++        (0.5 * (a - c) / bend).clamp(-1., 1.)
++    } else {
++        0.
++    };
++    (RATE / 2) as f32 / ((lag + i - 3) as f32 + more)
++}
++
++/// The value below which `share` of all lie.
++fn part(mut v: Vec<f64>, share: f64) -> f64 {
++    if v.is_empty() {
++        return 0.;
++    }
++    v.sort_by(f64::total_cmp);
++    v[((v.len() - 1) as f64 * share).round() as usize]
++}
++
++/// Groups of vowels, or characters where the script writes syllables. Only good for comparing speech of one language.
++fn syllables(word: &str) -> usize {
++    let (mut count, mut inside, mut letters) = (0, false, false);
++    for c in word.chars().flat_map(char::to_lowercase) {
++        if u32::from(c) >= 0x3040 && c.is_alphabetic() {
++            count += 1;
++            inside = false;
++        } else {
++            let vowel = "aeiouyàáâãäåæèéêëìíîïòóôõöøœùúûüýÿąęıơưăαάεέηήιίϊΐοόυύϋΰωώاويىأإآة".contains(c)
++                || (0x1EA0..=0x1EF9).contains(&u32::from(c));
++            count += usize::from(vowel && !inside);
++            inside = vowel;
++        }
++        letters |= c.is_alphanumeric();
++    }
++    count.max(letters.into())
++}
++
++/// A sound of thinking, or a word that was broken off, as the model writes them. "Um" is a word in German and Portuguese, and "er"
++/// in German, so these count only where the language is known to be English.
++fn hesitates(word: &str, english: bool) -> bool {
++    let plain: String = word
++        .chars()
++        .filter(|c| c.is_alphabetic() || *c == '-')
++        .flat_map(char::to_lowercase)
++        .collect();
++    const SOUNDS: [&str; 17] = [
++        "uh",
++        "uhh",
++        "uhm",
++        "umm",
++        "erm",
++        "ehm",
++        "hm",
++        "hmm",
++        "mm",
++        "euh",
++        "heu",
++        "äh",
++        "ähm",
++        "öh",
++        "えー",
++        "えっと",
++        "呃",
++    ];
++    (english && ["um", "er"].contains(&plain.as_str()))
++        || SOUNDS.contains(&plain.as_str())
++        || (plain.len() > 1 && plain.ends_with('-') && !plain.ends_with("--"))
++}
++
++/// Lets every word end where it becomes quiet, and returns the words with which a phrase begins, and the end of the last one.
++fn settle(words: &mut [Word], signal: &Signal) -> Vec<usize> {
++    let level = |share| part(signal.level.iter().map(|&l| f64::from(l)).collect(), share);
++    let (floor, loud) = (level(0.1), level(0.95));
++    let quiet = (floor + (0.25 * (loud - floor)).max(3.)) as f32;
++    let mut starts = vec![0];
++    for i in 0..words.len() {
++        let start = words[i].start;
++        let next = words.get(i + 1).map(|w| w.start);
++        let until = next.unwrap_or(f64::MAX).max(start);
++        let range = signal.range(start, until);
++        // The first quiet stretch that is long enough for the end of a word, and the longest of all.
++        let (mut end, mut longest, mut run) = (None, 0, 0);
++        for at in range.clone() {
++            run = if signal.level[at] < quiet { run + 1 } else { 0 };
++            longest = longest.max(run);
++            if end.is_none() && run as f64 * HOP >= GAP {
++                end = Some((at + 1 - run) as f64 * HOP);
++            }
++        }
++        let most = until.min(start + LONGEST).min(signal.level.len() as f64 * HOP);
++        words[i].end = end.unwrap_or(most).min(most).max(start + HOP);
++        if next.is_none() || longest as f64 * HOP >= BREAK || until - start > LONGEST {
++            starts.push(i + 1);
++        }
++    }
++    starts
++}
++
++/// The phrases of a recording and how each was said. The words get better ends on the way.
++pub fn phrases(words: &mut [Word], signal: &Signal, english: bool) -> Vec<Phrase> {
++    let mut out: Vec<Phrase> = Vec::new();
++    let starts = settle(words, signal);
++    // Speech is what is clearly louder than the quiet of this recording.
++    let quiet = part(signal.level.iter().map(|&l| f64::from(l)).collect(), 0.1);
++    for (first, i) in starts.iter().copied().zip(starts.iter().copied().skip(1)) {
++        let these = &words[first..i];
++        let (start, end) = (these[0].start, these[these.len() - 1].end);
++        let range = signal.range(start - 0.05, end + 0.05);
++        let level: Vec<f64> = signal.level[range.clone()].iter().map(|&l| l.into()).collect();
++        let loud = part(level.clone(), 0.9);
++        let spoken = |l: f64| l > loud - 25. && l > quiet + 3.;
++        let speech: Vec<f64> = level.iter().copied().filter(|&l| spoken(l)).collect();
++        let seconds = speech.len() as f64 * HOP;
++        let voice = range.zip(&level).filter(|&(i, &l)| signal.pitch[i] > 0. && spoken(l));
++        let (tones, bright): (Vec<f64>, Vec<f64>) = voice
++            .map(|(i, _)| (12. * f64::from(signal.pitch[i]).log2(), f64::from(signal.bright[i])))
++            .unzip();
++        let voiced = tones.len() as f64 / speech.len().max(1) as f64;
++        let count: usize = these.iter().map(|w| syllables(&w.text)).sum();
++        let mut phrase = Phrase {
++            start,
++            end,
++            words: first..i,
++            level: part(speech, 0.5),
++            lively: part(tones.clone(), 0.9) - part(tones.clone(), 0.1),
++            bright: part(bright, 0.5),
++            pitch: if tones.is_empty() {
++                0.
++            } else {
++                (part(tones, 0.5) / 12.).exp2()
++            },
++            speed: count as f64 / seconds.max(0.2),
++            voiced,
++            paused: (end - start - seconds).max(0.),
++            before: start - out.last().map_or(0., |p| p.end),
++            hesitations: these.iter().filter(|w| hesitates(&w.text, english)).count(),
++            ..Phrase::default()
++        };
++        compare(&mut phrase, seconds, &out);
++        out.push(phrase);
++    }
++    out
++}
++
++/// Fills in what depends on the phrases before.
++fn compare(phrase: &mut Phrase, seconds: f64, before: &[Phrase]) {
++    let mut heard = 0.;
++    let recent: Vec<&Phrase> = (before.iter().rev())
++        .take_while(|p| {
++            heard += p.end - p.start - p.paused;
++            heard < MEMORY
++        })
++        .collect();
++    let heard: f64 = recent.iter().map(|p| p.end - p.start - p.paused).sum();
++    let usual = |f: &dyn Fn(&Phrase) -> f64| part(recent.iter().map(|p| f(p)).filter(|&v| v != 0.).collect(), 0.5);
++    let known = heard >= ENOUGH;
++    let (level, pitch, speed) = (usual(&|p| p.level), usual(&|p| p.pitch), usual(&|p| p.speed));
++    phrase.faster = 1.;
++    if known {
++        phrase.louder = phrase.level - level;
++        if phrase.bright != 0. {
++            phrase.brighter = phrase.bright - usual(&|p| p.bright);
++        }
++        if phrase.pitch > 0. && pitch > 0. {
++            phrase.higher = 12. * (phrase.pitch / pitch).log2();
++        }
++        if speed > 0. {
++            phrase.faster = phrase.speed / speed;
++        }
++    }
++    // Short phrases say too little.
++    if seconds < 0.8 {
++        return;
++    }
++    if phrase.voiced < 0.12 {
++        phrase.manner.push("whispers");
++    } else if phrase.higher > 0. && phrase.brighter > 0. && phrase.higher + phrase.brighter >= EFFORT {
++        phrase.manner.push("raises voice");
++    } else if phrase.louder >= 6. {
++        phrase.manner.push("louder");
++    } else if phrase.louder <= -8. {
++        phrase.manner.push("quietly");
++    }
++    if phrase.words.len() >= 4 && phrase.faster >= 1.4 {
++        phrase.manner.push("faster");
++    } else if phrase.words.len() >= 3 && phrase.faster <= 0.65 {
++        phrase.manner.push("slower");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A buzz like that of a voice, or noise like that of a whisper.
++    fn sound(seconds: f64, hz: Option<f64>, size: f32) -> Vec<f32> {
++        let mut seed = 7_u32;
++        (0..(seconds * RATE as f64) as usize)
++            .map(|i| {
++                let t = i as f64 / RATE as f64;
++                match hz {
++                    Some(hz) => {
++                        (1..8)
++                            .map(|k| (std::f64::consts::TAU * hz * t * k as f64).sin() / k as f64)
++                            .sum::<f64>() as f32
++                            * size
++                    }
++                    None => {
++                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                        ((seed >> 16) as f32 / 32768. - 1.) * size
++                    }
++                }
++            })
++            .collect()
++    }
++
++    #[test]
++    fn the_pitch_of_a_buzz_is_found() {
++        for hz in [75., 110., 180., 240., 330.] {
++            let mut s = Signal::default();
++            s.add(&sound(0.5, Some(hz), 0.1));
++            let found = &s.pitch[..20];
++            assert!(
++                found.iter().all(|&p| (f64::from(p) / hz - 1.).abs() < 0.01),
++                "{hz}: {found:?}"
++            );
++        }
++        let mut s = Signal::default();
++        s.add(&sound(0.5, None, 0.1));
++        assert!(s.pitch.iter().filter(|&&p| p > 0.).count() <= 1);
++        s.add(&[0.; 3 * STEP + 5]);
++        assert_eq!(s.pitch.len(), 28);
++        assert_eq!(s.pitch[25..], [0.; 3]);
++    }
++
++    #[test]
++    fn a_sine_of_full_size_has_no_decibels() {
++        let mut s = Signal::default();
++        let sine: Vec<f32> = (0..RATE).map(|i| (i as f32 * 0.2).sin()).collect();
++        s.add(&sine);
++        assert!(s.level.iter().all(|l| l.abs() < 0.2));
++    }
++
++    #[test]
++    fn louder_whispered_and_faster_are_noticed() {
++        let (mut signal, mut words, mut at) = (Signal::default(), Vec::new(), 0.);
++        let mut say = |hz: Option<f64>, size: f32, seconds: f64| {
++            signal.add(&sound(seconds, hz, size));
++            signal.add(&sound(1., None, 1e-4));
++            for i in 0..8 {
++                let start = at + seconds * f64::from(i) / 8.;
++                words.push(Word {
++                    text: "banana".into(),
++                    start,
++                    end: start + seconds / 8.,
++                });
++            }
++            at += seconds + 1.;
++        };
++        for _ in 0..4 {
++            say(Some(120.), 0.02, 3.);
++        }
++        say(Some(170.), 0.06, 3.);
++        say(None, 0.01, 3.);
++        say(Some(120.), 0.02, 1.8);
++        say(Some(120.), 0.02, 5.5);
++        let p = phrases(&mut words, &signal, true);
++        let manner: Vec<_> = p.iter().map(|p| p.manner.as_slice()).collect();
++        let none: &[&str] = &[];
++        let want: [&[&str]; 8] = [
++            none,
++            none,
++            none,
++            none,
++            &["raises voice"],
++            &["whispers"],
++            &["faster"],
++            &["slower"],
++        ];
++        assert_eq!(manner, want);
++        assert!((p[4].louder - 9.5).abs() < 0.5 && (p[4].higher - 6.).abs() < 0.3);
++        assert!((p[1].speed - 8.).abs() < 0.6 && (p[1].before - 1.).abs() < 0.1);
++        // A buzz is as bright at any size.
++        assert!(p[1].brighter.abs() < 0.1 && p[6].brighter.abs() < 0.1 && p[4].brighter > 1.);
++        assert_eq!(p[2].words, 16..24);
++        assert!(phrases(&mut [], &signal, true).is_empty());
++    }
++
++    #[test]
++    fn syllables_and_hesitations() {
++        let counts = [
++            ("banana", 3),
++            ("straight", 1),
++            ("Straße,", 2),
++            ("東京", 2),
++            ("3", 1),
++            ("...", 0),
++            ("hmm", 1),
++        ];
++        for (word, count) in counts {
++            assert_eq!(syllables(word), count, "{word}");
++        }
++        for (word, english, other) in [
++            ("Um,", true, false),
++            ("euh", true, true),
++            ("wa-", true, true),
++            ("umbrella", false, false),
++            ("-", false, false),
++        ] {
++            assert_eq!(
++                (hesitates(word, true), hesitates(word, false)),
++                (english, other),
++                "{word}"
++            );
++        }
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 47356f1..3f3383c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -5,6 +5,7 @@ pub mod audio;
+ mod chunk;
+ pub mod config;
+ mod decoder;
++pub mod delivery;
+ mod encoder;
+ mod guess;
+ #[allow(unsafe_code)]
+@@ -12,6 +13,7 @@ pub mod kernels;
+ pub mod live;
+ mod mel;
+ mod pack;
++pub mod sounds;
+ mod tokenizer;
+ pub mod weights;
+ mod worker;
+@@ -22,10 +24,12 @@ use worker::{fresh, room};
+ use audio::Wav;
+ use config::Config;
+ use decoder::{Cache, Sequence, largest};
++use delivery::{Phrase, Signal};
+ use encoder::{Input, Past};
+ use guess::Guesses;
+ use kernels::Format;
+ use pack::{ModelFile, Recorder};
++use sounds::{FRAME, Sound};
+ use std::ops::Range;
+ use std::path::Path;
+ use std::sync::atomic::{AtomicBool, Ordering};
+@@ -91,6 +95,12 @@ impl Model {
+         self.encoder.small = true;
+     }
+ 
++    /// Whether a network for sounds was made for this encoder.
++    pub fn fits(&self, reader: &sounds::Reader) -> bool {
++        let size = &self.config.encoder;
++        reader.inputs() == size.width && (1..=size.layers).contains(&reader.layer)
++    }
++
+     /// The tokens every text starts with.
+     fn prompt(&self, request: &Request) -> Result<Vec<u32>> {
+         let mode = if request.clean { "<|clean|>" } else { "<|verbatim|>" };
+@@ -139,6 +149,25 @@ pub struct Transcript {
+     pub seconds: f64,
+     /// Live: how often a text had to be made again because it had missed something.
+     pub alarms: live::Alarms,
++    /// The text with tags, and what was heard when. Only if [`Session::sounds`] or [`Session::delivery`] is set.
++    pub heard: Option<Heard>,
++}
++
++/// What a recording holds besides its words.
++#[derive(Default)]
++pub struct Heard {
++    /// The same text, with a tag such as `[laughs]` where a sound was.
++    pub text: String,
++    pub words: Vec<Word>,
++    pub sounds: Vec<Sound>,
++    pub phrases: Vec<Phrase>,
++}
++
++/// A word and when it was heard, in seconds, to about a tenth. In Chinese and Japanese it is a token.
++pub struct Word {
++    pub text: String,
++    pub start: f64,
++    pub end: f64,
+ }
+ 
+ /// For work that nobody will stop.
+@@ -161,6 +190,11 @@ pub struct Session<'a> {
+     /// Where something close to the text is known, at most this many tokens of it are checked in one step. 0 for one token after
+     /// the other. The texts are the same with any number.
+     pub guesses: usize,
++    /// Finished clips: a second network that hears laughs and other sounds. The texts are the same with and without it.
++    pub sounds: Option<&'a sounds::Reader>,
++    /// Finished clips: also measure how everything was said. The texts are the same with and without it.
++    pub delivery: bool,
++    signal: Signal,
+     rotary: encoder::Rotary,
+     /// One for a short clip, up to `together` for a long one.
+     pieces: Vec<Piece>,
+@@ -185,6 +219,7 @@ struct Piece {
+     done: bool,
+     /// It stops at this many tokens at the latest.
+     limit: usize,
++    sounds: Vec<Sound>,
+ }
+ 
+ impl Piece {
+@@ -202,9 +237,11 @@ impl Piece {
+                 seen: 0,
+                 done: true,
+                 limit: 0,
++                sounds: Vec::new(),
+             });
+         }
+         let piece = &mut pieces[i];
++        piece.sounds.clear();
+         (piece.seen, piece.done, piece.limit) = (0, true, model.config.max_tokens);
+         (piece.guesses, piece.guessed) = (Guesses::default(), 0);
+         piece.cache.clear();
+@@ -250,6 +287,9 @@ impl<'a> Session<'a> {
+             share: None,
+             together: TOGETHER,
+             guesses: GUESSES,
++            sounds: None,
++            delivery: false,
++            signal: Signal::default(),
+             rotary: encoder::Rotary::new(&model.config.encoder),
+             pieces: Vec::new(),
+             logits: Vec::new(),
+@@ -265,21 +305,75 @@ impl<'a> Session<'a> {
+     pub fn transcribe_like(&mut self, wav: &mut Wav, request: &Request, likely: &[Vec<u32>]) -> Result<Transcript> {
+         let prompt = self.model.prompt(request)?;
+         let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
++        let (mut starts, mut tagged, mut ends) = (Vec::new(), Vec::new(), Vec::new());
++        let mut heard = (self.sounds.is_some() || self.delivery).then(Heard::default);
++        self.signal = Signal::default();
+         while at < wav.len {
+             let mut count = 0;
++            starts.clear();
+             while at < wav.len && count < self.together.max(1) {
++                starts.push(at as f64 / audio::RATE as f64);
+                 at += self.listen(count, wav, at, &prompt)?;
+                 let likely = likely.get(tokens.len() + count).cloned();
+                 self.pieces[count].guesses = Guesses::new(likely, self.guesses);
+                 count += 1;
+             }
+             self.write(count, &NEVER);
+-            for piece in &mut self.pieces[..count] {
++            for (piece, start) in self.pieces[..count].iter_mut().zip(&starts) {
+                 texts.push(self.model.tokenizer.decode(&piece.tokens));
++                if let (Some(heard), Some(text)) = (&mut heard, texts.last()) {
++                    let written = &piece.tokens[prompt.len().min(piece.tokens.len())..];
++                    let words = self.model.tokenizer.words(text, written, request.spaced());
++                    let end = start + piece.frames as f64 * FRAME;
++                    let time = |token: usize| {
++                        let frame = piece.cache.frames().get(token);
++                        // The decoder looks a frame into the word.
++                        frame.map_or(end, |&f| start + f64::from(f.saturating_sub(1)) * FRAME)
++                    };
++                    tagged.push(words.iter().map(|&(at, token)| (at, time(token))).collect::<Vec<_>>());
++                    heard.words.extend((0..words.len()).map(|i| {
++                        let (at, first) = words[i];
++                        let (next, after) = words.get(i + 1).copied().unwrap_or((text.len(), written.len()));
++                        // The last token of a word is heard near its end.
++                        let last = time((after.max(first + 1) - 1).min(written.len().saturating_sub(1)));
++                        Word {
++                            text: text[at..next].trim().to_owned(),
++                            start: time(first),
++                            end: last.max(time(first)) + FRAME,
++                        }
++                    }));
++                    ends.push((heard.sounds.len(), end));
++                    heard.sounds.append(&mut piece.sounds);
++                }
+                 tokens.push(std::mem::take(&mut piece.tokens));
+             }
+         }
++        if let Some(heard) = &mut heard {
++            if self.delivery {
++                let english = request.language.as_deref() == Some("en");
++                heard.phrases = delivery::phrases(&mut heard.words, &self.signal, english);
++            }
++            let mut last = 0.;
++            let tagged: Vec<String> = (0..texts.len())
++                .map(|i| {
++                    let (first, end) = ends[i];
++                    let next = ends.get(i + 1).map_or(heard.sounds.len(), |e| e.0);
++                    let mut tags: Vec<(f64, &str)> = heard.sounds[first..next]
++                        .iter()
++                        .map(|s| (s.start, s.tag.as_str()))
++                        .collect();
++                    let range = std::mem::replace(&mut last, end)..end;
++                    for phrase in heard.phrases.iter().filter(|p| range.contains(&p.start)) {
++                        tags.extend(phrase.manner.iter().map(|m| (phrase.start, *m)));
++                    }
++                    tags.sort_by(|a, b| a.0.total_cmp(&b.0));
++                    sounds::with_tags(&texts[i], &tagged[i], &tags)
++                })
++                .collect();
++            heard.text = request.join(&tagged);
++        }
+         Ok(Transcript {
++            heard,
+             text: request.join(&texts),
+             tokens,
+             seconds: wav.len as f64 / audio::RATE as f64,
+@@ -308,10 +402,14 @@ impl<'a> Session<'a> {
+         let frames = mel::frames(taken);
+         // The deviation of a single frame does not exist.
+         if frames < 2 {
++            piece.frames = 0;
+             return Ok(taken);
+         }
+         // The samples lie where the first layer will write its results. Nobody needs them by then.
+         let t = encoder::frames(frames);
++        if self.delivery {
++            self.signal.add(&arena[..taken]);
++        }
+         let (samples, features) = arena.split_at_mut(model.encoder.features(t));
+         let features = &mut features[..frames * mels];
+         model.mel.run(&mut samples[..taken], features);
+@@ -319,11 +417,28 @@ impl<'a> Session<'a> {
+         if let Some(trace) = &mut workers[0].trace {
+             trace.put("mel", mels, 0, features);
+         }
+-        let (input, layers) = (Input::Mel(frames), 0..model.encoder.size.layers);
++        let (mut input, mut layers) = (Input::Mel(frames), 0..model.encoder.size.layers);
+         let rotary = &mut self.rotary;
++        let seconds = at as f64 / audio::RATE as f64;
++        // The sounds are read between two layers. The encoder goes on from the same rows, as in a live call.
++        if let Some(reader) = self.sounds.filter(|r| r.layer < layers.end) {
++            let below = 0..reader.layer;
++            model
++                .encoder
++                .run(input, below, self.share, None, rotary, arena, workers, &NEVER);
++            workers[0].start();
++            piece.sounds = reader.hear(&arena[..t * width], seconds, &mut workers[0].scratch);
++            workers[0].lap(Part::Sounds);
++            (input, layers) = (Input::Ready(t), reader.layer..layers.end);
++        }
+         model
+             .encoder
+             .run(input, layers, self.share, None, rotary, arena, workers, &NEVER);
++        if let Some(reader) = self.sounds.filter(|r| r.layer == model.encoder.size.layers) {
++            workers[0].start();
++            piece.sounds = reader.hear(&arena[..t * width], seconds, &mut workers[0].scratch);
++            workers[0].lap(Part::Sounds);
++        }
+ 
+         // A copy for a moment is a tenth of the decoder's memory. Without it every piece would keep its frames to the end.
+         let encoded = arena[..t * width].to_vec();
+diff --git a/src/main.rs b/src/main.rs
+index 84435c2..e3f93ad 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -3,6 +3,7 @@ mod serve;
+ use quill::audio::{RATE, Wav};
+ use quill::kernels::Format;
+ use quill::live::{Call, Steps};
++use quill::sounds::Reader;
+ use quill::{Model, PARTS, Profile, Request, Result, Session, Trace, Transcript};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::AtomicBool;
+@@ -22,6 +23,10 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
+                     does not help a computer that is short of memory, because the system drops unused weights by itself
+   --together 4      pieces of a long recording that are written at once: fewer need less memory and more time
+   --json            one line of JSON per clip
++  --sounds FILE     finished clips: also hear laughs, coughs and so on, and put tags such as [laughs] between the words. FILE holds
++                    the small network for it. With --json: the sounds and the words with their times. The words do not change
++  --delivery        finished clips: also measure how it was said, and put tags such as [whispers], [louder] or [slower] before a
++                    phrase. With --json: loudness, pitch, speed and pauses of every phrase
+   --live            play the clips as calls, in packets of 0.1 s. With --json also the early words.
+                     Without clips: serve calls over standard input and output (src/serve.rs)
+   --wait            live: begin the final text only when the clip is over, not in every pause
+@@ -52,6 +57,8 @@ struct Options {
+     profile: bool,
+     trace: Option<PathBuf>,
+     pack: Option<PathBuf>,
++    sounds: Option<PathBuf>,
++    delivery: bool,
+     clips: Vec<(PathBuf, Request)>,
+     /// The last one given, for calls that are served.
+     request: Request,
+@@ -74,6 +81,8 @@ fn options() -> Result<Options> {
+         profile: false,
+         trace: None,
+         pack: None,
++        sounds: None,
++        delivery: false,
+         clips: Vec::new(),
+         request: Request::default(),
+     };
+@@ -99,6 +108,8 @@ fn options() -> Result<Options> {
+             "--small" => o.small = true,
+             "--together" => o.together = Some(value()?.parse()?),
+             "--json" => o.json = true,
++            "--sounds" => o.sounds = Some(value()?.into()),
++            "--delivery" => o.delivery = true,
+             "--live" => o.live = true,
+             "--wait" => o.wait = true,
+             "--steady" => o.steady = true,
+@@ -160,6 +171,10 @@ fn run() -> Result<()> {
+     if o.small {
+         model.keep_small();
+     }
++    let sounds = o.sounds.as_deref().map(Reader::open).transpose()?;
++    if sounds.as_ref().is_some_and(|r| !model.fits(r)) {
++        return Err("the file for sounds was made for another model".into());
++    }
+     let loaded = start.elapsed().as_secs_f64();
+     let mut session = Session::new(&model, if o.trace.is_some() { 1 } else { o.threads });
+     if o.profile {
+@@ -174,6 +189,10 @@ fn run() -> Result<()> {
+     if o.live && o.share.is_some() {
+         return Err("--share is only for finished clips".into());
+     }
++    if o.live && (o.sounds.is_some() || o.delivery) {
++        return Err("--sounds and --delivery are only for finished clips so far".into());
++    }
++    (session.sounds, session.delivery) = (sounds.as_ref(), o.delivery);
+     session.share = o.share;
+     if let Some(together) = o.together {
+         session.together = together;
+@@ -198,13 +217,38 @@ fn run() -> Result<()> {
+         };
+         seconds += clip.seconds;
+         if o.json {
+-            let line = serde_json::json!({
++            let mut line = serde_json::json!({
+                 "file": path, "text": clip.text, "seconds": clip.seconds, "tokens": clip.tokens, "alarms": clip.alarms.all(),
+                 "unheard": clip.alarms.unheard, "too_much": clip.alarms.too_much, "empty": clip.alarms.empty,
+             });
++            if let Some(heard) = &clip.heard {
++                let round = |x: f64| (x * 100.).round() / 100.;
++                let sounds = heard.sounds.iter().map(|s| {
++                    let sure = round(s.confidence.into());
++                    serde_json::json!({"kind": s.kind, "start": round(s.start), "end": round(s.end), "confidence": sure})
++                });
++                let words = heard
++                    .words
++                    .iter()
++                    .map(|w| serde_json::json!({"text": w.text, "start": round(w.start), "end": round(w.end)}));
++                line["tagged"] = heard.text.as_str().into();
++                line["sounds"] = sounds.collect();
++                line["words"] = words.collect();
++                let phrases = heard.phrases.iter().map(|p| {
++                    serde_json::json!({
++                        "start": round(p.start), "end": round(p.end), "words": [p.words.start, p.words.end], "manner": p.manner,
++                        "level": round(p.level), "louder": round(p.louder), "pitch": round(p.pitch), "higher": round(p.higher),
++                        "lively": round(p.lively), "brighter": round(p.brighter), "speed": round(p.speed), "faster": round(p.faster), "voiced": round(p.voiced),
++                        "paused": round(p.paused), "before": round(p.before), "hesitations": p.hesitations,
++                    })
++                });
++                if o.delivery {
++                    line["phrases"] = phrases.collect();
++                }
++            }
+             println!("{line}");
+         } else {
+-            println!("{}", clip.text);
++            println!("{}", clip.heard.as_ref().map_or(&clip.text, |h| &h.text));
+         }
+         if let (Some(file), Some(trace)) = (&o.trace, session.workers[0].trace.take()) {
+             std::fs::write(file, trace.to_safetensors())?;
+@@ -287,6 +331,7 @@ fn live(
+         tokens: Vec::new(),
+         seconds: wav.len as f64 / RATE as f64,
+         alarms: call.alarms,
++        heard: None,
+     })
+ }
+ 
+diff --git a/src/sounds.rs b/src/sounds.rs
+new file mode 100644
+index 0000000..51a178d
+--- /dev/null
++++ b/src/sounds.rs
+@@ -0,0 +1,373 @@
++//! Laughs, coughs and other sounds, heard by a small second network that reads what the encoder has computed anyway.
++//!
++//! It never touches the words: the encoder and the decoder run as always, and the tags are put between finished words. Its weights
++//! are a file of their own (safetensors, F32), so a model file knows nothing of it.
++//!
++//! Per frame of 80 ms: one row of the encoder, a linear step to `width` values, a few convolutions over time whose results are
++//! added, and one number for every kind of sound.
++use crate::Result;
++use crate::kernels::{self, Bytes, Scratch};
++use serde_json::Value;
++use std::collections::HashMap;
++use std::fs::File;
++use std::path::Path;
++
++/// Seconds from one encoder frame to the next.
++pub const FRAME: f64 = 0.08;
++
++/// Something that was heard and is not a word.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Sound {
++    pub kind: String,
++    /// What stands in the text, without the brackets.
++    pub tag: String,
++    /// Seconds from the start of the recording.
++    pub start: f64,
++    pub end: f64,
++    /// The highest value the network gave, 0 to 1.
++    pub confidence: f32,
++}
++
++/// What a kind needs to count as heard.
++struct Kind {
++    name: String,
++    tag: String,
++    /// It has to reach `on` once and lasts as long as it stays above `off`.
++    on: f32,
++    off: f32,
++    /// Frames it has to last.
++    least: usize,
++    /// Pauses of up to so many frames do not end it.
++    gap: usize,
++}
++
++/// A convolution over time, as one matrix: for every frame the rows of all its taps stand side by side.
++struct Taps {
++    /// (taps x width) rows of `width`, the order [`kernels::gemm_f32`] wants.
++    weight: Vec<f32>,
++    bias: Vec<f32>,
++    taps: usize,
++    dilation: usize,
++}
++
++pub struct Reader {
++    /// It reads the output of this many encoder layers.
++    pub layer: usize,
++    inputs: usize,
++    width: usize,
++    /// `inputs` rows of `width`.
++    first: Vec<f32>,
++    first_bias: Vec<f32>,
++    taps: Vec<Taps>,
++    /// `width` rows, one value per kind.
++    last: Vec<f32>,
++    last_bias: Vec<f32>,
++    kinds: Vec<Kind>,
++}
++
++impl Reader {
++    pub fn open(path: &Path) -> Result<Reader> {
++        Reader::parse(&Bytes::map(&File::open(path)?)?).map_err(|e| format!("{}: {e}", path.display()).into())
++    }
++
++    fn parse(data: &Bytes) -> Result<Reader> {
++        let bytes = data.as_slice();
++        let length = bytes.first_chunk::<8>().ok_or("the file is empty")?;
++        let start = usize::try_from(u64::from_le_bytes(*length))?
++            .checked_add(8)
++            .ok_or("no index")?;
++        let header: Value = serde_json::from_slice(bytes.get(8..start).ok_or("the file is cut short")?)?;
++        let about = header["__metadata__"]["sounds"]
++            .as_str()
++            .ok_or("not a file for sounds")?;
++        let about: Value = serde_json::from_str(about)?;
++        let mut tensors = HashMap::new();
++        for (name, entry) in header.as_object().ok_or("no index")? {
++            if name == "__metadata__" {
++                continue;
++            }
++            let place = |i: usize| entry["data_offsets"][i].as_u64().map(|n| start + n as usize);
++            let (Some(from), Some(to), true) = (place(0), place(1), entry["dtype"] == "F32") else {
++                return Err(format!("{name} is not a table of F32").into());
++            };
++            let values = bytes.get(from..to).ok_or("the file is cut short")?.as_chunks::<4>().0;
++            let values: Vec<f32> = values.iter().map(|&b| f32::from_le_bytes(b)).collect();
++            tensors.insert(name.as_str(), values);
++        }
++        let mut take = |name: &str, size: usize| -> Result<Vec<f32>> {
++            let values = tensors.remove(name).ok_or_else(|| format!("no tensor {name}"))?;
++            if values.len() != size {
++                return Err(format!("{name} has {} values, not {size}", values.len()).into());
++            }
++            Ok(values)
++        };
++        let number = |v: &Value, name: &str| v[name].as_f64().ok_or_else(|| format!("no {name}"));
++        let (inputs, width) = (number(&about, "inputs")? as usize, number(&about, "width")? as usize);
++        let list = |name: &str| about[name].as_array().ok_or_else(|| format!("no {name}"));
++        let mut kinds = Vec::new();
++        for k in list("kinds")? {
++            let text = |name: &str| k[name].as_str().map(str::to_owned).ok_or("a kind without a name");
++            kinds.push(Kind {
++                name: text("name")?,
++                tag: text("tag")?,
++                on: number(k, "on")? as f32,
++                off: number(k, "off")? as f32,
++                least: number(k, "least")? as usize,
++                gap: number(k, "gap")? as usize,
++            });
++        }
++        let mut taps = Vec::new();
++        for (i, c) in list("convolutions")?.iter().enumerate() {
++            let (n, dilation) = (number(c, "taps")? as usize, number(c, "dilation")? as usize);
++            if n % 2 == 0 {
++                return Err("a convolution without a middle".into());
++            }
++            taps.push(Taps {
++                weight: take(&format!("conv.{i}"), n * width * width)?,
++                bias: take(&format!("conv.{i}.bias"), width)?,
++                taps: n,
++                dilation,
++            });
++        }
++        Ok(Reader {
++            layer: number(&about, "layer")? as usize,
++            inputs,
++            width,
++            first: take("first", inputs * width)?,
++            first_bias: take("first.bias", width)?,
++            taps,
++            last: take("last", width * kinds.len())?,
++            last_bias: take("last.bias", kinds.len())?,
++            kinds,
++        })
++    }
++
++    /// How many values a frame has to have.
++    pub fn inputs(&self) -> usize {
++        self.inputs
++    }
++
++    /// One row for every row of `x`: how sure it is of every kind, 0 to 1.
++    fn read(&self, x: &[f32], scratch: &mut Scratch) -> Vec<f32> {
++        let (t, width) = (x.len() / self.inputs, self.width);
++        let mut h = product(x, self.inputs, &self.first, &self.first_bias, scratch);
++        kernels::silu(&mut h);
++        for c in &self.taps {
++            let (wide, middle) = (c.taps * width, c.taps / 2);
++            let mut rows = vec![0.; t * wide];
++            for (at, row) in rows.chunks_exact_mut(wide).enumerate() {
++                for (i, to) in row.chunks_exact_mut(width).enumerate() {
++                    // Before the start and after the end there is nothing.
++                    let from = (at + i * c.dilation).checked_sub(middle * c.dilation);
++                    if let Some(from) = from.filter(|&f| f < t) {
++                        to.copy_from_slice(&h[from * width..][..width]);
++                    }
++                }
++            }
++            let mut y = product(&rows, wide, &c.weight, &c.bias, scratch);
++            kernels::silu(&mut y);
++            kernels::add_scaled(&mut h, &y, 1.);
++        }
++        let mut p = product(&h, width, &self.last, &self.last_bias, scratch);
++        p.iter_mut().for_each(|p| *p = 1. / (1. + (-*p).exp()));
++        p
++    }
++
++    /// The sounds in some encoder frames, the first of which is `from` seconds after the start of the recording.
++    pub fn hear(&self, x: &[f32], from: f64, scratch: &mut Scratch) -> Vec<Sound> {
++        let p = self.read(x, scratch);
++        let mut sounds = Vec::new();
++        for (i, kind) in self.kinds.iter().enumerate() {
++            let p: Vec<f32> = p.iter().skip(i).step_by(self.kinds.len()).copied().collect();
++            sounds.extend(kind.find(&p).into_iter().map(|(start, end, confidence)| Sound {
++                kind: kind.name.clone(),
++                tag: kind.tag.clone(),
++                start: from + start as f64 * FRAME,
++                end: from + end as f64 * FRAME,
++                confidence,
++            }));
++        }
++        sounds.sort_by(|a, b| a.start.total_cmp(&b.start));
++        sounds
++    }
++}
++
++impl Kind {
++    /// Start, end and highest value of everything loud enough.
++    fn find(&self, p: &[f32]) -> Vec<(usize, usize, f32)> {
++        let mut found: Vec<(usize, usize, f32)> = Vec::new();
++        let mut i = 0;
++        while i < p.len() {
++            if p[i] < self.on {
++                i += 1;
++                continue;
++            }
++            let after = found.last().map_or(0, |f| f.1);
++            let before = p[after..i].iter().rev().take_while(|&&p| p >= self.off).count();
++            let start = i - before;
++            let end = i + p[i..].iter().take_while(|&&p| p >= self.off).count().max(1);
++            let highest = p[start..end].iter().copied().fold(0., f32::max);
++            match found.last_mut() {
++                Some(last) if start - last.1 <= self.gap => *last = (last.0, end, last.2.max(highest)),
++                _ => found.push((start, end, highest)),
++            }
++            i = end;
++        }
++        found.retain(|f| f.1 - f.0 >= self.least);
++        found
++    }
++}
++
++/// x * weight + bias, with `inputs` values in every row of x.
++fn product(x: &[f32], inputs: usize, weight: &[f32], bias: &[f32], scratch: &mut Scratch) -> Vec<f32> {
++    let (t, n) = (x.len() / inputs, bias.len());
++    let mut y = vec![0.; t * n];
++    if t > 0 {
++        kernels::gemm_f32(t, n, inputs, x, inputs, weight, n, &mut y, n, scratch);
++    }
++    for y in y.chunks_exact_mut(n) {
++        y.iter_mut().zip(bias).for_each(|(y, b)| *y += b);
++    }
++    y
++}
++
++/// Puts tags into a text. `words` are the places where a word begins, as bytes of the text, with the time in seconds. A tag stands
++/// before the first word that begins after its time, or at the end. Without the tags the text is exactly the same.
++pub fn with_tags(text: &str, words: &[(usize, f64)], tags: &[(f64, &str)]) -> String {
++    let mut out = String::with_capacity(text.len() + 12 * tags.len());
++    let (mut done, mut word) = (0, 0);
++    for &(start, tag) in tags {
++        while word < words.len() && words[word].1 < start {
++            word += 1;
++        }
++        let at = words.get(word).map_or(text.len(), |w| w.0);
++        out.push_str(&text[done..at]);
++        done = at;
++        // The same sound twice in one place says no more than once.
++        let tag = format!("[{tag}]");
++        if out.trim_end().ends_with(&tag) {
++            continue;
++        }
++        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
++            out.push(' ');
++        }
++        out.push_str(&tag);
++        if at < text.len() {
++            out.push(' ');
++        }
++    }
++    out.push_str(&text[done..]);
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn tags_stand_where_the_sound_was() {
++        let text = "That was surprising. Yes.";
++        let words = [(0, 0.5), (5, 0.8), (9, 1.6), (21, 4.0)];
++        let tagged = |tags: &[(f64, &str)]| with_tags(text, &words, tags);
++        assert_eq!(tagged(&[]), text);
++        assert_eq!(tagged(&[(1.2, "laughs")]), "That was [laughs] surprising. Yes.");
++        assert_eq!(tagged(&[(0.1, "laughs")]), "[laughs] That was surprising. Yes.");
++        assert_eq!(tagged(&[(9., "coughs")]), "That was surprising. Yes. [coughs]");
++        let both = [(2., "coughs"), (2.5, "laughs"), (3., "laughs")];
++        assert_eq!(tagged(&both), "That was surprising. [coughs] [laughs] Yes.");
++        assert_eq!(with_tags("", &[], &[(1., "laughs")]), "[laughs]");
++        assert_eq!(
++            with_tags("東京は晴れ", &[(0, 0.), (9, 1.)], &[(0.5, "laughs")]),
++            "東京は [laughs] 晴れ"
++        );
++    }
++
++    #[test]
++    fn a_sound_starts_high_and_ends_low() {
++        let kind = Kind {
++            name: "laugh".into(),
++            tag: "laughs".into(),
++            on: 0.5,
++            off: 0.3,
++            least: 2,
++            gap: 1,
++        };
++        let p = [0.1, 0.4, 0.6, 0.4, 0.1, 0.7, 0.1, 0.1, 0.1, 0.9, 0.1, 0.4, 0.4];
++        assert_eq!(kind.find(&p), [(1, 6, 0.7)]);
++        assert_eq!(kind.find(&[0.5, 0.5]), [(0, 2, 0.5)]);
++        assert!(kind.find(&[0.4; 9]).is_empty() && kind.find(&[]).is_empty());
++    }
++
++    /// A small network with made-up weights against the same sums written out one by one.
++    #[test]
++    fn the_products_are_the_plain_sums() {
++        let numbers = |n: usize, seed: usize| -> Vec<f32> {
++            (0..n)
++                .map(|i| ((i * 37 + seed * 91) % 101) as f32 / 101. - 0.5)
++                .collect()
++        };
++        let (inputs, width, t) = (7, 4, 23);
++        let taps = |taps, dilation, seed| Taps {
++            weight: numbers(taps * width * width, seed),
++            bias: numbers(width, seed + 1),
++            taps,
++            dilation,
++        };
++        let kind = || Kind {
++            name: String::new(),
++            tag: String::new(),
++            on: 0.5,
++            off: 0.3,
++            least: 1,
++            gap: 0,
++        };
++        let reader = Reader {
++            layer: 1,
++            inputs,
++            width,
++            first: numbers(inputs * width, 1),
++            first_bias: numbers(width, 2),
++            taps: vec![taps(5, 1, 3), taps(3, 4, 5)],
++            last: numbers(width * 2, 7),
++            last_bias: numbers(2, 8),
++            kinds: vec![kind(), kind()],
++        };
++        let x = numbers(t * inputs, 9);
++        let silu = |x: f32| x / (1. + (-x).exp());
++        let plain = |x: &[f32], w: &[f32], b: &[f32], n: usize| -> Vec<f32> {
++            let k = w.len() / n;
++            let row = |x: &[f32]| -> Vec<f32> {
++                (0..n)
++                    .map(|c| b[c] + (0..k).map(|i| x[i] * w[i * n + c]).sum::<f32>())
++                    .collect()
++            };
++            x.chunks_exact(k).flat_map(row).collect()
++        };
++        let mut h: Vec<f32> = plain(&x, &reader.first, &reader.first_bias, width);
++        h.iter_mut().for_each(|h| *h = silu(*h));
++        for c in &reader.taps {
++            let mut y = h.clone();
++            for (at, y) in y.iter_mut().enumerate() {
++                let (frame, to) = ((at / width) as isize, at % width);
++                let mut sum = c.bias[to];
++                for tap in 0..c.taps {
++                    let from = frame + (tap as isize - (c.taps / 2) as isize) * c.dilation as isize;
++                    for i in 0..width {
++                        if (0..t as isize).contains(&from) {
++                            sum += h[from as usize * width + i] * c.weight[(tap * width + i) * width + to];
++                        }
++                    }
++                }
++                *y += silu(sum);
++            }
++            h = y;
++        }
++        let want = plain(&h, &reader.last, &reader.last_bias, 2);
++        let got = reader.read(&x, &mut Scratch::new());
++        assert_eq!(got.len(), 2 * t);
++        for (got, want) in got.iter().zip(want) {
++            assert!((got - 1. / (1. + (-want).exp())).abs() < 1e-5);
++        }
++        assert!(reader.read(&[], &mut Scratch::new()).is_empty());
++    }
++}
+diff --git a/src/tokenizer.rs b/src/tokenizer.rs
+index 76864a0..9e1a4f6 100644
+--- a/src/tokenizer.rs
++++ b/src/tokenizer.rs
+@@ -122,6 +122,31 @@ impl Tokenizer {
+         text.push_str(&String::from_utf8_lossy(&bytes));
+         text.trim().to_owned()
+     }
++
++    /// Where the words of `text` begin, which is what [`Tokenizer::decode`] makes of `tokens`: the byte, and the number of the
++    /// token. Without spaces between words (`spaced` as in [`join`]) every token that is whole characters counts as one.
++    pub fn words(&self, text: &str, tokens: &[u32], spaced: Option<bool>) -> Vec<(usize, usize)> {
++        let every = !spaced.unwrap_or_else(|| is_spaced(&[text]));
++        let (mut words, mut length) = (Vec::new(), 0);
++        for (i, &token) in tokens.iter().enumerate().filter(|t| *t.1 >= self.special) {
++            let piece = self.piece(token);
++            let letters = piece.strip_prefix(SPACE).unwrap_or(piece);
++            // Characters that came as single bytes make the lengths uncertain, so the word is looked up from here on.
++            if byte(piece).is_some() || letters.is_empty() {
++                continue;
++            }
++            let letters = letters.replace(SPACE, " ");
++            let Some(at) = text[length..].find(&letters).map(|at| at + length) else {
++                continue;
++            };
++            let first = words.is_empty() || text[..at].ends_with(char::is_whitespace);
++            if first || (every && letters.starts_with(char::is_alphanumeric)) {
++                words.push((if words.is_empty() { 0 } else { at }, i));
++            }
++            length = at + letters.len();
++        }
++        words
++    }
+ }
+ 
+ /// The value of a piece like `<0xE2>`.
+@@ -133,13 +158,16 @@ fn byte(piece: &str) -> Option<u8> {
+ /// Joins the texts of the pieces of a long recording. `None` for `spaced` decides by the script.
+ pub fn join(parts: &[String], spaced: Option<bool>) -> String {
+     let parts: Vec<&str> = parts.iter().map(String::as_str).filter(|p| !p.is_empty()).collect();
+-    let spaced = spaced.unwrap_or_else(|| {
+-        let letters = || parts.iter().flat_map(|p| p.chars()).filter(|c| c.is_alphabetic());
+-        2 * letters().filter(|&c| is_chinese_or_japanese(c)).count() <= letters().count()
+-    });
++    let spaced = spaced.unwrap_or_else(|| is_spaced(&parts));
+     parts.join(if spaced { " " } else { "" })
+ }
+ 
++/// Whether the script has spaces between words.
++fn is_spaced(parts: &[&str]) -> bool {
++    let letters = || parts.iter().flat_map(|p| p.chars()).filter(|c| c.is_alphabetic());
++    2 * letters().filter(|&c| is_chinese_or_japanese(c)).count() <= letters().count()
++}
++
+ fn is_chinese_or_japanese(c: char) -> bool {
+     matches!(u32::from(c),
+         0x3040..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF66..=0xFF9F
+@@ -158,6 +186,20 @@ mod tests {
+         assert_eq!(t.find("▁5"), Some(5));
+     }
+ 
++    #[test]
++    fn words_are_found_in_the_text() {
++        let pieces = [
++            "<|en|>", "▁So", "me", "▁", "5", "<0xE2>", "<0x82>", "<0xAC>", ".", "▁So", "東京", "は",
++        ];
++        let t = Tokenizer::new(pieces.into_iter(), 1);
++        let words = |tokens: &[u32], spaced| t.words(&t.decode(tokens), tokens, spaced);
++        assert_eq!(t.decode(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), "Some 5€. So");
++        assert_eq!(words(&[1, 2, 3, 4, 5, 6, 7, 8, 9], None), [(0, 0), (5, 3), (11, 8)]);
++        assert_eq!(words(&[0, 1, 9, 9], None), [(0, 1), (3, 2), (6, 3)]);
++        assert_eq!(words(&[10, 11, 8, 10], None), [(0, 0), (6, 1), (10, 3)]);
++        assert!(words(&[], None).is_empty() && words(&[0], None).is_empty());
++    }
++
+     #[test]
+     fn long_recordings_are_joined_by_script() {
+         let parts = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+diff --git a/src/worker.rs b/src/worker.rs
+index aa142a5..a311825 100644
+--- a/src/worker.rs
++++ b/src/worker.rs
+@@ -20,9 +20,10 @@ pub enum Part {
+     DecoderCross,
+     DecoderFeedForward,
+     DecoderOutput,
++    Sounds,
+ }
+ 
+-pub const PARTS: [Part; 12] = [
++pub const PARTS: [Part; 13] = [
+     Part::Mel,
+     Part::Subsampling,
+     Part::FeedForward,
+@@ -35,6 +36,7 @@ pub const PARTS: [Part; 12] = [
+     Part::DecoderCross,
+     Part::DecoderFeedForward,
+     Part::DecoderOutput,
++    Part::Sounds,
+ ];
+ 
+ #[derive(Default)]
+diff --git a/tools/sounds/export.py b/tools/sounds/export.py
+new file mode 100644
+index 0000000..aa040e4
+--- /dev/null
++++ b/tools/sounds/export.py
+@@ -0,0 +1,48 @@
++"""Writes the small network for sounds into the file that `quill --sounds` reads: export.py RUN.pt RULES.json OUT.safetensors
++
++RULES.json: {kind: [on, off, least frames, gap frames]}. Kinds without a rule are left out. The mean and the spread of the inputs are folded into the first
++matrix. All tensors are F32 and lie as the program wants them: rows are inputs, columns are outputs.
++"""
++import json
++import struct
++import sys
++
++import torch
++
++TAGS = {"laugh": "laughs", "cough": "coughs", "breath": "breathes", "throat": "clears throat", "sniff": "sniffs", "mouth": "smacks lips", "sigh": "sighs", "cry": "cries",
++        "sneeze": "sneezes", "applause": "applause", "music": "music", "singing": "singing", "whisper": "whispers", "shout": "shouts", "laughing-speech": "laughing"}
++
++
++def main(run, rules, out):
++    saved, rules = torch.load(run, weights_only=False, map_location="cpu"), json.load(open(rules))
++    s = {k: v.double() for k, v in saved["state"].items()}
++    if len(saved["layers"]) != 1:
++        raise SystemExit("the program reads one layer")
++    keep = [i for i, k in enumerate(saved["kinds"]) if k in rules]
++    w = s["inp.weight"] / s["spread"].flatten()
++    tensors = {"first": w.T, "first.bias": s["inp.bias"] - w @ s["mean"].flatten(), "last": s["out.weight"][keep].T, "last.bias": s["out.bias"][keep]}
++    convolutions = []
++    for i, d in enumerate(saved["dilations"]):
++        c = s[f"conv.{i}.weight"]  # outputs x inputs x taps, the oldest frame first
++        tensors |= {f"conv.{i}": c.permute(2, 1, 0).flatten(0, 1), f"conv.{i}.bias": s[f"conv.{i}.bias"]}
++        convolutions.append(dict(taps=c.shape[2], dilation=d))
++    kinds = []
++    for i in keep:
++        k = saved["kinds"][i]
++        on, off, least, gap = rules[k]
++        kinds.append(dict(name=k, tag=TAGS[k], on=on, off=off, least=least, gap=gap))
++    about = dict(layer=saved["layers"][0], inputs=768, width=saved["width"], convolutions=convolutions, kinds=kinds)
++    header, data = {"__metadata__": {"sounds": json.dumps(about)}}, b""
++    for name, x in tensors.items():
++        b = x.contiguous().float().numpy().astype("<f4").tobytes()
++        header[name] = dict(dtype="F32", shape=list(x.shape), data_offsets=[len(data), len(data) + len(b)])
++        data += b
++    head = json.dumps(header).encode()
++    head += b" " * (-len(head) % 8)
++    with open(out, "wb") as f:
++        f.write(struct.pack("<Q", len(head)) + head + data)
++    print(f"{out}: {(8 + len(head) + len(data)) / 1e6:.2f} MB, layer {about['layer']}, {len(kinds)} kinds")
++
++
++if __name__ == "__main__":
++    main(*sys.argv[1:])
