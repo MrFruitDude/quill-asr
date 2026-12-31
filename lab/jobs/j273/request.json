@@ -1,0 +1,11 @@
+{
+ "arch": [
+  "x86",
+  "arm"
+ ],
+ "steps": [],
+ "copies": 1,
+ "versions": [],
+ "script": "extra.sh",
+ "build": false
+}
