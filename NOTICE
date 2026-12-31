@@ -13,6 +13,11 @@ hold its weights in changed form: rounded to fewer bits, scaled and reordered.
 "Cohere" is a name of its owner. This project is not affiliated with or endorsed
 by Cohere.
 
+Quill also runs SpeedASR-v1-65M by SpeedAudio261119
+(https://huggingface.co/SpeedAudio261119/SpeedASR-v1-65M), Apache License 2.0. That model
+is not included either. Files made from it with `--pack` hold its weights in changed form:
+rounded to fewer bits, scaled and reordered, and given other names.
+
 The small network for sounds
 ----------------------------
 tools/sounds/sounds.safetensors was trained on the AMI Meeting Corpus and the ICSI Meeting Corpus
@@ -27,6 +32,9 @@ Code
 The computation follows the implementation of the model in Hugging Face
 Transformers (https://github.com/huggingface/transformers, cohere_asr_v2), Apache
 License 2.0. It was written anew in Rust and, in tools/quantize/qsim.py, in PyTorch.
+The computation of SpeedASR-v1-65M (src/small) follows its own code and the Zipformer of
+Icefall (https://github.com/k2-fsa/icefall), both Apache License 2.0. It was written anew
+in Rust; none of their code is included.
 
 Audio
 -----
