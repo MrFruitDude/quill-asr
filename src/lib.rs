@@ -603,7 +603,8 @@ impl<'a> Session<'a> {
     }
 
     /// What the encoder has after some layers (in rising order, from 1 on), for every piece of a recording: its start in seconds, the
-    /// layer, and one row for every frame. Nothing after the last of these layers is computed. This is what a network for sounds is
+    /// layer, and one row for every frame. Nothing after the last of these layers is computed. The rows are what the next layer gets.
+    /// Only those of the model's very last layer have been through the encoder's final norm. This is what a network for sounds is
     /// trained on.
     pub fn states(&mut self, wav: &mut Wav, layers: &[usize], out: &mut Rows<'_>) -> Result<()> {
         let model = self.model;

@@ -1,4 +1,4 @@
-//! Reads a WAV file piece by piece, so that an hour of audio never sits in memory.
+//! Reads a WAV file piece by piece, so that an hour of audio never sits in memory. Sound that is in memory already works too.
 use crate::Result;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -7,12 +7,19 @@ use std::path::Path;
 pub const RATE: usize = 16_000;
 
 pub struct Wav {
-    file: File,
-    start: u64,
-    channels: usize,
-    kind: Kind,
+    source: Source,
     /// Samples per channel.
     pub len: usize,
+}
+
+enum Source {
+    File {
+        file: File,
+        start: u64,
+        channels: usize,
+        kind: Kind,
+    },
+    Memory(Vec<f32>),
 }
 
 #[derive(Clone, Copy)]
@@ -31,6 +38,14 @@ impl Kind {
 }
 
 impl Wav {
+    /// Sound that is in memory already: mono in [-1, 1], [`RATE`] samples per second.
+    pub fn from_samples(samples: Vec<f32>) -> Wav {
+        Wav {
+            len: samples.len(),
+            source: Source::Memory(samples),
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Wav> {
         let mut file = File::open(path)?;
         let size = file.metadata()?.len();
@@ -78,11 +93,13 @@ impl Wav {
                 let rest = size.saturating_sub(start);
                 let bytes = if length == 0 { rest } else { length.min(rest) };
                 return Ok(Wav {
-                    file,
-                    start,
-                    channels,
-                    kind,
                     len: bytes as usize / (channels * kind.bytes()),
+                    source: Source::File {
+                        file,
+                        start,
+                        channels,
+                        kind,
+                    },
                 });
             } else {
                 file.seek_relative((length + length % 2) as i64)?;
@@ -92,15 +109,29 @@ impl Wav {
 
     /// Samples `from..from + out.len()` as mono in [-1, 1].
     pub fn read(&mut self, from: usize, out: &mut [f32]) -> Result<()> {
-        let step = self.channels * self.kind.bytes();
-        self.file.seek(SeekFrom::Start(self.start + (from * step) as u64))?;
+        let (file, start, channels, kind) = match &mut self.source {
+            Source::File {
+                file,
+                start,
+                channels,
+                kind,
+            } => (file, *start, *channels, *kind),
+            Source::Memory(samples) => {
+                let end = from.checked_add(out.len());
+                let samples = end.and_then(|end| samples.get(from..end));
+                out.copy_from_slice(samples.ok_or("more samples asked for than there are")?);
+                return Ok(());
+            }
+        };
+        let step = channels * kind.bytes();
+        file.seek(SeekFrom::Start(start + (from * step) as u64))?;
         let mut bytes = vec![0; step * out.len().min(4096)];
-        let share = 1. / self.channels as f32;
+        let share = 1. / channels as f32;
         for out in out.chunks_mut(4096) {
             let bytes = &mut bytes[..out.len() * step];
-            self.file.read_exact(bytes)?;
+            file.read_exact(bytes)?;
             for (y, frame) in out.iter_mut().zip(bytes.chunks_exact(step)) {
-                let sum: f32 = match self.kind {
+                let sum: f32 = match kind {
                     Kind::I16 => {
                         let samples = frame.as_chunks::<2>().0;
                         samples.iter().map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.).sum()
@@ -111,5 +142,44 @@ impl Wav {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same sound from a file and from memory gives the same values, wherever the reading starts.
+    #[test]
+    fn memory_reads_like_a_file() {
+        let samples: Vec<f32> = (0..10_000).map(|i| (i as f32 * 0.37).sin() * 0.8).collect();
+        let mut bytes = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        bytes.extend(16u32.to_le_bytes());
+        for word in [3u16, 1] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend((RATE as u32).to_le_bytes());
+        bytes.extend((RATE as u32 * 4).to_le_bytes());
+        for word in [4u16, 32] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(b"data");
+        bytes.extend((samples.len() as u32 * 4).to_le_bytes());
+        bytes.extend(samples.iter().flat_map(|x| x.to_le_bytes()));
+        let path = std::env::temp_dir().join(format!("quill-memory-{}.wav", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let file = Wav::open(&path);
+        std::fs::remove_file(&path).unwrap();
+        let (mut file, mut memory) = (file.unwrap(), Wav::from_samples(samples.clone()));
+        assert_eq!((file.len, memory.len), (samples.len(), samples.len()));
+        for (from, n) in [(0, 10_000), (1, 4_097), (9_999, 1), (10_000, 0)] {
+            let (mut a, mut b) = (vec![0.; n], vec![0.; n]);
+            file.read(from, &mut a).unwrap();
+            memory.read(from, &mut b).unwrap();
+            assert_eq!(a, b);
+            assert_eq!(a, samples[from..from + n]);
+        }
+        assert!(memory.read(9_999, &mut [0.; 2]).is_err());
+        assert!(memory.read(usize::MAX, &mut [0.; 2]).is_err());
     }
 }
