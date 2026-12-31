@@ -1,0 +1,7 @@
+# Every loop starts at a multiple of 32 bytes. Without this, the place of the hot loops moves with any change anywhere in the program,
+# and on Arm Neoverse N2 a bad place was measured to cost 1.2 to 1.6% of the speed. The results are the same bits either way.
+#
+# This holds for whoever builds in this folder. It does not hold if RUSTFLAGS is set (add the setting there), and not for another
+# project that uses quill as a library (put these lines into that project's own .cargo/config.toml).
+[build]
+rustflags = ["-C", "llvm-args=-align-loops=32"]

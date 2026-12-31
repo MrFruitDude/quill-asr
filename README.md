@@ -111,6 +111,8 @@ ffmpeg -v error -i recording.mp3 -ar 16000 -ac 1 recording.wav
 ./target/release/quill --model "${model}-local.quill" --language en recording.wav
 ```
 
+If you set `RUSTFLAGS` or use Quill as a library in another project, add `-C llvm-args=-align-loops=32` to your own flags, because the [setting in this folder](.cargo/config.toml) does not apply there and some ARM servers can then be up to 1.6% slower.
+
 <details>
 <summary>Build 8-bit Nano weights from Cohere's original model</summary>
 
