@@ -4,6 +4,7 @@
 use crate::Result;
 use crate::config::Config;
 use crate::kernels::{self, Bytes, Format, Packed};
+use crate::shrink::Shrunk;
 use crate::tokenizer::Tokenizer;
 use crate::weights::Source;
 use serde_json::{Map, Value, json};
@@ -22,21 +23,33 @@ pub struct ModelFile {
     config: Config,
     portable: bool,
     index: Value,
-    data: Bytes,
+    data: Data,
     file: File,
+}
+
+/// The plain file, or a small one that is unpacked part by part.
+enum Data {
+    Plain(Bytes),
+    Small(Shrunk),
 }
 
 impl ModelFile {
     pub fn is_one(path: &Path) -> bool {
         let mut head = [0; 8];
         let read = File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
-        read.is_ok() && head == *MAGIC
+        read.is_ok() && (head == *MAGIC || Shrunk::is_one(&head))
     }
 
     pub fn open(path: &Path) -> Result<ModelFile> {
         let file = File::open(path)?;
-        let data = Bytes::map(&file)?;
-        let bytes = data.as_slice();
+        let all = Bytes::map(&file)?;
+        let (head, data) = if Shrunk::is_one(all.as_slice()) {
+            let small = Shrunk::open(all)?;
+            (small.head()?, Data::Small(small))
+        } else {
+            (all.clone(), Data::Plain(all))
+        };
+        let bytes = head.as_slice();
         if bytes.get(..8) != Some(MAGIC) {
             return Err("not a quill file".into());
         }
@@ -49,6 +62,10 @@ impl ModelFile {
         let index: Value = serde_json::from_slice(index)?;
         let portable = index["layout"] == "portable";
         let made = index["layout"].as_str().unwrap_or("unknown");
+        // A packed file is used where it lies, and the parts of a small one do not lie where its header says.
+        if !portable && matches!(data, Data::Small(_)) {
+            return Err("the file is damaged: only portable files have a small form".into());
+        }
         if !portable && !kernels::best_for(made) {
             let want = Packed::layout();
             return Err(format!("this file is laid out for {made}, but this CPU needs {want}. Pack it again").into());
@@ -80,7 +97,10 @@ impl ModelFile {
         let place = number("offset").zip(number("length"));
         let (start, length) = place.ok_or_else(|| format!("no tensor {name} in the file"))?;
         let end = start.checked_add(length).ok_or("a damaged index")?;
-        let part = self.data.part(start..end);
+        let part = match &self.data {
+            Data::Plain(data) => data.part(start..end),
+            Data::Small(small) => small.part(start..end)?,
+        };
         Ok(part.ok_or_else(|| format!("{name} is cut short"))?)
     }
 

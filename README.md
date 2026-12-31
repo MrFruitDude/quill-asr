@@ -138,6 +138,7 @@ Useful options:
 | `--clean` | leaves out hesitations and repetitions |
 | `--threads 4` | faster, at the price of more processor time in total |
 | `--memory 64` | runs in about 64 MiB, weights included, with the same words. They are read from the disk again for every recording, about 230 MB however short it is, so many short clips take much longer, and the file leaves the system's cache. Below about 55 (long recordings: 90) a part is read again for every word, and the disk decides how long it takes; on btrfs and squashfs that is slow. The Nano model needs at least 32, or 44 with several threads. Not for live calls |
+| `--shrink FILE` | writes the portable model file about 12% smaller without changing one number, for keeping and sending. `--pack` and `--model` read it, `--restore FILE` turns it back. See [FORMAT.md](FORMAT.md) |
 | `--sounds FILE`, `--delivery` | laughs, coughs and the way something was said, see below |
 | `--json`, `--profile` | details per recording, processor time per part |
 | `--live` | plays recordings as live calls. Without recordings it serves calls over standard input and output, see [src/serve.rs](src/serve.rs) |

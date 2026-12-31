@@ -12,6 +12,8 @@ use std::time::Instant;
 const USAGE: &str = "\
 usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
        quill --model FOLDER --bits 8 --pack FILE     writes a file that loads at once and is shared by processes
+       quill --model PORTABLE --shrink FILE          the same portable file in fewer bytes; --pack and --model take it too
+       quill --model SMALL --restore FILE            and back, byte for byte
 
   --language en     two letters, or auto (default), for the clips after it
   --clean           leave out hesitations and repetitions in the clips after it
@@ -58,6 +60,8 @@ struct Options {
     profile: bool,
     trace: Option<PathBuf>,
     pack: Option<PathBuf>,
+    shrink: Option<PathBuf>,
+    restore: Option<PathBuf>,
     sounds: Option<PathBuf>,
     delivery: bool,
     states: Option<(Vec<usize>, PathBuf)>,
@@ -82,6 +86,8 @@ fn options() -> Result<Options> {
         profile: false,
         trace: None,
         pack: None,
+        shrink: None,
+        restore: None,
         sounds: None,
         delivery: false,
         states: None,
@@ -153,13 +159,17 @@ fn options() -> Result<Options> {
             }
             "--profile" => o.profile = true,
             "--pack" => o.pack = Some(value()?.into()),
+            "--shrink" => o.shrink = Some(value()?.into()),
+            "--restore" => o.restore = Some(value()?.into()),
             "--trace" => o.trace = Some(value()?.into()),
             "--help" | "-h" => return Err(USAGE.into()),
             _ if arg.starts_with("--") => return Err(format!("unknown option {arg}\n\n{USAGE}").into()),
             _ => o.clips.push((arg.into(), request.clone())),
         }
     }
-    if o.model.as_os_str().is_empty() || (o.clips.is_empty() && o.pack.is_none() && !o.live) {
+    if o.model.as_os_str().is_empty()
+        || (o.clips.is_empty() && [&o.pack, &o.shrink, &o.restore].iter().all(|f| f.is_none()) && !o.live)
+    {
         return Err(USAGE.into());
     }
     if o.live && o.memory.is_some() {
@@ -194,6 +204,19 @@ fn run() -> Result<()> {
     // Live calls ask for the same blocks all the time, and getting them anew from the system costs them time.
     if !o.live {
         quill::kernels::return_large_blocks();
+    }
+    if let Some(file) = &o.shrink {
+        return Model::shrink(&o.model, file, |name, before, after| {
+            if o.profile {
+                println!(
+                    "{name:24} {before:>11} -> {after:>10}  {:.3} of 4",
+                    4. * after as f64 / before.max(1) as f64
+                );
+            }
+        });
+    }
+    if let Some(file) = &o.restore {
+        return Model::restore(&o.model, file);
     }
     if let Some(file) = &o.pack {
         return Model::pack(&o.model, o.format, file);

@@ -15,6 +15,7 @@ mod mel;
 mod pack;
 mod runaway;
 mod shelf;
+mod shrink;
 pub mod sounds;
 mod tokenizer;
 pub mod weights;
@@ -55,6 +56,16 @@ pub struct Model {
     file: Option<File>,
 }
 
+/// A file in use must not change, so the new one is written beside it and then takes its name. A failure leaves nothing behind.
+fn finished(to: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let unfinished = to.with_extension("unfinished");
+    let done = write(&unfinished).and_then(|()| Ok(std::fs::rename(&unfinished, to)?));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&unfinished);
+    }
+    done
+}
+
 impl Model {
     /// Opens a file made by [`Model::pack`], and uses it in place. The folder of the published checkpoint (then with
     /// `format`) and a portable file work too, but are packed into this process's own memory every time.
@@ -71,19 +82,38 @@ impl Model {
 
     /// Writes one file for this kind of CPU, from a folder or a portable file.
     pub fn pack(from: &Path, format: Format, to: &Path) -> Result<()> {
-        // A file in use must not change, so the new one is finished first and then takes its name.
-        let unfinished = to.with_extension("unfinished");
         fn record(source: &impl Source, to: &Path) -> Result<()> {
             let recorder = Recorder::new(source, to)?;
             Model::load(&recorder)?;
             recorder.finish()
         }
         if ModelFile::is_one(from) {
-            record(&ModelFile::open(from)?, &unfinished)?;
+            let from = ModelFile::open(from)?;
+            finished(to, |to| record(&from, to))
         } else {
-            record(&Checkpoint::open(from, format)?, &unfinished)?;
+            let from = Checkpoint::open(from, format)?;
+            finished(to, |to| record(&from, to))
         }
-        Ok(std::fs::rename(unfinished, to)?)
+    }
+
+    /// Writes a portable file as small as it goes, for keeping and for sending. [`Model::open`] and [`Model::pack`] take it as well, and
+    /// [`Model::restore`] gives back the same file, byte for byte; this is checked before the small one gets its name. `say` hears
+    /// what every part of it took: name, bytes before and after.
+    pub fn shrink(from: &Path, to: &Path, say: impl FnMut(&str, usize, usize)) -> Result<()> {
+        let plain = kernels::Bytes::map(&std::fs::File::open(from)?)?;
+        let small = shrink::shrink(plain.as_slice(), say)?;
+        let mut again = std::io::Cursor::new(Vec::with_capacity(plain.len()));
+        shrink::Shrunk::open(kernels::Bytes::from_slice(&small))?.restore(&mut again)?;
+        if again.into_inner() != plain.as_slice() {
+            return Err("this file cannot be made smaller: something in it is not described by its header".into());
+        }
+        finished(to, |to| Ok(std::fs::write(to, small)?))
+    }
+
+    /// Writes the portable file that a small one was made from.
+    pub fn restore(from: &Path, to: &Path) -> Result<()> {
+        let small = shrink::Shrunk::open(kernels::Bytes::map(&std::fs::File::open(from)?)?)?;
+        finished(to, |to| small.restore(&mut std::fs::File::create(to)?))
     }
 
     fn load(source: &impl Source) -> Result<Model> {
@@ -929,6 +959,22 @@ mod tests {
             text.iter().rev().copied().collect(),
             vec![3; 20],
         ]
+    }
+
+    #[test]
+    fn a_failure_leaves_no_file_and_the_old_one_in_place() {
+        let path = std::env::temp_dir().join(format!("quill-test-{}-finished.quill", std::process::id()));
+        let there = || std::fs::read(&path).unwrap();
+        finished(&path, |to| Ok(std::fs::write(to, "good")?)).unwrap();
+        assert!(there() == b"good");
+        let half = |to: &Path| -> Result<()> {
+            std::fs::write(to, "half")?;
+            Err("the disk is full".into())
+        };
+        assert!(finished(&path, half).is_err());
+        assert!(there() == b"good");
+        assert!(!path.with_extension("unfinished").exists());
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Whatever stays on the disk, frames and texts are those of a model in memory, bit for bit.

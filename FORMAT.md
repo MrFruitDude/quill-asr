@@ -1,6 +1,6 @@
 # The weights file
 
-One file holds a whole model: sizes, tokens and all weights. It comes with one of two contents:
+One file holds a whole model: sizes, tokens and all weights. It comes with one of two contents, and the first one also in a small form for sending (below):
 
 - **portable**: whole numbers and scales in plain row order, the same for every CPU. `tools/quantize/convert.py` writes it.
 - **packed**: the same numbers in the order one CPU family wants. `quill --model portable.quill --pack packed.quill` writes it, once per machine.
@@ -38,6 +38,30 @@ All numbers are little-endian. Offsets count from the start of the file. Every t
 - `special`: tokens below this number are never printed.
 - `vocab.text` is every token's piece, one after the other, in UTF-8. `vocab.ends` holds the end of each piece in it.
 - The timestamp heads are left out. A reader must ignore tensors it does not know, so they can be added later.
+
+## The small file
+
+`quill --model portable.quill --shrink small.quill` writes a portable file in as few bytes as it can, without changing one number. It is for keeping and for sending: `--pack` and `--model` take it as they take the portable one, and `--restore` gives the portable one back, byte for byte. A packed file made from it is the same as one made from the portable file, so nothing is slower or larger afterwards. Only unpacking takes time, once.
+
+```
+0..8     "QUILL\0\0\x02"
+8..16    length of the portable file, u64
+16..20   length of the directory, u32
+20..24   CRC-32 of bytes 0..20 and the directory
+24..     directory, then the parts, one after the other without gaps
+```
+
+The directory is a row of whole numbers, 7 bits a byte, the lowest first, the top bit says that more follow: the number of parts, then for each part its kind, its number of pieces, for every piece the gap since the piece before it (from the start of the portable file for the first one) and its length, then the length of the part here, and last its CRC-32 as 4 plain bytes. What no piece covers is zero. The file ends with the last part. A file that is cut short, too long or damaged is refused.
+
+| Kind | Holds |
+|---|---|
+| 0 | text and anything unknown; part 0 is the front of the portable file with its header |
+| 1 | f32 values |
+| 2 | u32 values that mostly grow |
+| 3 | one `Q4` matrix: its codes and its `f16` scales |
+| 4 | the codes of one `Q8` matrix |
+
+Every part is one stream of a range coder and needs no other part, except that a matrix may refer to up to four matrices before it. `src/shrink.rs` is the exact description. In short, for 4-bit codes: a *unit* is a row or a column. Units may name vectors of other units (`Likeness`): the vector with which a hidden unit writes looks like those with which it reads, and each unit says how much of them to expect. The expected code, in quarters, and its expected distance, from what the column and the unit had so far, choose one of 2,665 tables of 16 counts. These start as normal distributions and learn. All of that is done in f32 with sums, products, quotients and square roots only, one after the other, so that every CPU gets the same.
 
 ## Matrices, portable
 
