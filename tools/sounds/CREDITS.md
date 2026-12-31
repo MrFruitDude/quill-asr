@@ -1,4 +1,6 @@
-# Makers of the CC BY clips
+# Makers of the CC BY clips, and the videos
+
+## Clips
 
 The small network for sounds was trained, among other things, on these clips of [FSD50K](https://zenodo.org/records/4060432), which come from [Freesound](https://freesound.org).
 Each is under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). They were cut, mixed into speech and changed in loudness. A number `N` stands for `https://freesound.org/s/N`.
@@ -696,3 +698,23 @@ Another 1958 clips are CC0. No clip is included here.
 - YleArkisto: 319330, 322464, 329893, 343477, 343478, 367839, 389774
 - Zabuhailo: 149042, 149043, 166046, 166047, 166049, 166051, 166052, 166054, 191334, 240138
 - Zbyhek: 167485
+
+## Videos
+
+It was also trained on parts of these 310 videos, which [YODAS](https://huggingface.co/datasets/espnet/yodas) lists under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+YODAS does not name the uploaders, their names stand at the videos. `ID` stands for `https://www.youtube.com/watch?v=ID`. Parts with captions were cut out and joined. No video or sound is included here.
+
+- Arabic: `kFgjaQjCS1Q`, `uWKjR_NcKKM`, `wAF0aERLSYE`, `wxPKaCDaCM8`, `zLpwLRDIuw0`
+- Chinese: `eQnncdBaN6Y`
+- Dutch: `b0o6km_5Mhk`, `iViUUuf6f3E`
+- English: `-64oocCavsc`, `-6Y5e-pvEJg`, `-xlnO2sW1Pu`, `0FwM4eL-Qs4`, `0Ps1iYxjNvM`, `0SDbMieuQA8`, `105wzfXk2I0`, `1fkHpj52lSE`, `APETacGHvfQ`, `F3qV1BbU2f4`, `FRVjZ6f-Kl0`, `FUwlkPFNjk0`, `FsgNLRoc_vE`, `FzIi1NJAA1M`, `G2NlnRZkW9k`, `Nfff7mJ5VCE`, `Q-HvW1J5eGI`, `QAuHmQzEODo`, `QcGuDcRYGHk`, `QuvSMyavvtE`, `S61Esfpgjcy`, `SCAoLM4ovFu`, `SL3blQOktpQ`, `T0rBJmZYYdy`, `T8telJa28cU`, `TIUkffGnopQ`, `TKVL8ap-wqM`, `TKjpnqLrvD0`, `TLkAtXoCAFc`, `TbHIbxmEuxA`, `U2tzAh31CrQ`, `U4evUjHHwvy`, `UUQtqIbUHhE`, `Uu9yEGUPVs8`, `YKznF2ATSCA`, `YYzJj3aKKG4`, `Ymk6uoQsnEI`, `Yt1PPVUOEh0`, `_5Y-fzSXCCk`, `_EhMatJTlYk`, `_hQzp96Qa6E`, `mRCcEcqpxgk`, `mhkylyn5Wnk`, `npL_hWp9yoY`, `o3jQn_EqecE`
+- French: `8Tz28DPaCDA`, `98dqjHAoelY`, `9Hhg_N0XNPu`, `9KpxBzie1f4`, `9N8gRUwNYa4`, `9qH8l7Cnz3g`, `LUcAwPkaftc`, `PwHTrnnInaE`, `Q-sWA3x69Sy`, `Q8Mi3p2VA_o`, `YMWhzun7iII`, `YfpbGAqj_0o`, `YtXVbN11Ri8`, `a04dmeIbmzU`, `a4OPwxQ9qjQ`, `hJpE576BV9A`, `hrm5Ad-ivay`, `hyy6dOyjGig`, `hzdNanvQDFu`, `jZoIgp1v9Qu`, `kuUVq8tKASk`, `tMiojwpLaKg`, `twSGBnQL5sU`, `u7tGoot-ZzE`, `uONZ3JyxwhM`, `vfSCnbBmOzI`, `wUTG2fOf9eu`, `wZ9PTfwoKLE`, `wgdri2xzqqQ`
+- German: `ADausdt48GA`, `AHhZ8KfDLmc`, `AX57nZYOsm4`, `BE4r4ZRlx7Y`, `BpakBYOzWZk`, `Btcn28TzjoU`, `BzI75DmFZCY`, `BzhwNEG42zY`, `FF2lVskl7aI`, `FHRxpJ2_34Q`, `FOJGW1P1zzI`, `G7OIGvKl8oE`, `GTDdbMkSqAc`, `GUqdAX7mLIY`, `Gcr1rVHikq8`, `GmBTcNe__CU`, `GnF_5ninQXY`, `GwZ0shUFvMU`, `Ie6OYVGyKYI`, `IwkEio5bOoI`, `J62JfL8HLHY`, `JTh_YyYJtBQ`, `JlP7N147CJE`, `JlazwjSwZr8`, `JtUDL3_GDmM`, `Jvh4fDfCI2g`, `Jy1SOxufOMo`, `K5Q7vu8qy8c`, `KB5Av2n47D8`, `K_COeocX2QU`, `Kw9UOVt5lkQ`, `KwiT0Z9aMn0`, `WS0nhbyPUnA`, `WTNAdPrwkEy`, `X59SwaPQwOo`, `X7Rb-SnxP10`, `XIrSNhWQYVA`, `XLVOOd4Pt7I`, `XVK7E-VcHP8`, `XjDRAIm0ALI`, `cb6F2nrlBHg`, `d-feTEZRoMc`, `dHeXgJr6ieM`, `dI4waVsQD1y`, `dIx7nuVUHjY`, `dPB-06DKkzU`, `dY6fsI_yyk0`, `dl5c-rur8lQ`, `rd_3q4aexgu`, `rdeU1e8q9xI`, `sBuH0DitqaA`, `sNMs9glL9Rg`, `sUv9Cdxgpbo`, `s_nLZVVuHay`, `spfQUfTmmfc`, `t95z9XZakwM`, `tDSfFjZz65c`, `tDsM4Bd0sOI`, `tMKd06MnpoE`, `tYuN0rwVqyk`, `tvHgy7l00Z4`, `xDSX61uw7MQ`, `xJSR5vhyGTA`, `xKxvebCvBp4`, `xvtZkocz_Ku`
+- Greek: `1UUkc3p6f3U`, `4cSINVSsB-c`, `7kRZO7c9vMM`, `Buj4ynMKQsA`, `IN1JobbMVSg`, `SWK0KN4W4WU`, `ZrXTpaOYBfu`, `_rSZHCoDtWQ`, `aSLmnmCoEnc`, `b1HqNe61iDy`, `gSAKemhiwOI`, `jfs5Tr9kBp0`, `jo2EZ6kQ3ZM`, `jpDPkZzhGAI`, `p2vXIuI6Jc4`, `qVNXNskU2Sk`, `vdK7zlfoCi8`, `zsIBrphit9Y`
+- Italian: `Aca61sJwnvg`, `BGm-Srn_ABQ`, `BY0HaWwyS68`, `CBPt6YgGm8c`, `CmzyxovUtfM`, `CtHHlndtzBc`, `sXiw1dPdJAg`
+- Japanese: `04kfIT8PBiU`, `0mNS6auyx0o`, `3CzS79nNibu`, `8xv-fLS_lE8`, `Y190xdiNI5M`, `cAt5dIoeYY4`, `ditCF-7tAoU`, `p_vU57svdH8`, `qrD7ywHnpRg`, `rRWMW-eO-rI`, `s3PW0tLExY4`, `s3St3_oj6bu`, `s95n9D5FVEy`, `sd8GMkoquGQ`, `tLWTrRl9iWQ`, `taz1J-MjxI0`, `uwZvclyeR_g`
+- Korean: `0wlANCX-tau`, `1JuGP2DlUwE`, `6WV3RKJ-fHQ`, `6eOkoy9wbsc`, `7oLYaM5Exhg`, `Nl2vpqA_ckA`, `OV8su0TcbmA`, `Q1KDQMlqSsy`, `YM93-7_dc-8`, `YkqLeVm8gcY`, `YvJbuRSkTrg`, `a5hmJHdWS8g`, `aVnJmJ6805U`, `aXbjk_NfFcQ`, `asPIiVBptuo`, `jyoNCzbT5fk`, `kEm9oRGZuLY`, `kWnGx9sEuUg`, `tQuY4tKRiOQ`, `tYZ36PjIw8U`, `tdilOc7ytUI`, `udaB2ymQq2k`, `z08Xjx_t_5c`, `zIChzxLuOCY`, `zuVNASNzMLo`
+- Polish: `GS0GooyRCDQ`, `Gc-dK_k14q4`, `I0g0BHG6XSk`, `IAuoSF0fqDk`, `ITsAbyGFn6g`, `JtycwCFRzME`, `LbjPPTDatlg`, `M8IU8DwASYg`, `NLf8SaMh1hy`
+- Portuguese: `-rKW1iU64Zu`, `2IBM8boNRKQ`, `2RNFGmN7IIk`, `3TMBTuzYcGo`, `3YRcJ6TdsKy`, `45ZyW-RK3Qy`, `4pfLRkiu81E`, `50zBo3ng7YQ`, `568xOIK5dGc`, `BEkVonQJb18`, `BNED4EcEIoA`, `CwH5OQsEPLM`, `CxOE2Nauwfg`, `EPox__-paEM`, `EW1JI93wMtg`, `JpzmoYsrNEU`, `KWxB12WkO68`, `KdfM2YbAqV4`, `KgIXwRbJ5by`, `LEVuL4Q3-LQ`, `LGOTe-UXISk`, `LvRevLxDGvE`, `ZdZdiKvZpmY`, `_2rLiy0zHOk`, `_Etk_JZukTY`, `_NJU3bRUytE`, `f2_TBdvxn3o`, `fCYzY3r4Uwu`, `fImv8ULnFWg`, `gQdxqT-EbCI`, `gRC9H05HJQ0`, `gZ2vU3QFV84`, `grxI6hO3Uy4`, `hh0MuzbObOc`
+- Spanish: `3WhPCb5eoq4`, `3l_WlHNfQyk`, `3npeqeE3nK8`, `4J6IT-uqIFk`, `516bJKsLeWY`, `53c1X1gvuxI`, `5UNdOt1RG_4`, `6TEW39Jss88`, `6q_S7DokUKQ`, `6zn7K_MU6k4`, `PJm2sNXEBzE`, `PZtqg_SA16u`, `QKEDfEA2Hrg`, `R9xP1v2Ymcg`, `TNPSryC0k0U`, `c2M2g82GXuI`, `g7xAnrHayU8`, `gBaw2VlGkPE`, `ij0b_4_LE0E`, `itVAzYKsr-o`, `k6DeyzBAllk`, `kpPsAuSe_sI`, `l6NPG-QzpY4`, `lqZOoZ6e4jo`, `lrgPUpohHXQ`, `mIztm1MHjYE`, `mczCpOl9-bY`, `mfm0pM7iyfY`, `ngVmqBXCnm8`, `oCjcpxUHL7E`, `pNjIGBn78KM`, `v1Obmznl3U8`, `vfPUuIq7RrU`, `voEi8t0zu8M`, `woBJiQ_wdEc`, `yHvGGJQh0X8`
+- Vietnamese: `5bEuDR9GjrA`, `5baTRCl3qEc`, `6Cdat8u1q0M`, `7lxNrBKipKy`, `8OX-t5NRfJu`, `BLQgCcJ5v3Q`, `CQmXTM7L2aQ`, `DJa-Kh46zSE`, `FmZQAXxGts8`, `KDTHpUnzY7M`, `OI4oQY290FM`, `_ktEJHSDBY0`, `_nKhdQHTSpE`, `_rlpo6Upk-k`, `aO0Y64nfO4A`, `ab_4ai5ph_A`, `anRuhSAk6sy`
