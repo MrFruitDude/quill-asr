@@ -1,0 +1,694 @@
+--- a/src/shrink.rs
++++ b/src/shrink.rs
+@@ -58,7 +58,9 @@
+     #[inline]
+     fn learn(&mut self, bit: u32, slowest: u16) {
+         let target = if bit == 0 { ONE as i32 - 40 } else { 40 };
+-        self.0 = (i32::from(self.0) + (target - i32::from(self.0)) * 2 / (2 * i32::from(self.1) + 3)) as u16;
++        self.0 = (i32::from(self.0)
++            + (target - i32::from(self.0)) * 2 / (2 * i32::from(self.1) + 3))
++            as u16;
+         self.1 = (self.1 + 1).min(slowest);
+     }
+ }
+@@ -241,10 +243,20 @@
+ fn checksum(parts: &[&[u8]]) -> u32 {
+     static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+     let table = TABLE.get_or_init(|| {
+-        std::array::from_fn(|i| (0..8).fold(i as u32, |c, _| if c & 1 == 1 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }))
++        std::array::from_fn(|i| {
++            (0..8).fold(i as u32, |c, _| {
++                if c & 1 == 1 {
++                    c >> 1 ^ 0xedb8_8320
++                } else {
++                    c >> 1
++                }
++            })
++        })
+     });
+     let bytes = parts.iter().flat_map(|p| p.iter());
+-    !bytes.fold(!0, |c, &b| c >> 8 ^ table[((c ^ u32::from(b)) & 255) as usize])
++    !bytes.fold(!0, |c, &b| {
++        c >> 8 ^ table[((c ^ u32::from(b)) & 255) as usize]
++    })
+ }
+ 
+ // ---------------------------------------------------------------------------------------------------------------------------
+@@ -311,7 +323,11 @@
+     let (mut numbers, mut before, mut about) = (Numbers::new(), 0, 0);
+     let (values, rest) = bytes.as_chunks_mut::<4>();
+     for v in values {
+-        let step = c.number(&mut numbers, about, i64::from(u32::from_le_bytes(*v)) - before);
++        let step = c.number(
++            &mut numbers,
++            about,
++            i64::from(u32::from_le_bytes(*v)) - before,
++        );
+         before += step;
+         about = class_of(step) / 2;
+         *v = (before as u32).to_le_bytes();
+@@ -328,7 +344,9 @@
+ /// (`steady`) rows with one and the same scale all along.
+ fn scales<const READ: bool>(c: &mut Coder<READ>, bytes: &mut [u8], per_row: usize, steady: bool) {
+     let halves = bytes.as_chunks_mut::<2>().0;
+-    let used = halves.iter().fold(1 << 15, |all, v| all | u16::from_le_bytes(*v));
++    let used = halves
++        .iter()
++        .fold(1 << 15, |all, v| all | u16::from_le_bytes(*v));
+     let unused = c.plain(used.trailing_zeros() as usize).min(15);
+     let steady = c.bit_with(ONE / 2, u32::from(steady)) == 1;
+     let (mut numbers, mut sign, mut same) = (Numbers::new(), EVEN, EVEN);
+@@ -449,7 +467,8 @@
+             for size in 0..SIZES {
+                 let middle = place as f64 / 4. - 8.;
+                 // The mean distance of a normal distribution is 0.798 of its standard deviation.
+-                let wide = f64::from(f32::from_bits((size as u32 + SMALLEST) << 20 | 1 << 19)) * 1.2533;
++                let wide =
++                    f64::from(f32::from_bits((size as u32 + SMALLEST) << 20 | 1 << 19)) * 1.2533;
+                 let at = |x: f64| decay((x - middle) * (x - middle) / (2. * wide * wide));
+                 let mut seen = [0f64; 16];
+                 for step in -24 * 8..24 * 8 {
+@@ -516,7 +535,9 @@
+ 
+     /// From two codes a byte.
+     fn fill(&mut self, packed: &[u8]) {
+-        let both = packed.iter().flat_map(|&b| [(b << 4) as i8 >> 4, b as i8 >> 4]);
++        let both = packed
++            .iter()
++            .flat_map(|&b| [(b << 4) as i8 >> 4, b as i8 >> 4]);
+         self.codes.iter_mut().zip(both).for_each(|(c, b)| *c = b);
+     }
+ 
+@@ -533,9 +554,15 @@
+         let per_row = self.cols.div_ceil(self.group);
+         if turned {
+             let scales = self.scales[u / self.group..].iter().step_by(per_row);
+-            steps.iter_mut().zip(scales).for_each(|(s, scale)| *s = *scale);
++            steps
++                .iter_mut()
++                .zip(scales)
++                .for_each(|(s, scale)| *s = *scale);
+             let column = self.codes[u..].iter().step_by(self.cols);
+-            codes.iter_mut().zip(column).for_each(|(c, code)| *c = *code);
++            codes
++                .iter_mut()
++                .zip(column)
++                .for_each(|(c, code)| *c = *code);
+         } else {
+             let scales = &self.scales[u * per_row..][..per_row];
+             steps
+@@ -585,7 +612,11 @@
+             .collect();
+         for &k in &now {
+             let from = like[k].from + u - like[k].to;
+-            let other = if like[k].back == 0 { &*m } else { others(like[k].back) };
++            let other = if like[k].back == 0 {
++                &*m
++            } else {
++                others(like[k].back)
++            };
+             other.unit(like[k].across, from, &mut other_steps, &mut other_codes);
+             let v = &mut vectors[k];
+             v.iter_mut()
+@@ -609,7 +640,10 @@
+         expected.fill(0.);
+         for (&k, share) in now.iter().zip(shares) {
+             let share = c.number(&mut factors[k], 0, share) as f32 / 64.;
+-            expected.iter_mut().zip(&vectors[k]).for_each(|(e, v)| *e += share * v);
++            expected
++                .iter_mut()
++                .zip(&vectors[k])
++                .for_each(|(e, v)| *e += share * v);
+         }
+         for i in 0..width {
+             let place = expected[i] / steps[i];
+@@ -625,7 +659,9 @@
+             let to = (at + FEW).min(width);
+             let (ratio, mut chosen, mut offs) = (sum / count, [0u16; FEW], [0f32; FEW]);
+             for ((t, n), &p) in chosen.iter_mut().zip(&near[at..to]).zip(&places[at..to]) {
+-                let size = ((n * ratio).to_bits() >> 20).clamp(SMALLEST, SMALLEST + SIZES as u32 - 1) - SMALLEST;
++                let size = ((n * ratio).to_bits() >> 20)
++                    .clamp(SMALLEST, SMALLEST + SIZES as u32 - 1)
++                    - SMALLEST;
+                 *t = u16::from(p) * SIZES as u16 + size as u16;
+             }
+             for (&t, code) in chosen.iter().zip(&mut row[at..to]) {
+@@ -656,7 +692,11 @@
+ /// How much of each vector is in this unit: least squares, in 64ths.
+ fn shares(now: &[usize], vectors: &[Vec<f32>], row: &[i8], steps: &[f32]) -> Vec<i64> {
+     let n = now.len();
+-    let weights: Vec<f32> = row.iter().zip(steps).map(|(&q, s)| f32::from(q) * s).collect();
++    let weights: Vec<f32> = row
++        .iter()
++        .zip(steps)
++        .map(|(&q, s)| f32::from(q) * s)
++        .collect();
+     let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| f64::from(a * b)).sum::<f64>();
+     let mut g = vec![vec![0f64; n + 1]; n];
+     for i in 0..n {
+@@ -669,7 +709,11 @@
+     for i in 0..n {
+         let top = g[i].clone();
+         for (k, line) in g.iter_mut().enumerate() {
+-            let by = if k == i { 1. - 1. / top[i] } else { line[i] / top[i] };
++            let by = if k == i {
++                1. - 1. / top[i]
++            } else {
++                line[i] / top[i]
++            };
+             line.iter_mut().zip(&top).for_each(|(l, t)| *l -= by * t);
+         }
+     }
+@@ -692,12 +736,17 @@
+     };
+     let mut found: Vec<(f64, Likeness)> = Vec::new();
+     let mut test = |back: usize, across: bool, from: usize, to: usize, count: usize| {
+-        let other = if back == 0 { m } else { &*before[before.len() - back] };
++        let other = if back == 0 {
++            m
++        } else {
++            &*before[before.len() - back]
++        };
+         let tried = count.min(48);
+         let alike = |i: usize| {
+             let a = vector(m, m.turned, to + i * count / tried);
+             let b = vector(other, across, from + i * count / tried);
+-            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| f64::from(a * b)).sum::<f64>();
++            let dot =
++                |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| f64::from(a * b)).sum::<f64>();
+             dot(&a, &b).powi(2) / (dot(&a, &a) * dot(&b, &b)).max(1e-60)
+         };
+         let mean = (0..tried).map(alike).sum::<f64>() / tried as f64 - 1. / width as f64;
+@@ -733,7 +782,8 @@
+     found.sort_by(|a, b| b.0.total_cmp(&a.0));
+     let mut best: Vec<Likeness> = Vec::new();
+     for (_, l) in found {
+-        let same = |b: &Likeness| (b.back, b.across, b.from, b.to) == (l.back, l.across, l.from, l.to);
++        let same =
++            |b: &Likeness| (b.back, b.across, b.from, b.to) == (l.back, l.across, l.from, l.to);
+         if best.len() < 4 && !best.iter().any(same) {
+             best.push(l);
+         }
+@@ -779,7 +829,13 @@
+     Eights,
+ }
+ 
+-const KINDS: [Kind; 5] = [Kind::Text, Kind::Floats, Kind::Growing, Kind::Fours, Kind::Eights];
++const KINDS: [Kind; 5] = [
++    Kind::Text,
++    Kind::Floats,
++    Kind::Growing,
++    Kind::Fours,
++    Kind::Eights,
++];
+ 
+ struct Part {
+     kind: Kind,
+@@ -825,7 +881,11 @@
+         let short = "the file is cut short";
+         let front = bytes.get(..FRONT).ok_or(short)?;
+         let length = usize::try_from(u64::from_le_bytes(*front[8..].first_chunk().ok_or(short)?))?;
+-        let word = |at: usize| front[at..].first_chunk().map_or(0, |b| u32::from_le_bytes(*b));
++        let word = |at: usize| {
++            front[at..]
++                .first_chunk()
++                .map_or(0, |b| u32::from_le_bytes(*b))
++        };
+         let (size, sum) = (word(16) as usize, word(20));
+         let directory = bytes.get(FRONT..FRONT.saturating_add(size)).ok_or(short)?;
+         if checksum(&[&front[..20], directory]) != sum {
+@@ -894,9 +954,14 @@
+             return Ok(bytes.clone());
+         }
+         let part = &self.parts[i];
+-        let bytes = self.data.part(part.place.clone()).ok_or("the file is cut short")?;
++        let bytes = self
++            .data
++            .part(part.place.clone())
++            .ok_or("the file is cut short")?;
+         if checksum(&[bytes.as_slice()]) != part.checksum {
+-            return Err(format!("the file is damaged: part {i} does not match its checksum").into());
++            return Err(
++                format!("the file is damaged: part {i} does not match its checksum").into(),
++            );
+         }
+         let bad = || format!("the file is damaged: part {i} describes itself wrongly");
+         let (starts, size) = part.inside();
+@@ -910,8 +975,14 @@
+             let [a, b] = [0, 1].map(|k| part.pieces.get(k).map_or(0, |p| p.len()));
+             let shape = [0; 3].map(|_| c.plain(0));
+             let [rows, cols, group] = shape;
+-            let fits = group > 0 && rows > 0 && cols > 0 && rows.checked_mul(cols).is_some_and(|n| n == 2 * a);
+-            if !fits || part.pieces.len() != 2 || Some(b) != rows.checked_mul(2 * cols.div_ceil(group)) {
++            let fits = group > 0
++                && rows > 0
++                && cols > 0
++                && rows.checked_mul(cols).is_some_and(|n| n == 2 * a);
++            if !fits
++                || part.pieces.len() != 2
++                || Some(b) != rows.checked_mul(2 * cols.div_ceil(group))
++            {
+                 return Err(bad().into());
+             }
+             let turned = c.bit_with(ONE / 2, 0) == 1;
+@@ -934,7 +1005,8 @@
+                     0 => (l.to, width),
+                     back => before[before.len() - back].units(l.across),
+                 };
+-                let within = |start: usize, all: usize| start.checked_add(l.count).is_some_and(|e| e <= all);
++                let within =
++                    |start: usize, all: usize| start.checked_add(l.count).is_some_and(|e| e <= all);
+                 if other_width != width || !within(l.from, there) || !within(l.to, units) {
+                     return Err(bad().into());
+                 }
+@@ -982,11 +1054,14 @@
+         &self,
+         i: usize,
+         count: usize,
+-    ) -> std::result::Result<Vec<Arc<Codes>>, Option<Box<dyn std::error::Error + Send + Sync>>> {
++    ) -> std::result::Result<Vec<Arc<Codes>>, Option<Box<dyn std::error::Error + Send + Sync>>>
++    {
+         if count > KEPT {
+             return Err(None);
+         }
+-        let earlier: Vec<usize> = (0..i).filter(|&n| self.parts[n].kind == Kind::Fours).collect();
++        let earlier: Vec<usize> = (0..i)
++            .filter(|&n| self.parts[n].kind == Kind::Fours)
++            .collect();
+         let first = earlier.len().checked_sub(count).ok_or(None)?;
+         let mut all = Vec::new();
+         for &n in &earlier[first..] {
+@@ -1078,7 +1153,10 @@
+         Ok(range)
+     };
+     let mut tensors = Vec::new();
+-    for (name, entry) in index["tensors"].as_object().ok_or("no tensors in the header")? {
++    for (name, entry) in index["tensors"]
++        .as_object()
++        .ok_or("no tensors in the header")?
++    {
+         tensors.push((place(entry)?, name, entry));
+     }
+     tensors.sort_by_key(|t| t.0.start);
+@@ -1098,7 +1176,9 @@
+             .transpose()?;
+         let kind = entry["type"].as_str().unwrap_or("");
+         let whole = |s: &Range<usize>| {
+-            group > 0 && 2 * range.len() == rows * cols && s.len() == 2 * rows * cols.div_ceil(group)
++            group > 0
++                && 2 * range.len() == rows * cols
++                && s.len() == 2 * rows * cols.div_ceil(group)
+         };
+         match scales {
+             Some(s) if kind == "Q4" && entry["scales"]["type"] == "f16" && whole(&s) => {
+@@ -1161,7 +1241,9 @@
+             // Pieces are in the order of the file, except that a matrix may have its scales in front of it.
+             Directory::put(
+                 &mut directory,
+-                p.start.checked_sub(end).ok_or("scales in front of their codes")?,
++                p.start
++                    .checked_sub(end)
++                    .ok_or("scales in front of their codes")?,
+             );
+             Directory::put(&mut directory, p.len());
+             end = p.end;
+@@ -1182,7 +1264,12 @@
+ }
+ 
+ /// Tries rows and columns as units, each with everything that looks like them, and keeps the shorter one.
+-fn smallest(shape: [usize; 3], packed: &[u8], halves: &[u8], before: &[Arc<Codes>]) -> (Vec<u8>, Arc<Codes>) {
++fn smallest(
++    shape: [usize; 3],
++    packed: &[u8],
++    halves: &[u8],
++    before: &[Arc<Codes>],
++) -> (Vec<u8>, Arc<Codes>) {
+     let write = |turned: bool| {
+         let (mut packed, mut halves) = (packed.to_vec(), halves.to_vec());
+         let mut plain = Codes::new(shape, turned, &halves);
+@@ -1201,14 +1288,24 @@
+                     c.plain(n);
+                 });
+         }
+-        let m = nibbles(&mut c, shape, (turned, &like), (&mut packed, &mut halves), before);
++        let m = nibbles(
++            &mut c,
++            shape,
++            (turned, &like),
++            (&mut packed, &mut halves),
++            before,
++        );
+         (c.finish(), Arc::new(m))
+     };
+     let (rows, columns) = std::thread::scope(|s| {
+         let columns = s.spawn(|| write(true));
+         (write(false), columns.join().expect("a thread that writes"))
+     });
+-    if columns.0.len() < rows.0.len() { columns } else { rows }
++    if columns.0.len() < rows.0.len() {
++        columns
++    } else {
++        rows
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -1264,11 +1361,15 @@
+             data.extend_from_slice(bytes);
+             entry
+         };
+-        let mut matrix = |kind: &str, [rows, cols]: [usize; 2], codes: &[u8], scales: &[u8], half: bool| {
+-            let mut entry = put(codes, json!({"type": kind, "rows": rows, "cols": cols, "group": 128}));
+-            entry["scales"] = put(scales, json!({"type": if half { "f16" } else { "f32" }}));
+-            entry
+-        };
++        let mut matrix =
++            |kind: &str, [rows, cols]: [usize; 2], codes: &[u8], scales: &[u8], half: bool| {
++                let mut entry = put(
++                    codes,
++                    json!({"type": kind, "rows": rows, "cols": cols, "group": 128}),
++                );
++                entry["scales"] = put(scales, json!({"type": if half { "f16" } else { "f32" }}));
++                entry
++            };
+         let a = matrix("Q4", [2 * units, width], &pack(&input), &input_scales, true);
+         let b = matrix("Q4", [width, units], &pack(&output), &output_scales, true);
+         let bytes: Vec<u8> = input.iter().map(|&c| (c * 9) as u8).collect();
+@@ -1279,7 +1380,9 @@
+             &1f32.to_le_bytes().repeat(2 * units * 2),
+             false,
+         );
+-        let floats: Vec<u8> = (0..500).flat_map(|i| (i as f32 * 0.37 - 9.).to_le_bytes()).collect();
++        let floats: Vec<u8> = (0..500)
++            .flat_map(|i| (i as f32 * 0.37 - 9.).to_le_bytes())
++            .collect();
+         let tensors = json!({
+             "a": a, "b": b, "c": c,
+             "bias": put(&floats, json!({"type": "f32"})),
+@@ -1317,7 +1420,12 @@
+         assert!(back(&small).unwrap() == plain);
+         // The second matrix is the first one turned, but for noise of 1.6 bits. Alone it would need more than 3 bits.
+         assert!(sizes["b"].1 * 100 < sizes["b"].0 * 75, "{sizes:?}");
+-        assert!(small.len() * 10 < plain.len() * 8, "{} of {}", small.len(), plain.len());
++        assert!(
++            small.len() * 10 < plain.len() * 8,
++            "{} of {}",
++            small.len(),
++            plain.len()
++        );
+     }
+ 
+     #[test]
+@@ -1336,10 +1444,17 @@
+                 let range = start..start + entry["length"].as_u64().unwrap() as usize;
+                 let part = file.part(range.clone()).unwrap().unwrap();
+                 assert!(part.as_slice() == &plain[range], "{name}");
+-                assert!((part.as_slice().as_ptr() as usize).is_multiple_of(ALIGN), "{name}");
++                assert!(
++                    (part.as_slice().as_ptr() as usize).is_multiple_of(ALIGN),
++                    "{name}"
++                );
+             }
+         }
+-        assert!(file.part(plain.len() - 1..plain.len() + 1).unwrap().is_none());
++        assert!(
++            file.part(plain.len() - 1..plain.len() + 1)
++                .unwrap()
++                .is_none()
++        );
+     }
+ 
+     #[test]
+@@ -1403,4 +1518,272 @@
+         }
+         Some(found)
+     }
++
++    // ---- more tests, by somebody else ----
++
++    /// A whole file from parts: kind, pieces as (gap, length), bytes. All checksums are right.
++    fn made(length: u64, parts: &[(usize, Vec<(usize, usize)>, Vec<u8>)]) -> Vec<u8> {
++        let mut directory = Vec::new();
++        Directory::put(&mut directory, parts.len());
++        for (kind, pieces, bytes) in parts {
++            Directory::put(&mut directory, *kind);
++            Directory::put(&mut directory, pieces.len());
++            for (gap, size) in pieces {
++                Directory::put(&mut directory, *gap);
++                Directory::put(&mut directory, *size);
++            }
++            Directory::put(&mut directory, bytes.len());
++            directory.extend(checksum(&[bytes]).to_le_bytes());
++        }
++        let mut out = [
++            &MAGIC[..],
++            &length.to_le_bytes(),
++            &(directory.len() as u32).to_le_bytes(),
++        ]
++        .concat();
++        out.extend(checksum(&[&out, &directory]).to_le_bytes());
++        out.extend(directory);
++        parts.iter().for_each(|p| out.extend(&p.2));
++        out
++    }
++
++    fn words(bytes: &[u8]) -> Vec<u8> {
++        let mut c = Coder::<false>::new(&[]);
++        text(&mut c, &mut bytes.to_vec());
++        c.finish()
++    }
++
++    fn stream(numbers: &[usize]) -> Vec<u8> {
++        let mut c = Coder::<false>::new(&[]);
++        numbers.iter().for_each(|&n| {
++            c.plain(n);
++        });
++        c.finish()
++    }
++
++    const CONFIG: &str = r#"{
++        "encoder_config": {"hidden_size": 8, "num_hidden_layers": 1, "num_attention_heads": 2, "intermediate_size": 8,
++            "hidden_act": "silu", "rms_norm_eps": 1e-9, "rope_parameters": {"rope_type": "default", "rope_theta": 1e4},
++            "conv_kernel_size": 9, "subsampling_factor": 8, "subsampling_conv_channels": 4, "num_mel_bins": 16,
++            "subsampling_conv_kernel_size": 3, "subsampling_conv_stride": 2},
++        "decoder_config": {"hidden_size": 8, "num_hidden_layers": 1, "num_attention_heads": 2, "intermediate_size": 8,
++            "hidden_act": "silu", "rope_parameters": {"rope_type": "default", "rope_theta": 1e4},
++            "vocab_size": 3, "eos_token_id": 2}}"#;
++
++    /// The front of a plain file whose first tensor lies at `offset`.
++    fn front(offset: usize, length: usize) -> Vec<u8> {
++        let config: Value = serde_json::from_str(CONFIG).unwrap();
++        let index = json!({"layout": "portable", "config": config, "special": 1, "tensors":
++            {"sub.conv": {"type": "Q4", "rows": 4, "cols": 9, "group": 9, "offset": offset, "length": length}}});
++        let index = index.to_string();
++        [
++            &b"QUILL\0\0\x01"[..],
++            &(index.len() as u64).to_le_bytes(),
++            index.as_bytes(),
++        ]
++        .concat()
++    }
++
++    /// Writes files that a stranger could send, for the real program. HOSTILE=folder
++    #[test]
++    fn hostile_files() {
++        let Some(folder) = std::env::var_os("HOSTILE") else {
++            return;
++        };
++        let folder = std::path::Path::new(&folder);
++        let write = |name: &str, bytes: Vec<u8>| {
++            println!("HOSTILE {name}: {} bytes", bytes.len());
++            std::fs::write(folder.join(name), bytes).unwrap();
++        };
++        let head = front(4096, 64);
++        let first = |n: usize| (0, vec![(0, n)], words(&head));
++        write("good.quill", small());
++        for (name, columns) in [("columns-41", 1usize << 41), ("columns-33", 1 << 33)] {
++            let part = (4, vec![(0, 64)], stream(&[columns]));
++            write(
++                &format!("{name}.quill"),
++                made(head.len() as u64 + 64, &[first(head.len()), part]),
++            );
++        }
++        let huge = (1usize << 63) - 1;
++        write(
++            "wrap.quill",
++            made(u64::MAX, &[(0, vec![(0, huge), (0, huge)], vec![])]),
++        );
++        write("sparse.quill", made(1 << 45, &[first(head.len())]));
++        // 1 MB of zeros that says it is 15 GB of text.
++        let size = 15_000_000_000;
++        write(
++            "bomb.quill",
++            made(
++                (head.len() + size) as u64,
++                &[first(head.len()), (0, vec![(0, size)], vec![0; 1_000_000])],
++            ),
++        );
++        // 16 KB that say they are 19 GB, in parts of 19 MB.
++        let mut parts = vec![first(head.len())];
++        parts.extend((0..1000).map(|_| (0, vec![(0, 19_000_000)], vec![])));
++        write(
++            "many.quill",
++            made((head.len() + 19_000_000_000) as u64, &parts),
++        );
++        // Every matrix names the one before it, and the program asks for the last one first.
++        for (name, count) in [("chain-1000", 1000usize), ("chain-200000", 200_000)] {
++            let front_size = 4096;
++            let last = front_size + (count - 1) * 6;
++            let mut head = front(last, 2);
++            head.resize(front_size, b' ');
++            let mut parts = vec![(0, vec![(0, front_size)], words(&head))];
++            let matrix = |first: bool| {
++                let mut c = Coder::<false>::new(&[]);
++                [2, 2, 2].iter().for_each(|&n| {
++                    c.plain(n);
++                });
++                c.bit_with(ONE / 2, 0);
++                let like: &[usize] = if first { &[0] } else { &[1, 1, 0, 0, 0, 2] };
++                like.iter().for_each(|&n| {
++                    c.plain(n);
++                });
++                c.finish()
++            };
++            let (one, next) = (matrix(true), matrix(false));
++            parts.extend((0..count).map(|i| {
++                (
++                    3,
++                    vec![(0, 2), (0, 4)],
++                    if i == 0 { one.clone() } else { next.clone() },
++                )
++            }));
++            write(
++                &format!("{name}.quill"),
++                made((front_size + count * 6) as u64, &parts),
++            );
++        }
++    }
++
++    /// The same bytes on every machine, also for scales that no sane file has. The number is compared between machines.
++    #[test]
++    fn strange_scales_are_the_same_everywhere() {
++        let mut random = Random(11);
++        for (round, odd) in [
++            0u16, 0x7e00, 0xfe00, 0x7c00, 0xfc00, 0x0001, 0x8000, 0x7bff, 0x7c01, 0xffff,
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            let (rows, cols, group) = (96usize, 256usize, 64usize);
++            let codes: Vec<u8> = (0..rows * cols / 2).map(|_| random.next() as u8).collect();
++            let scales: Vec<u8> = (0..rows * cols / group)
++                .flat_map(|_| {
++                    match random.next() % 5 {
++                        0 => odd,
++                        1 => random.next() as u16,
++                        _ => 0x1c00 + (random.next() % 400) as u16,
++                    }
++                    .to_le_bytes()
++                })
++                .collect();
++            let second: Vec<u8> = codes.iter().rev().copied().collect();
++            let mut data = Vec::new();
++            let mut put = |bytes: &[u8]| {
++                data.resize(usize::next_multiple_of(data.len(), 64), 0);
++                let at = data.len() + 4096;
++                data.extend_from_slice(bytes);
++                json!({"offset": at, "length": bytes.len()})
++            };
++            let mut matrix = |codes: &[u8]| {
++                let (mut entry, mut s) = (put(codes), put(&scales));
++                s["type"] = "f16".into();
++                for (key, value) in [
++                    ("type", json!("Q4")),
++                    ("rows", rows.into()),
++                    ("cols", cols.into()),
++                    ("group", group.into()),
++                    ("scales", s),
++                ] {
++                    entry[key] = value;
++                }
++                entry
++            };
++            let tensors = json!({"a": matrix(&codes), "b": matrix(&second), "c": matrix(&codes)});
++            let index = json!({"layout": "portable", "tensors": tensors}).to_string();
++            let mut head = [
++                &b"QUILL\0\0\x01"[..],
++                &(index.len() as u64).to_le_bytes(),
++                index.as_bytes(),
++            ]
++            .concat();
++            head.resize(4096, 0);
++            let plain = [head, data].concat();
++            let small = shrink(&plain, |_, _, _| ()).unwrap();
++            assert!(back(&small).unwrap() == plain, "{odd:x}");
++            println!("SAME {round} {} {:08x}", small.len(), checksum(&[&small]));
++        }
++        println!("SAME own {:08x}", checksum(&[&small()]));
++    }
++
++    /// Several things changed at once, most of them where a part describes itself. FUZZ=rounds
++    #[test]
++    fn many_made_up_files_do_no_harm() {
++        let rounds = std::env::var("FUZZ").map_or(0, |n| n.parse::<u64>().unwrap());
++        let small = small();
++        let size = u32::from_le_bytes(*small[16..].first_chunk().unwrap()) as usize;
++        let found = places(&small[FRONT..FRONT + size]).unwrap();
++        let mut starts = vec![FRONT + size];
++        found
++            .iter()
++            .for_each(|p| starts.push(starts[starts.len() - 1] + p.1));
++        let (mut random, mut fine, mut crashed) = (Random(29), 0, 0);
++        std::panic::set_hook(Box::new(|_| ()));
++        for round in 0..rounds {
++            let mut broken = small.clone();
++            for _ in 0..1 + random.next() % 4 {
++                let at = match random.next() % 4 {
++                    0 => FRONT + random.next() as usize % size,
++                    1 => 8 + random.next() as usize % 8,
++                    2 => starts[random.next() as usize % found.len()] + random.next() as usize % 24,
++                    _ => FRONT + size + random.next() as usize % (small.len() - FRONT - size),
++                };
++                broken[at] = if random.next() % 3 == 0 {
++                    0xff
++                } else {
++                    random.next() as u8
++                };
++            }
++            if let Some(places) = places(&broken[FRONT..FRONT + size]) {
++                let mut start = FRONT + size;
++                for (word, length) in places {
++                    let Some(part) = broken.get(start..start.saturating_add(length)) else {
++                        break;
++                    };
++                    let sum = checksum(&[part]).to_le_bytes();
++                    broken[FRONT + word..FRONT + word + 4].copy_from_slice(&sum);
++                    start += length;
++                }
++            }
++            let sum = checksum(&[&broken[..20], &broken[FRONT..FRONT + size]]).to_le_bytes();
++            broken[20..24].copy_from_slice(&sum);
++            // Not `back`: a made-up length would only ask for memory of this test.
++            let read = std::panic::catch_unwind(|| {
++                let file = Shrunk::open(Bytes::from_slice(&broken))?;
++                for i in (0..file.parts.len()).rev() {
++                    file.unpack(i)?;
++                }
++                Result::Ok(())
++            });
++            match read {
++                Ok(Ok(())) => fine += 1,
++                Ok(Err(_)) => {}
++                Err(_) => {
++                    crashed += 1;
++                    if crashed <= 5 {
++                        println!("FUZZ round {round} panics");
++                    }
++                }
++            }
++        }
++        let _ = std::panic::take_hook();
++        println!("FUZZ {rounds} files: {fine} read, {crashed} panics");
++        assert_eq!(crashed, 0);
++    }
+ }
