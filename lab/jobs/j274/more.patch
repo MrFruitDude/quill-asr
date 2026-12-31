@@ -1,0 +1,306 @@
+--- a/src/team.rs
++++ b/src/team.rs
+@@ -103,7 +103,9 @@
+         assert!(parts.len() <= self.len(), "more parts than threads");
+         let parts: Vec<Mutex<Option<T>>> = parts.into_iter().map(|p| Mutex::new(Some(p))).collect();
+         self.run(&|i| {
+-            let part = parts.get(i).and_then(|p| p.lock().expect("used once").take());
++            let part = parts
++                .get(i)
++                .and_then(|p| p.lock().expect("used once").take());
+             if let Some(part) = part {
+                 work(i, part);
+             }
+@@ -176,7 +178,11 @@
+             let mut data = vec![0usize; 3 * 7];
+             for round in 1..2000 {
+                 let ranges = team.ranges(7);
+-                let parts: Vec<_> = ranges.iter().cloned().zip(split(&ranges, 3, &mut data)).collect();
++                let parts: Vec<_> = ranges
++                    .iter()
++                    .cloned()
++                    .zip(split(&ranges, 3, &mut data))
++                    .collect();
+                 team.each(parts, |_, (range, part)| {
+                     for (x, frame) in part.as_chunks_mut::<3>().0.iter_mut().zip(range) {
+                         x.iter_mut().for_each(|x| *x += frame);
+@@ -195,7 +201,9 @@
+     fn a_failure_reaches_the_caller_and_the_team_goes_on() {
+         let mut team = Team::new(3);
+         for bad in 0..3 {
+-            let run = catch_unwind(AssertUnwindSafe(|| team.run(&|i| assert!(i != bad, "part {i}"))));
++            let run = catch_unwind(AssertUnwindSafe(|| {
++                team.run(&|i| assert!(i != bad, "part {i}"))
++            }));
+             assert!(run.is_err());
+             let sum = AtomicUsize::new(0);
+             team.run(&|i| {
+@@ -204,4 +212,89 @@
+             assert_eq!(sum.into_inner(), 3);
+         }
+     }
++
++    // ---- more tests, by somebody else. They also run under Miri, which checks every access of the unsafe code. ----
++
++    /// Work that borrows from the caller, new in every turn, with the others asleep, awake, and stopped right after their work.
++    #[test]
++    fn borrowed_work_is_never_used_too_long() {
++        let turns = if cfg!(miri) { 40 } else { 200_000 };
++        for count in [2, 3, 4] {
++            let mut team = Team::new(count);
++            let mut sum = 0usize;
++            for turn in 0..turns {
++                let own = vec![turn; 3];
++                let seen: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
++                team.run(&|i| {
++                    seen[i].fetch_add(own[i % 3] + 1, Ordering::Relaxed);
++                });
++                // Everybody was there exactly once, and nobody looks at `own` or `seen` any more.
++                assert!(seen.iter().all(|s| s.load(Ordering::Relaxed) == turn + 1));
++                drop(seen);
++                drop(own);
++                sum += turn;
++                if turn % 97 == 0 {
++                    std::thread::yield_now();
++                }
++            }
++            assert_eq!(sum, turns * (turns - 1) / 2);
++        }
++    }
++
++    /// Values without atomics: only the order that the team promises keeps this free of races.
++    #[test]
++    fn plain_values_are_handed_over_and_back() {
++        let turns = if cfg!(miri) { 30 } else { 50_000 };
++        let mut team = Team::new(3);
++        let mut data = vec![1u64; 7];
++        for turn in 0..turns {
++            let ranges = team.ranges(data.len());
++            let parts = split(&ranges, 1, &mut data);
++            team.each(parts, |_, part| {
++                part.iter_mut().for_each(|x| *x = x.wrapping_mul(3) + 1)
++            });
++            data[turn % 7] ^= 1;
++        }
++        let mut want = [1u64; 7];
++        for turn in 0..turns {
++            want.iter_mut().for_each(|x| *x = x.wrapping_mul(3) + 1);
++            want[turn % 7] ^= 1;
++        }
++        assert_eq!(data, want);
++    }
++
++    /// Teams that end at once, while asleep, and after a failure of every thread.
++    #[test]
++    fn a_team_can_end_at_any_time() {
++        for round in 0..if cfg!(miri) { 6 } else { 300 } {
++            let mut team = Team::new(1 + round % 4);
++            if round % 3 == 1 {
++                team.run(&|_| ());
++                std::thread::sleep(std::time::Duration::from_millis(1));
++            }
++            if round % 3 == 2 {
++                let run = catch_unwind(AssertUnwindSafe(|| team.run(&|_| panic!("all of them"))));
++                assert!(run.is_err());
++            }
++            drop(team);
++        }
++    }
++
++    /// The caller may be another thread every time.
++    #[test]
++    fn a_team_can_move_to_another_thread() {
++        let mut team = Team::new(3);
++        for _ in 0..if cfg!(miri) { 5 } else { 500 } {
++            team = std::thread::spawn(move || {
++                let sum = AtomicUsize::new(0);
++                team.run(&|i| {
++                    sum.fetch_add(i + 1, Ordering::Relaxed);
++                });
++                assert_eq!(sum.into_inner(), 6);
++                team
++            })
++            .join()
++            .unwrap();
++        }
++    }
+ }
+--- a/src/kernels/plain.rs
++++ b/src/kernels/plain.rs
+@@ -41,7 +41,13 @@
+     let n = shifted - 12_582_912.0;
+     let r = (-n).mul_add(LN_2, x);
+     let mut p = 8.290_272e-3f32;
+-    for k in [4.189_816e-2, 0.166_676_39, 0.499_991_48, 0.999_999_7, 1.0f32] {
++    for k in [
++        4.189_816e-2,
++        0.166_676_39,
++        0.499_991_48,
++        0.999_999_7,
++        1.0f32,
++    ] {
+         p = r.mul_add(p, k);
+     }
+     // Times 2^n: n goes straight into the exponent.
+@@ -216,7 +222,10 @@
+     fn close(got: &[f32], want: impl Iterator<Item = f64>, what: &str) {
+         for (i, (got, want)) in got.iter().zip(want).enumerate() {
+             let error = (f64::from(*got) - want).abs();
+-            assert!(error <= 3e-6 * want.abs().max(1.), "{what} {i}: {got}, not {want}");
++            assert!(
++                error <= 3e-6 * want.abs().max(1.),
++                "{what} {i}: {got}, not {want}"
++            );
+         }
+     }
+ 
+@@ -229,11 +238,21 @@
+             let (mut l, mut r) = (x.clone(), x.clone());
+             swoosh_l(&mut l);
+             swoosh_r(&mut r);
+-            close(&l, wide().map(|x| soft(x - 4.) - 0.08 * x - 0.035), "SwooshL");
+-            close(&r, wide().map(|x| soft(x - 1.) - 0.08 * x - 0.313_261_687), "SwooshR");
++            close(
++                &l,
++                wide().map(|x| soft(x - 4.) - 0.08 * x - 0.035),
++                "SwooshL",
++            );
++            close(
++                &r,
++                wide().map(|x| soft(x - 1.) - 0.08 * x - 0.313_261_687),
++                "SwooshR",
++            );
+             let (v, mut y) = (numbers(1003, 2.), vec![0.; 1003]);
+             times_tanh(&v, &x, &mut y);
+-            let want = |f: fn(f64, f64) -> f64| v.iter().zip(&x).map(move |(&v, &x)| f(v.into(), x.into()));
++            let want = |f: fn(f64, f64) -> f64| {
++                v.iter().zip(&x).map(move |(&v, &x)| f(v.into(), x.into()))
++            };
+             close(&y, want(|v, x| v * x.tanh()), "v tanh(x)");
+             tanh_sum(&v, &x, &mut y);
+             close(&y, want(|v, x| (v + x).tanh()), "tanh(v + x)");
+@@ -258,7 +277,9 @@
+             close(&y, (0..3 * width).map(want), "BiasNorm");
+             y.copy_from_slice(&x);
+             bypass(&mut y, &from[..3 * width], &bias);
+-            let want = |i: usize| f64::from(from[i]) + f64::from(x[i] - from[i]) * f64::from(bias[i % width]);
++            let want = |i: usize| {
++                f64::from(from[i]) + f64::from(x[i] - from[i]) * f64::from(bias[i % width])
++            };
+             close(&y, (0..3 * width).map(want), "bypass");
+             let y = &mut y[..width];
+             y.copy_from_slice(&bias);
+@@ -268,13 +289,25 @@
+                     .map(|i| f64::from(x[i * width + c]) * f64::from(from[i * width + c]))
+                     .sum::<f64>()
+             };
+-            close(y, (0..width).map(|c| want(c) + f64::from(bias[c])), "three taps");
++            close(
++                y,
++                (0..width).map(|c| want(c) + f64::from(bias[c])),
++                "three taps",
++            );
+             y.copy_from_slice(&bias);
+             let by = [0.3, -1., 0.7, 2.];
+             let four: [&[f32]; 4] = std::array::from_fn(|i| &from[i * width..][..width]);
+             add_four(y, four, by);
+-            let want = |c: usize| (0..4).map(|i| f64::from(by[i]) * f64::from(four[i][c])).sum::<f64>();
+-            close(y, (0..width).map(|c| want(c) + f64::from(bias[c])), "four rows");
++            let want = |c: usize| {
++                (0..4)
++                    .map(|i| f64::from(by[i]) * f64::from(four[i][c]))
++                    .sum::<f64>()
++            };
++            close(
++                y,
++                (0..width).map(|c| want(c) + f64::from(bias[c])),
++                "four rows",
++            );
+             let mut turned = vec![0.; 3 * (width - 2)];
+             turn(&x, width, 1, width - 2, &mut turned);
+             for (i, &v) in turned.iter().enumerate() {
+@@ -282,4 +315,84 @@
+             }
+         }
+     }
++
++    // ---- more tests, by somebody else ----
++
++    /// The same bits on every CPU, also at the edges. The sums are compared between machines, and with what a CPU without AVX2 gives.
++    #[test]
++    fn the_same_bits_everywhere() {
++        let odd = [
++            0.0,
++            -0.0,
++            f32::MIN_POSITIVE,
++            1e-42,
++            -1e-42,
++            1e30,
++            -1e30,
++            f32::MAX,
++            f32::MIN,
++            87.4,
++            88.5,
++            -87.4,
++            -88.5,
++            44.1,
++            -44.1,
++        ];
++        let mut x = numbers(4099, 60.);
++        x.iter_mut()
++            .step_by(13)
++            .zip(odd.iter().cycle())
++            .for_each(|(x, o)| *x = *o);
++        let y = numbers(4099, 3.);
++        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
++        let mut add = |what: &str, v: &[f32]| {
++            for x in v {
++                hash = (hash ^ u64::from(x.to_bits())).wrapping_mul(0x100_0000_01b3);
++            }
++            let strange = v.iter().filter(|x| !x.is_finite()).count();
++            println!("BITS {what}: {hash:016x}, {strange} not finite");
++        };
++        let mut a = x.clone();
++        swoosh_l(&mut a);
++        add("swoosh_l", &a);
++        a.copy_from_slice(&x);
++        swoosh_r(&mut a);
++        add("swoosh_r", &a);
++        times_tanh(&y, &x, &mut a);
++        add("times_tanh", &a);
++        assert!(
++            a.iter().zip(&y).all(|(a, y)| a.abs() <= y.abs()),
++            "tanh above 1"
++        );
++        tanh_sum(&x, &y, &mut a);
++        add("tanh_sum", &a);
++        assert!(a.iter().all(|a| a.abs() <= 1.), "tanh above 1");
++        a.copy_from_slice(&x);
++        times(&mut a, &y);
++        add("times", &a);
++        let small = numbers(4096, 2.);
++        for width in [1, 2, 15, 16, 17, 31, 32, 33, 64, 191, 192, 256] {
++            let n = 4096 / width * width;
++            let mut b = small[..n].to_vec();
++            bias_norm(&mut b, &y[..width], 1.3);
++            bypass(&mut b, &small[..n], &y[..width]);
++            let taps = (n / width).min(5) * width;
++            let mut c = y[..width].to_vec();
++            add_taps(&mut c, &small[..taps], &b[..taps]);
++            let rows: [&[f32]; 4] = std::array::from_fn(|i| &small[i * 7..][..width]);
++            add_four(&mut c, rows, [0.1, -2., 3., 0.7]);
++            add(&format!("rows of {width}"), &b);
++            add(&format!("sums of {width}"), &c);
++            let mut d = vec![0.; n];
++            turn(&small, width, 0, width, &mut d);
++            add(&format!("turned {width}"), &d);
++        }
++        // A row that is exactly the bias has no size to divide by.
++        let mut same = y[..64].to_vec();
++        bias_norm(&mut same, &y[..64], 1.);
++        println!(
++            "BITS a row equal to its bias: {} not finite",
++            same.iter().filter(|x| !x.is_finite()).count()
++        );
++    }
+ }

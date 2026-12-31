@@ -1,0 +1,127 @@
+set -- threads
+# The small model: unsafe threads under Miri and ThreadSanitizer, the same texts in every way to run it, memory, strange files and sounds.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+dir() { awk -v v="$1" '$1 == v {print $2}' <<< "$LAB_DIRS"; }
+new=$(dir v2) bad=0
+say() { [ "$1" = 0 ] || bad=1; [ "$1" = 0 ] && echo "$2" || echo "FOUND $2"; }
+W=$PWD/work; mkdir -p "$W"; cd "$W" || exit 2
+part=$1
+
+if [ "$part" = threads ]; then
+  cd "$new" && patch -p1 < "$here/more.patch" > /dev/null || exit 2
+  for how in --release ""; do
+    cargo test $how --locked --lib -- --nocapture team:: plain:: > "$W/t.txt" 2>&1; code=$?
+    say $code "threads and curves ${how:-without --release}: $(grep '^test result' "$W/t.txt")"
+    grep -E "panicked|FAILED" "$W/t.txt" | head -5; grep '^BITS' "$W/t.txt" | sort -u > "$W/bits${how}.txt"
+  done
+  cmp -s "$W/bits--release.txt" "$W/bits.txt"; say $? "the curves have the same bits with and without --release"
+  echo "BITS of this machine: $(sha256sum < "$W/bits.txt" | cut -c1-16)"; grep -E "not finite" "$W/bits.txt" | grep -v " 0 not finite" | head -12
+  # The thread team alone, in a crate of its own, so that Miri can run it.
+  mkdir -p "$W/team/src"; cp src/team.rs "$W/team/src/lib.rs"
+  printf '[package]\nname = "team"\nversion = "0.1.0"\nedition = "2024"\n' > "$W/team/Cargo.toml"
+  rustup toolchain install nightly --profile minimal --component miri,rust-src > "$W/r.txt" 2>&1 || { tail -3 "$W/r.txt"; echo "no nightly"; }
+  cd "$W/team" || exit 2
+  for seeds in 0..12; do
+    MIRIFLAGS="-Zmiri-many-seeds=$seeds -Zmiri-disable-isolation" timeout 500 cargo +nightly miri test -- borrowed plain_values end_at move_to a_failure > "$W/m.txt" 2>&1; code=$?
+    say $code "Miri, seeds $seeds: exit $code, $(grep -c 'test result: ok' "$W/m.txt") runs without a fault"; grep -E "error|Undefined|data race|panicked" "$W/m.txt" | sort | uniq -c | head -5
+  done
+  t=$(rustc +nightly -vV | awk '/^host/ {print $2}')
+  RUSTFLAGS=-Zsanitizer=thread timeout 400 cargo +nightly test -Zbuild-std --target "$t" > "$W/s.txt" 2>&1; code=$?
+  say $code "ThreadSanitizer: exit $code, $(grep '^test result' "$W/s.txt" | head -1), $(grep -c 'WARNING: ThreadSanitizer' "$W/s.txt") warnings"; grep -A6 "WARNING: ThreadSanitizer" "$W/s.txt" | head -14; [ $code = 0 ] || tail -4 "$W/s.txt"
+  exit $bad
+fi
+
+# The public checkpoint, and from it a 4-bit file with plain rounding.
+Q=$W/quill; cp "$new/target/release/quill" "$Q"
+R=https://huggingface.co/SpeedAudio261119/SpeedASR-v1-65M/resolve/276f8857aecf2667740567c73c83d681501eb534
+mkdir -p model; for f in pretrained.pt model_config.json tokens.txt; do curl -fsSL --retry 3 --max-time 400 -o model/$f "$R/$f" || { echo "no download of $f"; exit 2; }; done
+python3 -I "$here/to_safetensors.py" model/pretrained.pt model/model.safetensors && rm model/pretrained.pt
+"$Q" --model model --bits 4 --pack s4 || exit 2
+echo "packed: $(stat -c %s s4) bytes"
+pcm() { for f in "$@"; do tail -c +45 "$f"; done; }
+le() { printf "\\x$(printf %02x $(($1 & 255)))\\x$(printf %02x $(($1 >> 8 & 255)))\\x$(printf %02x $(($1 >> 16 & 255)))\\x$(printf %02x $(($1 >> 24 & 255)))"; }
+wav() { local n; n=$(stat -c %s "$1"); { printf RIFF; le $((n + 36)); printf 'WAVEfmt '; le 16; printf '\x01\x00\x01\x00'; le 16000; le 32000; printf '\x02\x00\x10\x00data'; le "$n"; cat "$1"; } > "$2"; }
+mapfile -t clips < <(ls "$LAB_CLIPS"/*.wav | grep -E '/[0-9]+-[0-9]+-[0-9]+\.wav$'); echo "${#clips[@]} English clips"
+while [ "$(stat -c %s long.pcm 2> /dev/null || echo 0)" -lt 9600000 ]; do pcm "${clips[@]}" >> long.pcm; done
+head -c 9600000 long.pcm > l && mv l long.pcm; wav long.pcm long.wav; head -c 1216000 long.pcm > p38.pcm; wav p38.pcm s38.wav
+run() { "$Q" --model "${M:-s4}" --json "$@" 2> err.txt; }
+peak() { /usr/bin/time -f %M -o rss.txt "$Q" --model s4 --json "$@" 2> err.txt; }
+
+if [ "$part" = same ]; then
+  run "${clips[@]}" long.wav > want.jsonl; echo "$(wc -l < want.jsonl) texts, $(jq '.tokens | flatten | length' want.jsonl | paste -sd+ | bc) tokens"
+  jq -r .text want.jsonl | head -1 | cut -c1-120
+  for t in 2 3 4 7 16; do run --threads $t "${clips[@]}" long.wav | cmp -s - want.jsonl; say $? "$t threads: the same texts and tokens"; done
+  run long.wav "${clips[@]}" | jq -s -c 'sort_by(.file)[]' | cmp -s - <(jq -s -c 'sort_by(.file)[]' want.jsonl); say $? "in another order: the same"
+  for i in 0 3 7; do run "${clips[$i]}"; done | cmp -s - <(for i in 0 3 7; do sed -n $((i + 1))p want.jsonl; done); say $? "clips alone: the same"
+  for m in 36 40 48 60 72 200; do run --memory $m "${clips[@]}" long.wav | cmp -s - want.jsonl; say $? "--memory $m: the same $(tail -1 err.txt)"; done
+  for b in 1 2 8 32; do run --beam $b "${clips[@]}" > b$b.jsonl; say $? "--beam $b: $(paste -d '\n' b$b.jsonl <(head -n ${#clips[@]} want.jsonl) | jq -n '[inputs as $a | input as $b | $a.text == $b.text] | map(select(.)) | length') of ${#clips[@]} as with 4 $(tail -1 err.txt)"; done
+  for k in avx2 avx-vnni avx512-vnni avx512-amx scalar neon neon-i8mm; do
+    QUILL_KERNELS=$k "$new/target/release/examples/kernel_bench" "no such line" 1 2>&1 | grep -q "^backend $k," || continue
+    QUILL_KERNELS=$k "$Q" --model model --bits 4 --pack k4 2> err.txt || { say 1 "$k cannot pack: $(tail -1 err.txt)"; continue; }
+    some=("${clips[@]:0:6}"); QUILL_KERNELS=$k M=k4 run "${some[@]}" > k.jsonl
+    cmp -s k.jsonl <(head -6 want.jsonl); echo "kernels $k: $([ $? = 0 ] && echo the same || echo other) texts and tokens as the best ones"
+  done
+  for bits in 8 32; do "$Q" --model model --bits $bits --pack f$bits && M=f$bits run "${clips[@]}" > f.jsonl; echo "$bits bits: $(paste -d '\n' f.jsonl <(head -n ${#clips[@]} want.jsonl) | jq -n '[inputs as $a | input as $b | $a.text == $b.text] | map(select(.)) | length') of ${#clips[@]} texts as with 4 bits"; done
+  # Strange recordings.
+  : > e.pcm; wav e.pcm empty.wav; head -c 2 long.pcm > e.pcm; wav e.pcm one.wav; head -c 16000 long.pcm > e.pcm; wav e.pcm half.wav; head -c 960000 long.pcm > e.pcm; wav e.pcm s30.wav
+  head -c 960002 long.pcm > e.pcm; wav e.pcm s30-one.wav; head -c 1280000 /dev/zero > e.pcm; wav e.pcm silence.wav; head -c 960000 /dev/urandom > e.pcm; wav e.pcm noise.wav; { head -c 960000 /dev/zero; head -c 200000 long.pcm; } > e.pcm; wav e.pcm late.wav
+  for f in empty one half s30 s30-one silence noise late; do
+    timeout 60 "$Q" --model s4 --json $f.wav > a.txt 2> err.txt; a=$?; timeout 60 "$Q" --model s4 --json --threads 3 --memory 40 $f.wav > b.txt 2>> err.txt; b=$?
+    [ $a = 0 ] && [ $b = 0 ] && cmp -s a.txt b.txt; say $? "$f: exit $a and $b, $(jq '.tokens | map(length) | tostring' a.txt) tokens $(tail -1 err.txt)"
+  done
+  # What this model cannot do has to be said.
+  for o in "--language de" "--language en" "--clean" "--live" "--delivery" "--share 0.8" "--guesses 0" "--beam 0" "--beam 100000" "--beam 18446744073709551615" "--threads 0" "--memory 0"; do
+    timeout 60 "$Q" --model s4 $o "${clips[0]}" > a.txt 2> err.txt; c=$?; [ $c = 0 ] || [ $c = 1 ]; say $? "$o: exit $c $(tail -1 err.txt | cut -c1-140)$([ $c = 0 ] && [ ! -s err.txt ] && echo 'nothing is said')"
+  done
+fi
+
+if [ "$part" = memory ]; then
+  run long.wav > want.jsonl; run s38.wav > want38.jsonl
+  echo "$(grep -m1 'model name\|CPU part' /proc/cpuinfo), $(nproc) CPUs"
+  for t in 1 2 4 8 16 32; do
+    peak --threads $t long.wav > a.jsonl; a=$(cat rss.txt); peak --threads $t s38.wav > /dev/null
+    least=$("$Q" --model s4 --threads $t --memory 1 s38.wav 2>&1 | grep -o 'at least [0-9]*' | grep -o '[0-9]*')
+    echo "$t threads: without a limit $((a / 1024)) MiB for 5 minutes, $(($(cat rss.txt) / 1024)) for 38 s; names $least MiB as the least"
+    for m in $least $((least + 4)) 60 72 80; do
+      [ "$m" -ge "$least" ] || continue
+      peak --threads $t --memory $m long.wav > a.jsonl; r=$(($(cat rss.txt) / 1024))
+      [ $r -le $m ] && cmp -s a.jsonl want.jsonl; say $? "  --memory $m: peak $r MiB, $(cmp -s a.jsonl want.jsonl && echo same text || echo OTHER TEXT)"
+    done
+    for m in $least; do
+      sync; dd of=s4 oflag=nocache conv=notrunc,fdatasync count=0 2> /dev/null
+      sudo systemd-run --scope -q --uid="$(id -u)" -p MemoryMax=${m}M -p MemorySwapMax=0 -- "$Q" --model "$W/s4" --json --threads $t --memory $m long.wav > a.jsonl 2> err.txt; c=$?
+      [ $c = 0 ] && cmp -s a.jsonl want.jsonl; say $? "  hard limit of $m MiB: exit $c $(tail -1 err.txt | cut -c1-120)"
+    done
+  done
+  peak --memory 36 "${clips[@]}" long.wav "${clips[@]}" > /dev/null; r=$(($(cat rss.txt) / 1024)); [ $r -le 36 ]; say $? "short and long ones in one run with 36: peak $r MiB"
+  for b in 1 16; do peak --beam $b --memory 36 long.wav > /dev/null; r=$(($(cat rss.txt) / 1024)); [ $r -le 36 ]; say $? "--beam $b with 36: peak $r MiB"; done
+  head -c 9600000 /dev/urandom > e.pcm; wav e.pcm noise.wav; peak --memory 36 noise.wav > a.jsonl; r=$(($(cat rss.txt) / 1024)); [ $r -le 36 ]; say $? "5 minutes of noise with 36: peak $r MiB, $(jq '.tokens | flatten | length' a.jsonl) tokens"
+fi
+
+if [ "$part" = files ]; then
+  # The header of the packed file with other settings. Everything else stays.
+  n=$(od -An -t u8 -j 8 -N 8 s4 | tr -d ' '); tail -c +17 s4 | head -c "$n" > head.json
+  other() { # NAME JQ-FILTER
+    jq -c "$2" head.json > h.json; local m; m=$(stat -c %s h.json); cp s4 x.quill
+    { printf 'QUILL\0\0\001'; le "$m"; le 0; cat h.json; } | dd of=x.quill conv=notrunc 2> /dev/null
+    ( ulimit -v 8000000; timeout 60 "$Q" --model x.quill "${clips[0]}" ) > a.txt 2> err.txt; c=$?
+    [ $c = 1 ] || { [ $c = 0 ] && [ "$1" = unchanged ]; }; say $? "$1: exit $c $(grep -v '^note' err.txt | tail -1 | cut -c1-150)"
+  }
+  a=.config.model_args
+  other unchanged .
+  for f in feature_dim decoder_dim joiner_dim vocab_size; do for v in 0 1 7 100000000000 18446744073709551615; do other "$f $v" "$a.$f = $v"; done; done
+  other "heads that wrap" "$a.num_heads |= (split(\",\") | .[0] = \"4611686018427387908\" | join(\",\"))"
+  other "one head less" "$a.num_heads |= (split(\",\") | .[0] = \"1\" | join(\",\"))"
+  other "a step of 10^12" "$a.downsampling_factor |= (split(\",\") | .[1] = \"1000000000000\" | join(\",\"))"
+  other "steps of 3" "$a.downsampling_factor |= (split(\",\") | .[1] = \"3\" | join(\",\"))"
+  other "10^12 layers" "$a.num_encoder_layers |= (split(\",\") | .[1] = \"1000000000000\" | join(\",\"))"
+  other "a kernel of 1" "$a.cnn_module_kernel |= (split(\",\") | .[0] = \"1\" | join(\",\"))"
+  other "no settings" ".config = {}"
+  other "another kind" ".config.model_type = \"x\""
+  other "no words" ".tensors[\"vocab.ends\"].length = 0 | .tensors[\"vocab.text\"].length = 0"
+  other "a vector that starts between two numbers" ".tensors[\"down\"].offset += 1"
+  other "a matrix with other rows" ".tensors[\"dec.embedding\"].rows += 1"
+  s=$(stat -c %s s4); for k in 8 100 600000 $((s / 2)) $((s - 1)); do head -c "$k" s4 > x.quill; "$Q" --model x.quill "${clips[0]}" > a.txt 2> err.txt; c=$?; [ $c = 1 ]; say $? "cut at $k: exit $c $(tail -1 err.txt | cut -c1-120)"; done
+fi
+exit $bad
