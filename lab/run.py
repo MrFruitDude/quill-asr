@@ -83,6 +83,15 @@ base_name = request.get("base", names[0] if names else "")
 builds = {}  # (patch, rustflags) -> folder, or None when it did not build
 
 
+def compiler_env(flags):
+    """RUSTFLAGS only when asked for: once set, even to nothing, it switches off a version's own .cargo/config.toml."""
+    env = dict(os.environ)
+    env.pop("RUSTFLAGS", None)
+    if flags:
+        env["RUSTFLAGS"] = flags
+    return env
+
+
 def build(version):
     key = (version.get("patch", ""), version.get("rustflags", ""))
     if key in builds:
@@ -101,7 +110,7 @@ def build(version):
     if bench.exists():
         # More digits for the rates: with one, slow lines move in steps of several percent.
         bench.write_text(bench.read_text().replace("{:>9.1} {:>9.1}", "{:>9.3} {:>9.3}"))
-    env = dict(os.environ, RUSTFLAGS=key[1])
+    env = compiler_env(key[1])
     for extra in (["--bin", "quill"], ["--example", "kernel_bench"]):
         done = capture(["cargo", "build", "--release", "--locked", *extra], cwd=folder, env=env)
         if done.returncode:
@@ -155,7 +164,7 @@ def tests(ready):
             continue
         seen.add(v["folder"])
         began = time.monotonic()
-        env = dict(os.environ, RUSTFLAGS=v.get("rustflags", ""))
+        env = compiler_env(v.get("rustflags", ""))
         done = capture(["cargo", "test", "--release", "--locked"], cwd=v["folder"], env=env, timeout=max(left(), 60))
         passed = sum(map(int, re.findall(r"test result: \w+\. (\d+) passed", done.stdout)))
         failed = sum(map(int, re.findall(r"(\d+) failed;", done.stdout)))
