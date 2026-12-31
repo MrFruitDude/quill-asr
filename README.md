@@ -95,6 +95,12 @@ On these five sets the larger model in 4 bits makes fewer errors on average than
 
 So 4 bits cost about 0.05 points. The leaderboard's mean over all its sets is another number and cannot be compared with this one. The benchmarks use [fitted 4-bit weights](tools/quantize/README.md). Running `--bits 4` on the original model uses plain rounding.
 
+## A much smaller English model
+
+Quill also runs [SpeedASR-v1-65M](https://huggingface.co/SpeedAudio261119/SpeedASR-v1-65M), an English model with 65 million weights by other makers (Apache 2.0). They do not say what it was trained on, only that the test sets were left out. In 4 bits its file is 36 MB, or 32 MB with `--shrink`. On the five sets above it makes **7.41%** word errors with our fitted 4-bit weights, measured with this program: 0.12 points more than the original on average, with a 95% range up to 0.22. It hears whole recordings, not live calls, and writes English only. `--beam 4` follows four texts at once and is the default.
+
+The fitted file is not published yet. `--bits 4` rounds the original plainly and gives somewhat different texts.
+
 ## Try it
 
 You need Rust 1.98 or newer, Git, curl and FFmpeg. Choose `nano` for speed or `large` for higher accuracy. Pack the weights once per machine.

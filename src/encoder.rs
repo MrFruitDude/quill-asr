@@ -1060,6 +1060,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::kernels::Format;
     use crate::tokenizer::Tokenizer;
+    use crate::weights::Tensors;
 
     /// A small network with random weights.
     pub(crate) struct Random(pub Config, pub Format);
@@ -1104,7 +1105,9 @@ pub(crate) mod tests {
         fn config(&self) -> &Config {
             &self.0
         }
+    }
 
+    impl Tensors for Random {
         fn config_json(&self) -> String {
             let stack = |s: &Stack| {
                 serde_json::json!({

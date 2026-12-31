@@ -27,9 +27,9 @@ pub struct Linear {
     pub bias: Option<Bytes>,
 }
 
-pub trait Source {
-    fn config(&self) -> &Config;
-    /// The text the config was read from.
+/// Where the weights and tokens of any model come from.
+pub trait Tensors {
+    /// The text the settings were read from.
     fn config_json(&self) -> String;
     fn tokenizer(&self) -> Result<Tokenizer>;
     fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Packed>;
@@ -48,6 +48,11 @@ pub trait Source {
             bias: Some(self.vector(&format!("{name}.bias"), rows)?),
         })
     }
+}
+
+/// The same for the Cohere models.
+pub trait Source: Tensors {
+    fn config(&self) -> &Config;
 }
 
 /// The published checkpoint: a folder with `model.safetensors`, `config.json` and `tokenizer.json`.
@@ -273,7 +278,9 @@ impl Source for Checkpoint {
     fn config(&self) -> &Config {
         &self.config
     }
+}
 
+impl Tensors for Checkpoint {
     fn config_json(&self) -> String {
         self.config_json.clone()
     }

@@ -77,7 +77,7 @@ impl Tokenizer {
         self.special as usize
     }
 
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.ends.len() / 4
     }
 

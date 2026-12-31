@@ -73,8 +73,9 @@ A matrix is `rows` (outputs) x `cols` (inputs), row by row. `weight[r][c] = code
 | `Q4` | -8 to 7, two's complement, two per byte: the even column in the low half, the next one in the high half | `rows * cols / 2` |
 | `F32` | the weights themselves, no `scales` and no `group` | `rows * cols * 4` |
 
-- `group` inputs share one scale. It is 32, 64 or 128, or equal to `cols` (one scale per row). It divides `cols`.
-- `scales` holds `rows * (cols / group)` values, row by row, as `f32` or `f16`. **Scales can be negative**: the largest weight of a group
+- `group` inputs share one scale. It is 32, 64 or 128, or equal to `cols` (one scale per row). If it does not divide `cols`, the last
+  group of every row is shorter.
+- `scales` holds `rows * ceil(cols / group)` values, row by row, as `f32` or `f16`. **Scales can be negative**: the largest weight of a group
   may then sit on -8. A kernel must not assume a sign.
 - There are no zero points.
 - `Q8` for AVX2: cut each row into pieces of 8 inputs. Among the codes at 0, 1, 4 and 5 of a piece, the positive ones sum to at most 128 and

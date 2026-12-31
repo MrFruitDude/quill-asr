@@ -6,7 +6,7 @@ use crate::config::Config;
 use crate::kernels::{self, Bytes, Format, Packed};
 use crate::shrink::Shrunk;
 use crate::tokenizer::Tokenizer;
-use crate::weights::Source;
+use crate::weights::{Source, Tensors};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::fs::File;
@@ -19,8 +19,19 @@ const ALIGN: u64 = 64;
 /// neither memory nor, on most file systems, any space.
 const HEADER: u64 = 512 << 10;
 
-pub struct ModelFile {
-    config: Config,
+/// The settings of a model, as they stand in its file.
+pub trait Settings: Sized {
+    fn read(text: &str) -> Result<Self>;
+}
+
+impl Settings for Config {
+    fn read(text: &str) -> Result<Config> {
+        Config::parse(text)
+    }
+}
+
+pub struct ModelFile<C = Config> {
+    config: C,
     portable: bool,
     index: Value,
     data: Data,
@@ -33,14 +44,15 @@ enum Data {
     Small(Shrunk),
 }
 
-impl ModelFile {
-    pub fn is_one(path: &Path) -> bool {
-        let mut head = [0; 8];
-        let read = File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
-        read.is_ok() && (head == *MAGIC || Shrunk::is_one(&head))
-    }
+/// Whether this is a file of ours.
+pub fn is_one(path: &Path) -> bool {
+    let mut head = [0; 8];
+    let read = File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
+    read.is_ok() && (head == *MAGIC || Shrunk::is_one(&head))
+}
 
-    pub fn open(path: &Path) -> Result<ModelFile> {
+impl<C: Settings> ModelFile<C> {
+    pub fn open(path: &Path) -> Result<ModelFile<C>> {
         let file = File::open(path)?;
         let all = Bytes::map(&file)?;
         let (head, data) = if Shrunk::is_one(all.as_slice()) {
@@ -71,12 +83,16 @@ impl ModelFile {
             return Err(format!("this file is laid out for {made}, but this CPU needs {want}. Pack it again").into());
         }
         Ok(ModelFile {
-            config: Config::parse(&index["config"].to_string())?,
+            config: C::read(&index["config"].to_string())?,
             portable,
             index,
             data,
             file,
         })
+    }
+
+    pub fn settings(&self) -> &C {
+        &self.config
     }
 
     /// The file itself, if its parts can be used as they are.
@@ -137,14 +153,14 @@ impl ModelFile {
             _ => return Err(format!("{name}: an unknown type of scales").into()),
         };
         let group = entry["group"].as_u64().unwrap_or(0) as usize;
-        if group == 0 || codes.len() != rows * cols || scales.len() * group != rows * cols {
+        if group == 0 || codes.len() != rows * cols || scales.len() != rows * cols.div_ceil(group) {
             return Err(wrong_size().into());
         }
         let smallest = if format == Format::Q4 { 128 } else { 32 };
         if group != cols && !group.is_multiple_of(smallest) {
             return Err(format!("{name}: {format:?} needs groups of {smallest}, not {group}").into());
         }
-        Ok(Packed::from_quantized(&codes, &scales, rows, cols, format))
+        Ok(Packed::from_quantized(&codes, &scales, group, rows, cols, format))
     }
 }
 
@@ -161,7 +177,9 @@ impl Source for ModelFile {
     fn config(&self) -> &Config {
         &self.config
     }
+}
 
+impl<C: Settings> Tensors for ModelFile<C> {
     fn config_json(&self) -> String {
         self.index["config"].to_string()
     }
@@ -192,6 +210,9 @@ impl Source for ModelFile {
         if bytes.len() != 4 * len {
             return Err(format!("{name} has {} bytes, not {}", bytes.len(), 4 * len).into());
         }
+        if !(bytes.as_slice().as_ptr() as usize).is_multiple_of(4) {
+            return Err(format!("{name} does not start at a multiple of 4").into());
+        }
         Ok(bytes)
     }
 }
@@ -205,7 +226,7 @@ pub struct Recorder<'a, S> {
     special: RefCell<usize>,
 }
 
-impl<'a, S: Source> Recorder<'a, S> {
+impl<'a, S: Tensors> Recorder<'a, S> {
     pub fn new(source: &'a S, path: &Path) -> Result<Recorder<'a, S>> {
         let mut file = BufWriter::new(File::create(path)?);
         file.seek(SeekFrom::Start(HEADER))?;
@@ -254,7 +275,9 @@ impl<S: Source> Source for Recorder<'_, S> {
     fn config(&self) -> &Config {
         self.source.config()
     }
+}
 
+impl<S: Tensors> Tensors for Recorder<'_, S> {
     fn config_json(&self) -> String {
         self.source.config_json()
     }
@@ -334,24 +357,31 @@ mod tests {
             entry
         };
         let (a, b) = (matrix("Q4", &nibbles, &four), matrix("Q8", &small, &eight));
+        let vector = put(&[0; 12]);
+        let vector = |shift: u64| {
+            let offset = vector["offset"].as_u64().unwrap() + shift;
+            json!({"type": "f32", "offset": offset, "length": 8})
+        };
         let (mut text, mut ends) = (put(b"abc"), put(&[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]));
         (text["type"], ends["type"]) = ("bytes".into(), "u32".into());
         let config: Value = serde_json::from_str(CONFIG).unwrap();
         let index = json!({"layout": "portable", "config": config, "special": 1,
-            "tensors": {"a": a, "b": b, "vocab.text": text, "vocab.ends": ends}});
+            "tensors": {"a": a, "b": b, "vocab.text": text, "vocab.ends": ends, "right": vector(0), "between": vector(1)}});
         let mut head = [&MAGIC[..], &4080u64.to_le_bytes(), index.to_string().as_bytes()].concat();
         head.resize(4096, b' ');
         let (from, to) = (path("portable"), path("packed"));
         std::fs::write(&from, [head, data].concat()).unwrap();
 
-        let source = ModelFile::open(&from).unwrap();
+        let source = ModelFile::<Config>::open(&from).unwrap();
+        assert_eq!(source.vector("right", 2).unwrap().as_f32(), [0., 0.]);
+        assert!(source.vector("between", 2).is_err());
         let recorder = Recorder::new(&source, &to).unwrap();
         for name in ["a", "b"] {
             recorder.matrix(name, 2, 128).unwrap();
         }
         recorder.tokenizer().unwrap();
         recorder.finish().unwrap();
-        let packed = ModelFile::open(&to).unwrap();
+        let packed = ModelFile::<Config>::open(&to).unwrap();
         assert_eq!(packed.tokenizer().unwrap().piece(2), "c");
         for (name, (group, scales)) in [("a", four), ("b", eight)] {
             let w = packed.matrix(name, 2, 128).unwrap();

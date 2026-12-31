@@ -26,6 +26,7 @@
 //!   positions {2,3}. Then 255 * 128 stays below 32768. [`quantize`] picks scales that respect it.
 
 mod bytes;
+pub mod plain;
 pub mod scalar;
 
 pub use bytes::{Bytes, Disk, Page, return_large_blocks};
@@ -465,28 +466,19 @@ impl Packed {
     }
 
     /// From the codes and scales of a portable file (`FORMAT.md`). `codes` is row-major with one value per byte, also for Q4.
-    /// `scales` holds the same number of values for every row, one for the whole row or one per group of
-    /// inputs, a multiple of [`w_group`]; how many inputs share one follows from its length.
+    /// `scales` holds one value for every `group` inputs of a row, a multiple of [`w_group`] or all of the row. The last group may be
+    /// shorter.
     /// [`Quantized::from_scaled`] says what happens to them.
-    pub fn from_quantized(codes: &[i8], scales: &[f32], rows: usize, cols: usize, format: Format) -> Packed {
-        assert!(rows > 0 && cols > 0 && !scales.is_empty(), "an empty matrix");
-        assert!(
-            scales.len().is_multiple_of(rows),
-            "scales are not the same number for every row"
-        );
-        let per_row = scales.len() / rows;
-        assert!(
-            cols.is_multiple_of(per_row),
-            "{per_row} scales do not fit {cols} inputs"
-        );
-        Self::from_integers(&Quantized::from_scaled(
-            codes,
-            scales,
-            cols / per_row,
-            rows,
-            cols,
-            format,
-        ))
+    pub fn from_quantized(
+        codes: &[i8],
+        scales: &[f32],
+        group: usize,
+        rows: usize,
+        cols: usize,
+        format: Format,
+    ) -> Packed {
+        assert!(rows > 0 && cols > 0, "an empty matrix");
+        Self::from_integers(&Quantized::from_scaled(codes, scales, group, rows, cols, format))
     }
 
     /// From integers with 16-bit group scales. Panics if [`Quantized::check`] fails.

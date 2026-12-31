@@ -702,22 +702,35 @@ fn rms_norm_of_zeros_is_zero_and_softmax_sums_to_one() {
 fn portable_codes_and_scales_become_the_same_weights() {
     let mut rng = Rng(12);
     for format in [Format::Q8, Format::Q4] {
-        for group in [32, 64, 128, 384].into_iter().filter(|g| g % w_group(format) == 0) {
-            let (rows, cols) = (20, 384);
+        // Also with a last group that is shorter than the others.
+        let sizes = [
+            (32, 384),
+            (64, 384),
+            (128, 384),
+            (384, 384),
+            (128, 192),
+            (32, 208),
+            (64, 480),
+        ];
+        for (group, cols) in sizes.into_iter().filter(|s| s.0 % w_group(format) == 0) {
+            let rows = 20;
             let top = if format == Format::Q8 { 127 } else { 7 };
             let codes: Vec<i8> = rng
                 .normals(rows * cols, top as f32 / 3.0)
                 .iter()
                 .map(|v| v.clamp(-(top as f32), top as f32) as i8)
                 .collect();
-            let scales = rng.normals(rows * cols / group, 0.01);
+            let per_row = cols.div_ceil(group);
+            let scales = rng.normals(rows * per_row, 0.01);
             let q = Quantized::from_scaled(&codes, &scales, group, rows, cols, format);
             q.check().unwrap();
-            let packed = Packed::from_quantized(&codes, &scales, rows, cols, format);
+            let packed = Packed::from_quantized(&codes, &scales, group, rows, cols, format);
             let mut row = vec![0.0; cols];
             packed.row(7, &mut row);
             same_bits(&row, &q.dequantize()[7 * cols..][..cols], "from_quantized");
-            let want: Vec<f32> = (0..rows * cols).map(|i| codes[i] as f32 * scales[i / group]).collect();
+            let want: Vec<f32> = (0..rows * cols)
+                .map(|i| codes[i] as f32 * scales[i / cols * per_row + i % cols / group])
+                .collect();
             if format == Format::Q4 {
                 assert_eq!(q.w, codes);
             }
@@ -821,7 +834,7 @@ fn half_precision_is_exact_one_way_and_nearest_the_other() {
 #[test]
 #[should_panic(expected = "cannot take groups of 32")]
 fn small_groups_of_4_bits_are_refused() {
-    Packed::from_quantized(&[1; 256], &[1.0; 8], 1, 256, Format::Q4);
+    Packed::from_quantized(&[1; 256], &[1.0; 8], 32, 1, 256, Format::Q4);
 }
 
 /// How far attention may be off for values around 1. Both ARM backends work in half precision where they can. The one for x86

@@ -24,10 +24,10 @@ pub struct Mel {
 }
 
 /// Bands that are added up side by side.
-const LANES: usize = 8;
+pub(crate) const LANES: usize = 8;
 
 /// The weights of eight neighbouring bands. Most bands cover only a few bins.
-struct Filters {
+pub(crate) struct Filters {
     /// First bin of every band.
     first: [usize; LANES],
     /// One row per bin from there on, filled up with zeros to the widest of the eight.
@@ -35,7 +35,7 @@ struct Filters {
 }
 
 /// The energy per bin. The places after the last bin stay zero, for the bands that were filled up.
-type Power = [f32; 2 * HALF];
+pub(crate) type Power = [f32; 2 * HALF];
 
 /// Feature frames in a chunk of `samples`.
 pub fn frames(samples: usize) -> usize {
@@ -110,7 +110,7 @@ impl Mel {
     }
 
     #[inline(always)]
-    fn power(&self, frame: &[f32; 2 * HALF], power: &mut Power) {
+    pub(crate) fn power(&self, frame: &[f32; 2 * HALF], power: &mut Power) {
         let (mut re, mut im) = ([0.; HALF], [0.; HALF]);
         for (i, pair) in frame.as_chunks::<2>().0.iter().enumerate() {
             (re[i], im[i]) = (pair[0], pair[1]);
@@ -148,7 +148,7 @@ impl Mel {
 
 impl Filters {
     /// From the first bin and the weights of up to eight bands.
-    fn new(bands: &[(usize, Vec<f32>)]) -> Filters {
+    pub(crate) fn new(bands: &[(usize, Vec<f32>)]) -> Filters {
         let widest = bands.iter().map(|(_, weights)| weights.len()).max().unwrap_or(0);
         let weight = |bin: usize, band: usize| bands.get(band).and_then(|b| b.1.get(bin)).copied().unwrap_or(0.);
         Filters {
@@ -161,7 +161,7 @@ impl Filters {
 
     /// Bin after bin, as if every band were added up alone. A zero at the end changes nothing.
     #[inline(always)]
-    fn sums(&self, power: &Power) -> [f32; LANES] {
+    pub(crate) fn sums(&self, power: &Power) -> [f32; LANES] {
         let mut sums = [0.; LANES];
         for (bin, weights) in self.weights.iter().enumerate() {
             // The mask changes no index that counts. It only tells the compiler that all of them are inside.

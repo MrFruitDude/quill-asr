@@ -16,7 +16,10 @@ mod pack;
 mod runaway;
 mod shelf;
 mod shrink;
+pub mod small;
 pub mod sounds;
+#[allow(unsafe_code)]
+mod team;
 mod tokenizer;
 pub mod weights;
 mod worker;
@@ -70,8 +73,8 @@ impl Model {
     /// Opens a file made by [`Model::pack`], and uses it in place. The folder of the published checkpoint (then with
     /// `format`) and a portable file work too, but are packed into this process's own memory every time.
     pub fn open(path: &Path, format: Format) -> Result<Model> {
-        if ModelFile::is_one(path) {
-            let file = ModelFile::open(path)?;
+        if pack::is_one(path) {
+            let file = ModelFile::<Config>::open(path)?;
             let mut model = Model::load(&file)?;
             model.file = file.into_file();
             Ok(model)
@@ -87,8 +90,8 @@ impl Model {
             Model::load(&recorder)?;
             recorder.finish()
         }
-        if ModelFile::is_one(from) {
-            let from = ModelFile::open(from)?;
+        if pack::is_one(from) {
+            let from = ModelFile::<Config>::open(from)?;
             finished(to, |to| record(&from, to))
         } else {
             let from = Checkpoint::open(from, format)?;

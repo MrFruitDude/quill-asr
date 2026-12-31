@@ -4,7 +4,7 @@ use quill::audio::{RATE, Wav};
 use quill::kernels::Format;
 use quill::live::{Call, Steps};
 use quill::sounds::{Reader, Sound};
-use quill::{Heard, Model, PARTS, Profile, Request, Result, Session, Trace, Transcript};
+use quill::{Heard, Model, PARTS, Profile, Request, Result, Session, Trace, Transcript, Worker, small};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -23,7 +23,10 @@ usage: quill --model FILE_OR_FOLDER [options] clip.wav ...
   --share 0.80      similar neighbouring frames share their feed-forward: less work, slightly other texts (not live)
   --memory 64       run in about so many MiB, weights included: they are read from the disk when they are needed, and what fits
                     stays. The same texts. Needs a file from --pack (not live). The Nano model needs at least 32, or 44 with
-                    several threads, and takes more time below about 55 (long recordings: 90)
+                    several threads, and takes more time below about 55 (long recordings: 90). The small model needs 36 on
+                    Linux, and about one more for every further thread. It takes no more time from 74 on. Other systems do not give
+                    memory back at once, so there it needs all of that
+  --beam 4          the small model: follow so many texts at once. 1 is a little faster and makes more mistakes
   --json            one line of JSON per clip
   --sounds FILE     on trial, made for meetings: also hear laughs and coughs, and put [laughs] and [coughs] between the words. FILE
                     holds the small network for it. With --json: the sounds and the words with their times. Live calls: only the
@@ -50,6 +53,7 @@ struct Options {
     threads: usize,
     share: Option<f32>,
     memory: Option<usize>,
+    beam: Option<usize>,
     format: Format,
     json: bool,
     live: bool,
@@ -76,6 +80,7 @@ fn options() -> Result<Options> {
         threads: 1,
         share: None,
         memory: None,
+        beam: None,
         format: Format::F32,
         json: false,
         live: false,
@@ -114,6 +119,7 @@ fn options() -> Result<Options> {
             }
             "--share" => o.share = Some(value()?.parse()?),
             "--memory" => o.memory = Some(value()?.parse()?),
+            "--beam" => o.beam = Some(value()?.parse()?),
             "--json" => o.json = true,
             "--sounds" => o.sounds = Some(value()?.into()),
             "--delivery" => o.delivery = true,
@@ -218,6 +224,12 @@ fn run() -> Result<()> {
     if let Some(file) = &o.restore {
         return Model::restore(&o.model, file);
     }
+    if small::is_one(&o.model) {
+        return run_small(&o);
+    }
+    if o.beam.is_some() {
+        return Err("--beam is only for the small model".into());
+    }
     if let Some(file) = &o.pack {
         return Model::pack(&o.model, o.format, file);
     }
@@ -320,28 +332,111 @@ fn run() -> Result<()> {
         }
     }
     if o.profile {
-        let sums = PARTS.map(|part| {
-            let spent = session
-                .workers
-                .iter()
-                .flat_map(|w| &w.profile)
-                .map(|p| p.seconds[part as usize]);
-            spent.sum::<f64>()
-        });
-        // Digital silence costs nothing at all, and nothing cannot be divided by.
-        let all = sums.iter().sum::<f64>().max(1e-9);
-        eprintln!("loading took {loaded:.2} s. CPU time for {seconds:.1} s of audio:");
-        for (part, spent) in PARTS.iter().zip(sums) {
-            let share = 100. * spent / all;
-            eprintln!("  {:<20} {spent:8.3} s {share:5.1} %", format!("{part:?}"));
+        report(&session.workers, loaded, seconds);
+    }
+    if failed {
+        Err("some clips failed".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// The CPU time of every part.
+fn report(workers: &[Worker], loaded: f64, seconds: f64) {
+    let sums = PARTS.map(|part| {
+        let spent = workers
+            .iter()
+            .flat_map(|w| &w.profile)
+            .map(|p| p.seconds[part as usize]);
+        spent.sum::<f64>()
+    });
+    // Digital silence costs nothing at all, and nothing cannot be divided by.
+    let all = sums.iter().sum::<f64>().max(1e-9);
+    eprintln!("loading took {loaded:.2} s. CPU time for {seconds:.1} s of audio:");
+    for (part, spent) in PARTS.iter().zip(sums) {
+        let share = 100. * spent / all;
+        eprintln!("  {:<20} {spent:8.3} s {share:5.1} %", format!("{part:?}"));
+    }
+    eprintln!("  {:<20} {all:8.3} s, {:.2} times real time", "all", seconds / all);
+    let [steps, tokens] = workers[0].steps;
+    eprintln!("  the decoder wrote {tokens} tokens in {steps} steps");
+    let [left, rows] = workers[0].rows;
+    if rows > 0 {
+        eprintln!("  feed-forward rows left: {:.1} %", 100. * left as f64 / rows as f64);
+    }
+}
+
+/// The same for the small model, which has fewer options.
+fn run_small(o: &Options) -> Result<()> {
+    if o.live || o.sounds.is_some() || o.delivery || o.states.is_some() || o.share.is_some() {
+        return Err(
+            "this model only writes finished clips: no --live, --sounds, --delivery, --states or --share".into(),
+        );
+    }
+    // What it cannot follow is refused, not passed over: a text in another language would be nonsense.
+    let requests = o.clips.iter().map(|c| &c.1).chain([&o.request]);
+    for request in requests {
+        if let Some(language) = request.language.as_deref().filter(|&l| l != "en") {
+            return Err(format!("--language {language}: this model knows only English").into());
         }
-        eprintln!("  {:<20} {all:8.3} s, {:.2} times real time", "all", seconds / all);
-        let [steps, tokens] = session.workers[0].steps;
-        eprintln!("  the decoder wrote {tokens} tokens in {steps} steps");
-        let [left, rows] = session.workers[0].rows;
-        if rows > 0 {
-            eprintln!("  feed-forward rows left: {:.1} %", 100. * left as f64 / rows as f64);
+        if request.clean {
+            return Err("this model cannot leave out hesitations: no --clean".into());
         }
+    }
+    if o.guesses.is_some() {
+        return Err("this model writes without guesses: no --guesses".into());
+    }
+    let beams = 1..=small::WIDEST;
+    if let Some(beam) = o.beam.filter(|b| !beams.contains(b)) {
+        return Err(format!("--beam {beam}: only {} to {}", beams.start(), beams.end()).into());
+    }
+    if let Some(file) = &o.pack {
+        return small::Model::pack(&o.model, o.format, file);
+    }
+    let start = Instant::now();
+    let model = small::Model::open(&o.model, o.format)?;
+    let loaded = start.elapsed().as_secs_f64();
+    let mut session = small::Session::new(&model, if o.trace.is_some() { 1 } else { o.threads });
+    session.beam = o.beam.unwrap_or(session.beam);
+    if let Some(memory) = o.memory {
+        session
+            .limit_memory(memory << 20)
+            .map_err(|e| format!("--memory {memory}: {e}"))?;
+    }
+    if o.profile {
+        session
+            .workers
+            .iter_mut()
+            .for_each(|w| w.profile = Some(Profile::new()));
+    }
+    if o.trace.is_some() {
+        session.workers[0].trace = Some(Trace::default());
+    }
+    let (mut seconds, mut failed) = (0., false);
+    for (path, _) in &o.clips {
+        let clip = match Wav::open(path).and_then(|mut wav| session.transcribe(&mut wav)) {
+            Ok(clip) => clip,
+            Err(e) => {
+                eprintln!("{}: {e}", path.display());
+                failed = true;
+                continue;
+            }
+        };
+        seconds += clip.seconds;
+        if o.json {
+            let line = serde_json::json!({
+                "file": path, "text": clip.text, "seconds": clip.seconds, "tokens": clip.tokens,
+            });
+            println!("{line}");
+        } else {
+            println!("{}", clip.text);
+        }
+        if let (Some(file), Some(trace)) = (&o.trace, session.workers[0].trace.take()) {
+            std::fs::write(file, trace.to_safetensors())?;
+        }
+    }
+    if o.profile {
+        report(&session.workers, loaded, seconds);
     }
     if failed {
         Err("some clips failed".into())
