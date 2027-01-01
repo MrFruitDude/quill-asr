@@ -32,9 +32,12 @@ Code
 The computation follows the implementation of the model in Hugging Face
 Transformers (https://github.com/huggingface/transformers, cohere_asr_v2), Apache
 License 2.0. It was written anew in Rust and, in tools/quantize/qsim.py, in PyTorch.
-The computation of SpeedASR-v1-65M (src/small) follows its own code and the Zipformer of
-Icefall (https://github.com/k2-fsa/icefall), both Apache License 2.0. It was written anew
-in Rust; none of their code is included.
+The computation of SpeedASR-v1-65M (src/small in Rust, tools/small/zipformer.py in PyTorch)
+follows its own code (speedasr_core and inference.py in its repository) and the Zipformer of
+Icefall (https://github.com/k2-fsa/icefall, Copyright 2022-2023 Xiaomi Corp.), both Apache
+License 2.0. All of it was written anew. The order of the operations, the formulas and the names
+of the weights are theirs. No file and no function of their code is included; what is the same in the text is
+at most a short formula of one line.
 
 Audio
 -----
@@ -45,3 +48,14 @@ these collections to fit the 4-bit weights:
   others, CC BY 4.0.
 - LibriSpeech (https://www.openslr.org/12/) by Vassil Panayotov, Guoguo Chen,
   Daniel Povey and Sanjeev Khudanpur, CC BY 4.0.
+
+tools/small/get_clips.py downloads parts of both for the small model, and of
+
+- the AMI Meeting Corpus (https://groups.inf.ed.ac.uk/ami/) by Jean Carletta and others,
+  CC BY 4.0.
+- the Gridspace-Stanford Harper Valley calls
+  (https://github.com/cricketclub/gridspace-stanford-harper-valley) by Mike Wu, Jonathan
+  Nafziger, Anthony Scodary and Andrew Maas, CC BY 4.0.
+
+tools/small/clips.tsv lists every clip with its source. The clips were cut, those of Harper
+Valley brought to 16 kHz, and some are changed further while the weights are fitted.
