@@ -9,6 +9,7 @@ mod features;
 mod search;
 mod subsampling;
 mod text;
+mod times;
 
 use crate::audio::{RATE, Wav};
 use crate::kernels::Format;
@@ -17,7 +18,7 @@ use crate::team::Team;
 use crate::tokenizer::Tokenizer;
 use crate::weights::Tensors;
 use crate::worker::{Part, Worker, fresh};
-use crate::{Result, Transcript, chunk, finished};
+use crate::{Heard, Result, Transcript, chunk, finished};
 use checkpoint::Checkpoint;
 use config::Config;
 use std::path::Path;
@@ -153,7 +154,8 @@ impl<'a> Session<'a> {
     }
 
     pub fn transcribe(&mut self, wav: &mut Wav) -> Result<Transcript> {
-        let (mut at, mut texts, mut tokens) = (0, Vec::new(), Vec::new());
+        let (mut at, mut words, mut tokens) = (0, Vec::new(), Vec::new());
+        let seconds = |samples: usize| samples as f64 / RATE as f64;
         let most = wav.len.clamp(SHORTEST, LONGEST);
         self.space.longest = encoder::early_frames(features::frames(most));
         while at < wav.len {
@@ -165,18 +167,24 @@ impl<'a> Session<'a> {
             if wav.len - at > taken {
                 taken = EARLIEST + chunk::quietest(&samples[EARLIEST..]);
             }
+            let quiet = times::quiet(&samples[..taken]);
             let written = self.piece(taken.max(SHORTEST));
-            texts.push(text::write(written.iter().map(|t| t.0), &self.model.tokenizer));
+            let new = text::write(written.iter().map(|t| t.0), &self.model.tokenizer);
+            words.extend(times::place(new, &written, &quiet, seconds(at), seconds(taken)));
             tokens.push(written.iter().map(|t| t.0).collect());
             at += taken;
         }
-        texts.retain(|t| !t.is_empty());
+        let text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
         Ok(Transcript {
-            text: texts.join(" "),
+            text: text.clone(),
             tokens,
-            seconds: wav.len as f64 / RATE as f64,
+            seconds: seconds(wav.len),
             alarms: Default::default(),
-            heard: None,
+            heard: Some(Heard {
+                text,
+                words,
+                ..Default::default()
+            }),
         })
     }
 

@@ -4,7 +4,7 @@ use quill::audio::{RATE, Wav};
 use quill::kernels::Format;
 use quill::live::{Call, Steps};
 use quill::sounds::{Reader, Sound};
-use quill::{Heard, Model, PARTS, Profile, Request, Result, Session, Trace, Transcript, Worker, small};
+use quill::{Heard, Model, PARTS, Profile, Request, Result, Session, Trace, Transcript, Word, Worker, small};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -300,16 +300,11 @@ fn run() -> Result<()> {
                 "unheard": clip.alarms.unheard, "too_much": clip.alarms.too_much, "empty": clip.alarms.empty,
             });
             if let Some(heard) = &clip.heard {
-                let round = |x: f64| (x * 100.).round() / 100.;
-                let words = heard
-                    .words
-                    .iter()
-                    .map(|w| serde_json::json!({"text": w.text, "start": round(w.start), "end": round(w.end)}));
                 line["sounds"] = heard.sounds.iter().map(Sound::to_json).collect();
                 // A live call does not say where in the text they were.
                 if !o.live {
                     line["tagged"] = heard.text.as_str().into();
-                    line["words"] = words.collect();
+                    line["words"] = words(heard);
                 }
                 let phrases = heard.phrases.iter().map(|p| {
                     serde_json::json!({
@@ -364,6 +359,17 @@ fn report(workers: &[Worker], loaded: f64, seconds: f64) {
     if rows > 0 {
         eprintln!("  feed-forward rows left: {:.1} %", 100. * left as f64 / rows as f64);
     }
+}
+
+/// To a hundredth.
+fn round(x: f64) -> f64 {
+    (x * 100.).round() / 100.
+}
+
+/// Every word with its start and end in seconds.
+fn words(heard: &Heard) -> serde_json::Value {
+    let word = |w: &Word| serde_json::json!({"text": w.text, "start": round(w.start), "end": round(w.end)});
+    heard.words.iter().map(word).collect()
 }
 
 /// The same for the small model, which has fewer options.
@@ -425,7 +431,7 @@ fn run_small(o: &Options) -> Result<()> {
         seconds += clip.seconds;
         if o.json {
             let line = serde_json::json!({
-                "file": path, "text": clip.text, "seconds": clip.seconds, "tokens": clip.tokens,
+                "file": path, "text": clip.text, "seconds": clip.seconds, "tokens": clip.tokens, "words": clip.heard.as_ref().map(words),
             });
             println!("{line}");
         } else {

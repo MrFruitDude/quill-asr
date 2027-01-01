@@ -190,7 +190,8 @@ pub struct Transcript {
     pub seconds: f64,
     /// Live: how often a text had to be made again because it had missed something.
     pub alarms: live::Alarms,
-    /// The text with tags, and what was heard when. Only if [`Session::sounds`] or [`Session::delivery`] is set.
+    /// The text with tags, and what was heard when. Only if [`Session::sounds`] or [`Session::delivery`] is set. The small model always
+    /// gives the words, and nothing else.
     pub heard: Option<Heard>,
 }
 

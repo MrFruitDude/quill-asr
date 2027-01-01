@@ -1,35 +1,74 @@
 //! Tokens to text. This model writes small letters, and marks of its own say what to do with the word before them.
 use crate::tokenizer::Tokenizer;
 
+/// What stands for a space in tokens.
+const SPACE: char = '\u{2581}';
 /// The signs it knows, as tokens and as they are written.
 const SIGNS: [(&str, &str); 5] = [("<,>", ","), ("<.>", "."), ("<?>", "?"), ("<!>", "!"), ("<unk>", "")];
 
-pub fn write(tokens: impl IntoIterator<Item = u32>, tokenizer: &Tokenizer) -> String {
-    let pieces: String = tokens.into_iter().map(|t| tokenizer.piece(t)).collect();
-    restore(&pieces.replace('\u{2581}', " "))
+/// A word with the signs after it, and the first and the last of the tokens that spell it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Written {
+    pub text: String,
+    pub first: usize,
+    pub last: usize,
 }
 
-fn restore(text: &str) -> String {
-    let mut text = text.to_owned();
-    for (token, sign) in SIGNS {
-        text = text.replace(token, sign);
-    }
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let mark = |word: &str| matches!(word, "<cap>" | "<upp>" | "<mix>");
-    let mut out = String::new();
-    for (i, word) in words.iter().enumerate().filter(|(_, word)| !mark(word)) {
-        let word = match words.get(i + 1) {
-            Some(&"<cap>") => capital(word),
-            Some(&"<upp>") => word.to_uppercase(),
-            _ => (*word).to_owned(),
-        };
-        let word = without_marks(&word);
-        // The model writes signs as words of their own. In a text they follow the word before them.
-        let sign = matches!(word.as_str(), "," | "." | "?" | "!");
-        if !out.is_empty() && !word.is_empty() && !sign {
-            out.push(' ');
+/// The words of a text. With spaces between them they are the text.
+pub fn write(tokens: impl IntoIterator<Item = u32>, tokenizer: &Tokenizer) -> Vec<Written> {
+    let mut words: Vec<Written> = Vec::new();
+    // Whether the last word goes on.
+    let mut open = false;
+    for (i, token) in tokens.into_iter().enumerate() {
+        let parts = tokenizer.piece(token).split(|c: char| c == SPACE || c.is_whitespace());
+        for (n, part) in parts.enumerate() {
+            open &= n == 0;
+            if part.is_empty() {
+                continue;
+            }
+            match words.last_mut().filter(|_| open) {
+                Some(word) => {
+                    word.text.push_str(part);
+                    // A mark or a sign may come long after the word.
+                    if !part.starts_with('<') {
+                        word.last = i;
+                    }
+                }
+                None => words.push(Written {
+                    text: part.to_owned(),
+                    first: i,
+                    last: i,
+                }),
+            }
+            open = true;
         }
-        out.push_str(&word);
+    }
+    restore(words)
+}
+
+fn restore(mut words: Vec<Written>) -> Vec<Written> {
+    for word in &mut words {
+        for (token, sign) in SIGNS {
+            word.text = word.text.replace(token, sign);
+        }
+    }
+    words.retain(|word| !word.text.is_empty());
+    let mark = |word: &str| matches!(word, "<cap>" | "<upp>" | "<mix>");
+    let mut out: Vec<Written> = Vec::new();
+    for (i, word) in words.iter().enumerate().filter(|(_, word)| !mark(&word.text)) {
+        let text = match words.get(i + 1).map(|next| next.text.as_str()) {
+            Some("<cap>") => capital(&word.text),
+            Some("<upp>") => word.text.to_uppercase(),
+            _ => word.text.clone(),
+        };
+        let text = without_marks(&text);
+        // The model writes signs as words of their own. In a text they follow the word before them.
+        let sign = matches!(text.as_str(), "," | "." | "?" | "!");
+        match out.last_mut() {
+            Some(before) if sign => before.text.push_str(&text),
+            _ if text.is_empty() => {}
+            _ => out.push(Written { text, ..*word }),
+        }
     }
     out
 }
@@ -63,6 +102,10 @@ fn without_marks(word: &str) -> String {
 mod tests {
     use super::*;
 
+    fn joined(words: &[Written]) -> String {
+        words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
     #[test]
     fn marks_change_the_word_before_them() {
         for (from, to) in [
@@ -76,16 +119,30 @@ mod tests {
             (" <cap> first", "first"),
             ("", ""),
         ] {
-            assert_eq!(restore(from), to);
+            let words = from.split_whitespace().enumerate().map(|(i, text)| Written {
+                text: text.to_owned(),
+                first: i,
+                last: i,
+            });
+            assert_eq!(joined(&restore(words.collect())), to);
         }
     }
 
     #[test]
     fn pieces_become_words() {
-        let tokenizer = Tokenizer::new(
-            ["<blk>", "\u{2581}hel", "lo", "\u{2581}", "<cap>", "<.>"].into_iter(),
-            2,
+        let pieces = ["<blk>", "\u{2581}hel", "lo", "\u{2581}", "<cap>", "<.>", "<mix>"];
+        let tokenizer = Tokenizer::new(pieces.into_iter(), 2);
+        let words = |tokens: &[u32]| {
+            let words = write(tokens.iter().copied(), &tokenizer);
+            let places: Vec<_> = words.iter().map(|w| (w.first, w.last)).collect();
+            (joined(&words), places)
+        };
+        assert_eq!(words(&[1, 2, 3, 4, 3, 5]), ("Hello.".into(), vec![(0, 1)]));
+        // The space before a word and the marks after it are not its letters.
+        assert_eq!(
+            words(&[3, 5, 1, 3, 2, 2, 5, 1, 6]),
+            (". hel lolo. hel".into(), vec![(1, 1), (2, 2), (4, 5), (7, 7)])
         );
-        assert_eq!(write([1, 2, 3, 4, 3, 5], &tokenizer), "Hello.");
+        assert_eq!(words(&[]), (String::new(), Vec::new()));
     }
 }
